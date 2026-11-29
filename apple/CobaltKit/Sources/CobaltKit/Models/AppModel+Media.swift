@@ -181,6 +181,66 @@ extension AppModel {
         pipeline.targetMediaID = item.local?.id                      // after `begin`, which cleared it
     }
 
+    /// The live background WebP conversion job for `item` (or its gallery motion `itemIndex`), if any.
+    public func webpJob(for item: MediaItem, itemIndex: Int? = nil) -> Job? {
+        let localID = item.local?.id
+        let postID = item.post?.id
+        var sessions = item.local?.sessionIDs ?? []
+        if let post = item.post {
+            sessions.insert(post.id)
+            if let id = post.session?.id { sessions.insert(id) }
+        }
+        return queue.jobs.last { job in
+            guard job.isLive, job.via == .make else { return false }
+            let p = job.pipeline
+            guard case .rendering = p.state else { return false }
+            if let itemIndex, p.renderItem != nil, p.renderItem != itemIndex { return false }
+            if let localID, p.targetMediaID == localID { return true }
+            if let postID, p.targetPostKey == postID { return true }
+            if let sid = p.sessionID, sessions.contains(sid) { return true }
+            return false
+        }
+    }
+
+    /// Queues a background WebP conversion for a video without leaving the library or focusing the save tab.
+    /// Uses `settings.webpQuality` (default medium) and `settings.webpWidth`.
+    @discardableResult
+    public func queueWebp(for item: MediaItem) async -> Job? {
+        guard !isHiddenPost(item), capabilities.studio else { return nil }
+        var item = item
+        if item.post == nil, let local = item.local, capabilities.library, library.posts.isEmpty {
+            await library.refresh()
+            item = mediaItem(for: local)
+        }
+        if let active = webpJob(for: item) { return active }
+        let post = item.post
+        let openSession = post?.session.flatMap { $0.status == .ready && $0.expiresAt > ctx.clock.now() ? $0.id : nil }
+        let sourceFile = post?.files.first { $0.role == .privateCopy } ?? post?.files.first { $0.role != .webp }
+        let localSession = item.local.flatMap { $0.original?.sessionID ?? $0.renditions.compactMap(\.sessionID).first }
+        let resolvedOpen = openSession ?? (sourceFile == nil ? localSession : nil)
+        guard resolvedOpen != nil || sourceFile != nil else { return nil }
+
+        let sourceLocal = item.local?.original ?? item.local?.face
+        let info = MediaInfo(
+            name: item.titleText,
+            duration: post?.duration ?? sourceFile?.duration ?? sourceLocal?.duration,
+            width: post?.width ?? sourceFile?.width ?? sourceLocal?.width,
+            height: post?.height ?? sourceFile?.height ?? sourceLocal?.height,
+            bytes: sourceFile?.bytes ?? sourceLocal?.bytes,
+            isImage: false
+        )
+        return queue.addWebp(
+            session: resolvedOpen,
+            libraryItem: sourceFile?.id,
+            media: info,
+            link: item.link ?? post?.link,
+            item: nil,
+            mediaID: item.local?.id,
+            postKey: post?.id,
+            titleItemID: post?.files.first?.id
+        )
+    }
+
     // MARK: - Photos
 
     /// The Photos ledger key of a rendition (CONTRACT-MEDIA 1.15): the key of its local record (`s:<sid>` for

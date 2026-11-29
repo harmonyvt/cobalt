@@ -1081,6 +1081,7 @@ extension Pipeline {
         result = r
         renderJobID = nil
         setState(.done(r))
+        ctx.webpFinished?()
     }
 
     /// Downloads the hosted webp into the store (one entry per webp: a render that was handed to a background run while its
@@ -1347,6 +1348,69 @@ extension Pipeline {
             }
             p.sessionID = sid
             try await p.develop(m, from: p.sourceInput(session: sid, link: post.link), readyFirst: true)
+        }
+    }
+
+    /// Background "Convert WebP": renders directly in the queue without opening the trim screen,
+    /// reopening an expired studio session from `libraryItem` when needed and using `settings.webpQuality`
+    /// and `settings.webpWidth`.
+    func startBackgroundWebp(
+        session openSession: String?,
+        libraryItem: String?,
+        link: URL?,
+        media m: MediaInfo,
+        item: Int?,
+        mediaID: String?,
+        postKey: String?,
+        titleItemID: String?
+    ) {
+        let linkInfo = link.flatMap(LinkInfo.init)
+        begin(input: linkInfo.map { .link($0) })
+        media = m
+        targetMediaID = mediaID
+        targetPostKey = postKey
+        self.titleItemID = titleItemID
+        // When reusing a live gallery session, render the specific item index; when reopening a single
+        // stored file via `/library/items/<id>/studio`, that new session's lead video IS the item.
+        renderItem = openSession != nil ? item : nil
+        errorPhase = .rendering
+        setState(.rendering(.working(since: runStart)))
+        launch { p in
+            var resolved = m
+            let sid: String
+            if let openSession {
+                sid = openSession
+            } else if let libraryItem {
+                let created: StudioCreated
+                do { created = try await p.openStudioRetrying(p.ctx.client, link: nil, item: libraryItem) }
+                catch { p.releaseLine(); throw error }
+                sid = created.id
+                p.sessionID = sid
+                let session: StudioSession
+                do { session = try await p.waitReady(p.ctx.client, id: sid) }
+                catch { p.releaseLine(); throw error }
+                p.releaseLine()
+                if resolved.duration == nil || resolved.duration == 0, let d = session.duration {
+                    resolved = MediaInfo(
+                        name: resolved.name, duration: d,
+                        width: resolved.width ?? session.width, height: resolved.height ?? session.height,
+                        bytes: resolved.bytes ?? session.bytes, isImage: false)
+                    p.media = resolved
+                }
+            } else {
+                throw PipelineFailure.expired
+            }
+            p.sessionID = sid
+            if resolved.duration == nil || resolved.duration == 0 {
+                if let fetched = try? await p.mediaForSession(sid, known: resolved) {
+                    resolved = fetched
+                    p.media = fetched
+                }
+            }
+            let window = ShortcutActions.webpWindow(
+                start: 0, length: nil, duration: resolved.duration, limits: p.ctx.capabilities.limits)
+            p.trim = TrimRange(start: window.start, end: window.start + window.length)
+            try await p.runRender(sid, existingJob: nil, since: p.runStart)
         }
     }
 }

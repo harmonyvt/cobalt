@@ -237,16 +237,17 @@ extension DetailController {
 
     // MARK: - convert to webp, per video or gif item
 
-    /// The server can make a webp of this item: the post's session is open (or this device holds the session), and the
-    /// item's file is here or on the server.
+    /// The server can make a webp of this item: the item's file is on the server (reopenable even if the session
+    /// expired) or the post's session is still open.
     func canMakeWebp(ofItem r: Rendition, in item: MediaItem) -> Bool {
         guard !model.isHiddenPost(item), model.capabilities.gallery, model.capabilities.studio, r.isMotionItem else { return false }
-        guard r.local?.fileURL != nil || r.file != nil || r.hosted != nil else { return false }
+        if r.file != nil || r.hosted != nil { return true }
+        guard r.local?.fileURL != nil else { return false }
         if let session = item.post?.session { return session.status == .ready && session.expiresAt > Date() }
         return item.post != nil || item.local?.sessionIDs.first != nil
     }
 
-    /// Opens the focus on this item with the trim ready (today's flow). False (and a line) when the model refuses.
+    /// Opens the focus on this item with the trim ready (manual trim flow). False (and a line) when the model refuses.
     func makeWebp(ofItem r: Rendition, in item: MediaItem) -> Bool {
         guard let index = r.itemIndex else { return false }
         if model.makeWebp(for: item, itemIndex: index) { return true }
@@ -254,10 +255,43 @@ extension DetailController {
         return false
     }
 
+    /// Queues a background WebP conversion for a classic video without leaving the detail screen.
+    @discardableResult
+    func queueWebp(for item: MediaItem) async -> Bool {
+        notice = nil
+        if await model.queueWebp(for: item) != nil { return true }
+        notice = DetailWords.cantMakeWebp
+        return false
+    }
+
+    /// Queues a background WebP conversion for a gallery video/gif item without leaving the detail screen.
+    @discardableResult
+    func queueWebp(ofItem r: Rendition, in item: MediaItem) -> Bool {
+        notice = nil
+        guard let index = r.itemIndex, model.queueWebp(for: item, itemIndex: index) != nil else {
+            notice = DetailWords.cantMakeWebp
+            return false
+        }
+        return true
+    }
+
     // MARK: - the animated webp of one photo (APP-API-CONTRACT 18.14)
 
     func canMakeAnimatedWebp(of r: Rendition, in item: MediaItem) -> Bool {
         model.canMakeAnimatedWebp(of: r, in: item)
+    }
+
+    /// Queues a background animated WebP conversion for a still photo without showing a loading indicator on screen.
+    @discardableResult
+    func queueAnimatedWebp(of r: Rendition, in item: MediaItem) async -> Bool {
+        notice = nil
+        do {
+            _ = try await model.makeAnimatedWebp(of: r, in: item)
+            return true
+        } catch {
+            notice = Self.words(error)
+            return false
+        }
     }
 
     /// The live or tracked job making an animated webp for `r` in `item`.

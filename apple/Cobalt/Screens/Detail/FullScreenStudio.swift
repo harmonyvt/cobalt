@@ -1307,44 +1307,42 @@ struct FullScreenStudioVideo: View {
                     LazyVGrid(columns: columns, spacing: 8) {
                         if rendition.isItem, studio.controller.canMakeWebp(ofItem: rendition, in: item) {
                             toolTile(
-                                title: "Animated WebP",
-                                symbol: Symbol.Media.makeWebp
+                                title: "Convert WebP",
+                                symbol: "arrow.triangle.2.circlepath"
                             ) {
-                                if studio.controller.makeWebp(ofItem: rendition, in: item) {
-                                    finish()
-                                    studio.leave()
+                                if studio.controller.queueWebp(ofItem: rendition, in: item) {
+                                    showToast("Queued WebP · \(Copy.qualityName(studio.model.settings.webpQuality))")
                                 } else if let notice = studio.controller.notice {
                                     showToast(notice)
                                 }
                             }
                             .disabled(studio.controller.isDeleting)
                         } else if studio.controller.canMakeAnimatedWebp(of: rendition, in: item) {
-                            let step = studio.controller.animatedWebpStep(for: rendition, in: item)
                             toolTile(
-                                title: "Animated WebP",
-                                symbol: step == .done ? Symbol.checkmark : Symbol.Gallery.animatedWebp,
-                                working: step == .working,
-                                done: step == .done
+                                title: "Convert WebP",
+                                symbol: "arrow.triangle.2.circlepath"
                             ) {
                                 Task {
-                                    showToast(DetailWords.animatedWebpAsked)
-                                    await studio.controller.makeAnimatedWebp(of: rendition, in: item)
-                                    if studio.controller.animatedWebpStep(for: rendition, in: item) == .done {
-                                        showToast("Animated WebP ready")
+                                    if await studio.controller.queueAnimatedWebp(of: rendition, in: item) {
+                                        showToast("Queued WebP · \(Copy.qualityName(studio.model.settings.webpQuality))")
                                     } else if let notice = studio.controller.notice {
                                         showToast(notice)
                                     }
                                 }
                             }
-                            .disabled(step == .working || studio.controller.isDeleting)
+                            .disabled(studio.controller.isDeleting)
                         } else if studio.controller.canMakeWebp(item) {
                             toolTile(
-                                title: item.webpCount > 0 ? "Another WebP" : "Animated WebP",
-                                symbol: Symbol.Media.makeWebp
+                                title: "Convert WebP",
+                                symbol: "arrow.triangle.2.circlepath"
                             ) {
-                                finish()
-                                studio.leave()
-                                shell.makeWebp(item)
+                                Task {
+                                    if await studio.controller.queueWebp(for: item) {
+                                        showToast("Queued WebP · \(Copy.qualityName(studio.model.settings.webpQuality))")
+                                    } else if let notice = studio.controller.notice {
+                                        showToast(notice)
+                                    }
+                                }
                             }
                             .disabled(studio.controller.isDeleting)
                         }

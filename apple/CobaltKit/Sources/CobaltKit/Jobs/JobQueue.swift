@@ -67,6 +67,8 @@ public final class JobQueue {
         var loggedBusyElsewhere = false
         /// A job made by `addGallery`: what it was asked to do, so a retry does the same work (never a full save of the link).
         var gallery: GalleryJobSpec?
+        /// A job made by `addWebp`: what it was asked to render, so a retry repeats the background WebP conversion.
+        var webp: WebpJobSpec?
     }
 
     /// What `addGallery` was called with.
@@ -79,6 +81,18 @@ public final class JobQueue {
         var mediaID: String?
         var postKey: String?
         var failures: [Int: String]
+    }
+
+    /// What `addWebp` was called with.
+    private struct WebpJobSpec {
+        var session: String?
+        var libraryItem: String?
+        var media: MediaInfo
+        var link: URL?
+        var item: Int?
+        var mediaID: String?
+        var postKey: String?
+        var titleItemID: String?
     }
 
     private var waiterCounter = 0
@@ -270,6 +284,40 @@ public final class JobQueue {
         return job
     }
 
+    /// A background video WebP conversion from a library item: runs in the queue without taking focus or
+    /// switching tabs, using `settings.webpQuality` and `settings.webpWidth`.
+    @discardableResult
+    public func addWebp(
+        session: String?, libraryItem: String?, media: MediaInfo, link: URL?, item: Int? = nil,
+        mediaID: String?, postKey: String?, titleItemID: String? = nil
+    ) -> Job {
+        pruneFinished()
+        let id = UUID()
+        let p = Pipeline(context: ctx)
+        p.nextLiveRunID = id
+        p.jobKey = id
+        p.takesPartInDeviceLine = true
+        attach(p)
+        ctx.liveRouter.mute(p)
+        addCounter += 1
+        var m = Meta(input: nil, options: JobOptions())
+        m.addedMonotonic = addCounter
+        m.webp = WebpJobSpec(
+            session: session, libraryItem: libraryItem, media: media, link: link, item: item,
+            mediaID: mediaID, postKey: postKey, titleItemID: titleItemID)
+        meta[id] = m
+        let job = Job(id: id, pipeline: p, origin: .app, addedAt: ctx.clock.now(), via: .make)
+        jobs.append(job)
+        p.startBackgroundWebp(
+            session: session, libraryItem: libraryItem, link: link, media: media, item: item,
+            mediaID: mediaID, postKey: postKey, titleItemID: titleItemID)
+        Telemetry.log(.info, .pipeline, "job added", data: tele([
+            "input": "webp", "via": "make", "batch": 1,
+        ]))
+        changed()
+        return job
+    }
+
     /// The saved gallery of `session` that a job of this queue holds (so a make asked for it goes to that job, not to a
     /// second one).
     public func galleryJob(session: String) -> Job? {
@@ -442,10 +490,17 @@ public final class JobQueue {
                             return
                         }
                         if isRender {
-                            // the save stays: the trim is back
                             p.cancel()
                             p.renderJobID = nil
                             p.releaseLine()
+                            if meta[id]?.webp != nil {
+                                p.reset()
+                                Telemetry.log(.info, .pipeline, "job cancel", data: tele(["phase": .string("render"), "onServer": true, "answer": .string(answer)]))
+                                if self.job(id) != nil { remove(id) }
+                                changed()
+                                return
+                            }
+                            // the save stays: the trim is back
                             p.setState(.ready)
                             Telemetry.log(.info, .pipeline, "job cancel", data: tele(["phase": .string("render"), "onServer": true, "answer": .string(answer)]))
                             changed()
@@ -510,6 +565,15 @@ public final class JobQueue {
             addGallery(
                 spec.work, session: spec.session, items: known.isEmpty ? spec.items : known, media: spec.media, link: spec.link,
                 mediaID: spec.mediaID, postKey: spec.postKey, failures: spec.failures)
+            return
+        }
+        if let spec = meta[id]?.webp {
+            guard job.isFailed else { return }
+            remove(id)
+            job.pipeline.reset()
+            addWebp(
+                session: spec.session, libraryItem: spec.libraryItem, media: spec.media, link: spec.link,
+                item: spec.item, mediaID: spec.mediaID, postKey: spec.postKey, titleItemID: spec.titleItemID)
             return
         }
         guard job.isFailed else { return }

@@ -359,6 +359,10 @@ public final class AppModel {
             guard let self, self.capabilities.library, self.capabilities.gallery else { return }
             Task { await self.library.refresh() }
         }
+        context.webpFinished = { [weak self] in
+            guard let self, self.capabilities.library else { return }
+            Task { await self.library.refresh() }
+        }
         context.libraryDropped = { [weak self] ids in self?.library.drop(files: Set(ids)) }
         // a video save finished: "post frame" on save, for the link's site (APP-API-CONTRACT 52.6)
         context.postFrameAfterSave = { [weak self] itemID, link in self?.postFrameAfterSave(itemID: itemID, link: link) }

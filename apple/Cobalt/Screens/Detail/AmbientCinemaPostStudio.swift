@@ -227,30 +227,30 @@ struct AmbientCinemaPostStudio: View {
     }
 
     private enum WebPConversionAction {
-        case classicVideo(hasExisting: Bool)
+        case classicVideo
         case galleryMotionItem(Rendition)
         case stillImage(Rendition)
 
-        var tileTitle: String {
+        var tileTitle: String { "Convert WebP" }
+
+        var menuTitle: String { "Convert WebP" }
+
+        var accessibilityLabel: String { "Convert to WebP" }
+
+        /// Illustrates the source media type in the icon-led dock button (`film → WebP` or `photo → WebP`).
+        var sourceSymbol: String {
             switch self {
-            case .classicVideo(let hasExisting): return hasExisting ? "Another WebP" : "Animated WebP"
-            case .galleryMotionItem, .stillImage: return "Animated WebP"
+            case .classicVideo, .galleryMotionItem: return Symbol.typeVideo
+            case .stillImage: return Symbol.typeImage
             }
         }
 
-        var menuTitle: String {
-            switch self {
-            case .classicVideo(let hasExisting): return hasExisting ? "Another Animated WebP" : "Convert to Animated WebP"
-            case .galleryMotionItem, .stillImage: return "Convert to Animated WebP"
-            }
-        }
+        var actionSymbol: String { "arrow.triangle.2.circlepath" }
 
-        var accessibilityLabel: String { menuTitle }
-
-        var symbol: String {
+        var supportsTrim: Bool {
             switch self {
-            case .classicVideo, .galleryMotionItem: return Symbol.Media.makeWebp
-            case .stillImage: return Symbol.Gallery.animatedWebp
+            case .classicVideo, .galleryMotionItem: return true
+            case .stillImage: return false
             }
         }
     }
@@ -265,19 +265,47 @@ struct AmbientCinemaPostStudio: View {
             }
         }
         if controller.canMakeWebp(item) {
-            return .classicVideo(hasExisting: item.webpCount > 0)
+            return .classicVideo
         }
         return nil
     }
 
-    private func webpStep(for action: WebPConversionAction) -> DetailController.Step {
+    private var queuedWebpToast: String {
+        "Queued WebP · \(Copy.qualityName(model.settings.webpQuality))"
+    }
+
+    /// Queues WebP conversion directly in the background using the default quality from Settings,
+    /// without leaving the library screen or showing a blocking loading indicator.
+    private func performWebpAction(_ action: WebPConversionAction) {
+        compactSheetOpen = false
         switch action {
-        case .stillImage(let r): return controller.animatedWebpStep(for: r, in: item)
-        case .classicVideo, .galleryMotionItem: return .idle
+        case .classicVideo:
+            Task {
+                if await controller.queueWebp(for: item) {
+                    showToast(queuedWebpToast)
+                } else if let notice = controller.notice {
+                    showToast(notice)
+                }
+            }
+        case .galleryMotionItem(let r):
+            if controller.queueWebp(ofItem: r, in: item) {
+                showToast(queuedWebpToast)
+            } else if let notice = controller.notice {
+                showToast(notice)
+            }
+        case .stillImage(let r):
+            Task {
+                if await controller.queueAnimatedWebp(of: r, in: item) {
+                    showToast(queuedWebpToast)
+                } else if let notice = controller.notice {
+                    showToast(notice)
+                }
+            }
         }
     }
 
-    private func performWebpAction(_ action: WebPConversionAction) {
+    /// Optional manual trim/crop entry point in the overflow menu for videos.
+    private func trimWebpAction(_ action: WebPConversionAction) {
         switch action {
         case .classicVideo:
             compactSheetOpen = false
@@ -290,16 +318,8 @@ struct AmbientCinemaPostStudio: View {
             } else if let notice = controller.notice {
                 showToast(notice)
             }
-        case .stillImage(let r):
-            Task {
-                showToast(DetailWords.animatedWebpAsked)
-                await controller.makeAnimatedWebp(of: r, in: item)
-                if controller.animatedWebpStep(for: r, in: item) == .done {
-                    showToast("Animated WebP ready")
-                } else if let notice = controller.notice {
-                    showToast(notice)
-                }
-            }
+        case .stillImage:
+            break
         }
     }
 
@@ -919,11 +939,16 @@ struct AmbientCinemaPostStudio: View {
         }
 
         if let action = webpAction {
-            let step = webpStep(for: action)
-            Button(action.menuTitle, systemImage: step == .done ? Symbol.checkmark : action.symbol) {
+            Button(action.menuTitle, systemImage: action.actionSymbol) {
                 performWebpAction(action)
             }
-            .disabled(offline || step == .working || controller.isDeleting)
+            .disabled(offline || controller.isDeleting)
+            if action.supportsTrim {
+                Button("Trim WebP…", systemImage: Symbol.trim) {
+                    trimWebpAction(action)
+                }
+                .disabled(offline || controller.isDeleting)
+            }
         }
 
         Button(Copy.Library2.rename, systemImage: Symbol.Library.rename) {
@@ -1212,18 +1237,6 @@ struct AmbientCinemaPostStudio: View {
                 }
             }
 
-            if let status = controller.animatedWebpStatus(for: item) {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini).tint(.white)
-                    Text(status)
-                        .font(Font.cobalt(11.5, .medium, relativeTo: .caption))
-                        .foregroundStyle(.white.opacity(0.84))
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2)
-            }
-
             if offline {
                 Text(Copy.Pane.offlineNote)
                     .font(Font.cobalt(11.5, .regular, relativeTo: .caption))
@@ -1239,43 +1252,31 @@ struct AmbientCinemaPostStudio: View {
     }
 
     private func dockWebpPill(_ action: WebPConversionAction) -> some View {
-        let step = webpStep(for: action)
-        let working = step == .working
-        let done = step == .done
-        return Button {
+        Button {
             performWebpAction(action)
         } label: {
-            HStack(spacing: 4.5) {
-                if working {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(.white)
-                } else {
-                    Image(systemName: done ? Symbol.checkmark : action.symbol)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                Text(done ? "Ready" : "WebP")
+            HStack(spacing: 3.5) {
+                Image(systemName: action.sourceSymbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.68))
+                Text("WebP")
                     .font(Font.cobalt(11.5, .semibold, relativeTo: .caption2))
                     .lineLimit(1)
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 9.5)
             .frame(height: 26)
-            .background(
-                done ? CobaltColor.success.opacity(0.85) : Color.white.opacity(0.14),
-                in: Capsule()
-            )
+            .background(Color.white.opacity(0.14), in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(
-                        done ? CobaltColor.success : Color.white.opacity(0.22),
-                        lineWidth: 0.75
-                    )
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
             )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(offline || working || controller.isDeleting)
+        .disabled(offline || controller.isDeleting)
         .opacity((offline || controller.isDeleting) ? 0.5 : 1)
         .fixedSize()
         .accessibilityLabel(action.accessibilityLabel)
@@ -1963,16 +1964,13 @@ struct AmbientCinemaPostStudio: View {
 
                 LazyVGrid(columns: columns, spacing: 8) {
                     if let action = webpAction {
-                        let step = webpStep(for: action)
                         toolTile(
                             title: action.tileTitle,
-                            symbol: step == .done ? Symbol.checkmark : action.symbol,
-                            working: step == .working,
-                            done: step == .done
+                            symbol: action.actionSymbol
                         ) {
                             performWebpAction(action)
                         }
-                        .disabled(offline || step == .working || controller.isDeleting)
+                        .disabled(offline || controller.isDeleting)
                     }
 
                     if item.detailShape == .gallery {

@@ -115,7 +115,7 @@ extension AppModel {
         else { throw PipelineFailure.unsupported }
         if let active = animatedWebpJob(for: rendition, in: item) { return active }
         let index = rendition.itemIndex ?? 0
-        let m = GalleryMake.slideshow(SlideshowPlan.still(index: index, quality: .high))
+        let m = GalleryMake.slideshow(SlideshowPlan.still(index: index, quality: ctx.settings.webpQuality))
         // Reuse the post's live gallery session only for its own items/single photo; a made crop or
         // gallery image is its own stored file and must reopen from `file.id` so index 0 is that image.
         let canReuseSession = !rendition.isMade
@@ -197,6 +197,34 @@ extension AppModel {
         pipeline.resume(session: sid, media: info, item: index, localFile: local, libraryItem: file?.id)
         pipeline.targetMediaID = item.local?.id
         return true
+    }
+
+    /// Queues a background WebP conversion for a gallery video or gif item without leaving the library.
+    /// Uses `settings.webpQuality` (default medium) and `settings.webpWidth`.
+    @discardableResult
+    public func queueWebp(for item: MediaItem, itemIndex index: Int) -> Job? {
+        guard !isHiddenPost(item), capabilities.gallery, capabilities.studio,
+              let rendition = item.items.first(where: { $0.itemIndex == index }), rendition.itemType != .photo
+        else { return nil }
+        if let active = webpJob(for: item, itemIndex: index) { return active }
+        let openSession = gallerySession(of: item)?.id
+        let file = rendition.file ?? rendition.hosted
+        let localSession = item.local?.sessionIDs.first
+        let resolvedOpen = openSession ?? (file == nil ? localSession : nil)
+        guard resolvedOpen != nil || file != nil else { return nil }
+        let info = MediaInfo(
+            name: item.titleText, duration: rendition.duration, width: rendition.width, height: rendition.height,
+            bytes: rendition.bytes, isImage: false)
+        return queue.addWebp(
+            session: resolvedOpen,
+            libraryItem: file?.id,
+            media: info,
+            link: item.link ?? item.post?.link,
+            item: index,
+            mediaID: item.local?.id,
+            postKey: item.post?.id,
+            titleItemID: item.post?.files.first?.id
+        )
     }
 
     // MARK: - Deleting

@@ -429,4 +429,112 @@ struct StillWebpUpdateTests {
         h.pipeline.reset()
         #expect(reopenedPath == "/library/items/hosted-vid-1/studio")
     }
+
+    @Test func queueWebpRunsInBackgroundWithoutLeavingLibraryAndUsesDefaultMediumQuality() async throws {
+        final class RenderCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var bodies: [[String: Any]] = []
+            func record(_ data: Data) {
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                lock.lock(); defer { lock.unlock() }
+                bodies.append(obj)
+            }
+            var firstBody: [String: Any]? {
+                lock.lock(); defer { lock.unlock() }
+                return bodies.first
+            }
+        }
+        let capture = RenderCapture()
+        let server = try await LoopbackServer.start { req in
+            let path = req.path.split(separator: "?").first.map(String.init) ?? req.path
+            if path == "/library/items/vid-file-1/studio" && req.method == "POST" {
+                return .json(#"{"id":"bg-sid-1","status":"ready"}"#, status: 201)
+            }
+            if path == "/studio/bg-sid-1" && req.method == "GET" {
+                return .json(#"{"id":"bg-sid-1","status":"ready","created_at":1800000000000,"expires_at":1900000000000,"duration":3.2,"width":720,"height":1280}"#)
+            }
+            if path == "/studio/bg-sid-1/render" && req.method == "POST" {
+                capture.record(req.body)
+                return .json(#"{"job":"bg-job-1"}"#, status: 202)
+            }
+            if path == "/studio/bg-sid-1/render/bg-job-1" && req.method == "GET" {
+                return .json(#"{"status":"success","job":"bg-job-1","url":"http://127.0.0.1:\#(req.headers["host"]?.split(separator: ":").last ?? "80")/media/bg-job-1.webp","bytes":12,"width":480,"height":854,"seconds":3.2}"#)
+            }
+            if path == "/media/bg-job-1.webp" {
+                return .init(status: 200, headers: ["content-type": "image/webp"], body: Data("RIFF0000WEBP".utf8))
+            }
+            return .json(#"{"posts":[],"post_count":0,"file_count":0}"#)
+        }
+        defer { server.stop() }
+
+        let h = Harness(.happy)
+        let app = h.app
+        app.ctxForTests.client = HTTPCobaltClient(baseURL: server.base, apiKey: { "k" })
+        app.selectedTab = .library
+        #expect(app.settings.webpQuality == .med)
+
+        let videoFile = LibraryFile(
+            id: "vid-file-1", kind: .private, source: .studio, name: "cat.mp4",
+            url: URL(string: "https://media.example.com/vid-file-1.mp4"),
+            contentType: "video/mp4", bytes: 53_000, width: 320, height: 184,
+            duration: 3.2, createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            deletable: true
+        )
+        let post = LibraryPost(
+            id: "post-cat-1", link: URL(string: "https://x.com/cats/status/1"),
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            files: [videoFile]
+        )
+        let item = try #require(MediaItem.merge(local: nil, post: post))
+
+        let job = try #require(await app.queueWebp(for: item))
+        #expect(app.selectedTab == .library, "queuing a WebP must never switch away from the library")
+        #expect(app.queue.focusedID == nil, "background WebP job must not take focus")
+        #expect(job.via == .make)
+        #expect(job.pipeline.targetPostKey == post.id)
+
+        // Second tap while live reuses the same background job instead of duplicating.
+        let again = await app.queueWebp(for: item)
+        #expect(again?.id == job.id)
+
+        await h.drive(until: { !job.isLive })
+        #expect(job.isFinished && !job.isFailed)
+        #expect(app.selectedTab == .library)
+        let body = try #require(capture.firstBody)
+        #expect(body["quality"] as? String == "med")
+        #expect(body["width"] as? Int == 480)
+    }
+
+    @Test func makeAnimatedWebpRespectsSettingsWebpQualityDefaultMedium() async throws {
+        let h = Harness(.galleryOne)
+        let app = h.app
+        #expect(app.settings.webpQuality == .med)
+
+        h.pipeline.start(link: URL(string: "https://x.com/frootybhai/status/2106850389551374807")!)
+        await h.driveToSettled()
+        let sid = try #require(h.pipeline.sessionID)
+        if let initial = app.queue.galleryJob(session: sid) { app.queue.dismiss(initial.id) }
+        await app.library.refresh()
+        let post = try #require(app.library.posts.first { $0.id == sid })
+        let item = app.mediaItem(for: post)
+        let photo = try #require(item.items.first)
+
+        let job = try await app.makeAnimatedWebp(of: photo, in: item)
+        if case .slideshow(let plan)? = job.pipeline.galleryRun?.make.request {
+            #expect(plan.quality == .med)
+        } else {
+            Issue.record("expected still slideshow make request")
+        }
+        app.queue.dismiss(job.id)
+
+        // Changing Settings updates subsequent conversions too.
+        app.settings.webpQuality = .low
+        let job2 = try await app.makeAnimatedWebp(of: photo, in: item)
+        if case .slideshow(let plan2)? = job2.pipeline.galleryRun?.make.request {
+            #expect(plan2.quality == .low)
+        } else {
+            Issue.record("expected still slideshow make request with updated quality")
+        }
+        app.queue.dismiss(job2.id)
+    }
 }

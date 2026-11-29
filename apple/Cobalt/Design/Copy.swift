@@ -423,6 +423,8 @@ enum Copy {
     static let checking = "checking…"                             // new
     static let keyFootnote = "make keys on the web: capystore → settings → api keys. the app keeps it in the keychain and sends it as \"Authorization: Api-Key …\". revoking it on the web locks this \(device) out at once."
     static let webpQuality = "webp quality"
+    static let webpWidth = "webp size"
+    static let webpMakingFooter = "default quality (medium) and size used when converting videos and images to webp in the background."
     static var keepVideos: String { "keep videos on this \(device)" }
     static let storedHere = "stored here"
     static let haptics = "haptics"

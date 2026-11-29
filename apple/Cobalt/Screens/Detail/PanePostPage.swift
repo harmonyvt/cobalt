@@ -424,11 +424,8 @@ struct PostActions {
             // Direct link lives in the hold-press picker on `copy share link`.
             return nil
         case .makeWebp, .anotherWebp:
-            let title = choice == .anotherWebp && !primary ? Copy.Media.anotherWebp
-                : (item.webpCount > 0 ? Copy.Media.makeAnotherWebp : Copy.Media.makeAWebp)
-            return PaneAction(title, systemImage: Symbol.Media.makeWebp, needsServer: true, id: "make-webp") {
-                shellMakeWebp(item)
-                leave()
+            return PaneAction("Convert WebP", systemImage: "arrow.triangle.2.circlepath", needsServer: true, id: "make-webp") {
+                Task { await controller.queueWebp(for: item) }
             }
         case .savePhotos:
             return savePhotosAction(inItem: false)
@@ -484,15 +481,14 @@ struct PostActions {
         case .savePhotos:
             return savePhotosAction(inItem: true)
         case .makeWebp:
-            return PaneAction(Copy.Gallery.makeAWebp, systemImage: Symbol.Media.makeWebp, needsServer: true, id: "make-webp") {
-                if controller.makeWebp(ofItem: r, in: item) { leave() }
+            return PaneAction("Convert WebP", systemImage: "arrow.triangle.2.circlepath", needsServer: true, id: "make-webp") {
+                _ = controller.queueWebp(ofItem: r, in: item)
             }
         case .animatedWebp:
-            let state = controller.animatedWebpStep(for: r, in: item)
             return PaneAction(
-                Copy.Gallery.animatedWebp, systemImage: state == .done ? Symbol.checkmark : Symbol.Gallery.animatedWebp,
-                needsServer: true, disabled: state == .working, working: state == .working, id: "animated-webp"
-            ) { Task { await controller.makeAnimatedWebp(of: r, in: item) } }
+                "Convert WebP", systemImage: "arrow.triangle.2.circlepath",
+                needsServer: true, id: "animated-webp"
+            ) { Task { await controller.queueAnimatedWebp(of: r, in: item) } }
         }
     }
 

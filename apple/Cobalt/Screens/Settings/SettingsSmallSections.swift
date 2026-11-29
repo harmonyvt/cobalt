@@ -9,6 +9,7 @@ struct SettingsMakingSection: View {
     private var settings: CobaltKit.Settings { model.settings }
 
     var body: some View {
+        let widths = model.capabilities.limits.webpWidths
         Section {
             Picker(selection: Binding(get: { settings.webpQuality }, set: { settings.webpQuality = $0 })) {
                 ForEach(WebpQuality.allCases, id: \.self) { q in
@@ -17,8 +18,19 @@ struct SettingsMakingSection: View {
             } label: {
                 Label(Copy.webpQuality, systemImage: Symbol.quality)
             }
+            if widths.count > 1 {
+                Picker(selection: Binding(get: { settings.webpWidth }, set: { settings.webpWidth = $0 })) {
+                    ForEach(widths, id: \.self) { w in
+                        Text(Copy.widthName(w)).tag(w)
+                    }
+                } label: {
+                    Label(Copy.webpWidth, systemImage: Symbol.width)
+                }
+            }
         } header: {
             SettingsRows.header(Copy.groupMaking)
+        } footer: {
+            SettingsRows.footer(Copy.webpMakingFooter)
         }
     }
 }

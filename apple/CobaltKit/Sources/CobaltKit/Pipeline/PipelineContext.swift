@@ -132,6 +132,8 @@ final class PipelineContext {
     /// Set by `AppModel`: a gallery finished saving or something was made from one (R8: an older file may be gone), so
     /// the library re-reads the post.
     var galleryChanged: (@MainActor () -> Void)?
+    /// Set by `AppModel`: a video WebP render finished on the server, so the library re-reads the post and its new tab.
+    var webpFinished: (@MainActor () -> Void)?
     /// Set by `AppModel`: the server deleted these library files (a make replaced them), so the library drops them now.
     var libraryDropped: (@MainActor ([String]) -> Void)?
 
