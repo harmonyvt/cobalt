@@ -1305,15 +1305,48 @@ struct FullScreenStudioVideo: View {
                         .tracking(0.6)
 
                     LazyVGrid(columns: columns, spacing: 8) {
-                        if studio.controller.canMakeWebp(item) {
+                        if rendition.isItem, studio.controller.canMakeWebp(ofItem: rendition, in: item) {
                             toolTile(
-                                title: item.webpCount > 0 ? "Another WebP" : "Make WebP",
+                                title: "Animated WebP",
+                                symbol: Symbol.Media.makeWebp
+                            ) {
+                                if studio.controller.makeWebp(ofItem: rendition, in: item) {
+                                    finish()
+                                    studio.leave()
+                                } else if let notice = studio.controller.notice {
+                                    showToast(notice)
+                                }
+                            }
+                            .disabled(studio.controller.isDeleting)
+                        } else if studio.controller.canMakeAnimatedWebp(of: rendition, in: item) {
+                            let step = studio.controller.animatedWebpStep(for: rendition, in: item)
+                            toolTile(
+                                title: "Animated WebP",
+                                symbol: step == .done ? Symbol.checkmark : Symbol.Gallery.animatedWebp,
+                                working: step == .working,
+                                done: step == .done
+                            ) {
+                                Task {
+                                    showToast(DetailWords.animatedWebpAsked)
+                                    await studio.controller.makeAnimatedWebp(of: rendition, in: item)
+                                    if studio.controller.animatedWebpStep(for: rendition, in: item) == .done {
+                                        showToast("Animated WebP ready")
+                                    } else if let notice = studio.controller.notice {
+                                        showToast(notice)
+                                    }
+                                }
+                            }
+                            .disabled(step == .working || studio.controller.isDeleting)
+                        } else if studio.controller.canMakeWebp(item) {
+                            toolTile(
+                                title: item.webpCount > 0 ? "Another WebP" : "Animated WebP",
                                 symbol: Symbol.Media.makeWebp
                             ) {
                                 finish()
                                 studio.leave()
                                 shell.makeWebp(item)
                             }
+                            .disabled(studio.controller.isDeleting)
                         }
 
                         if RenditionPhotos.canSave(rendition) {

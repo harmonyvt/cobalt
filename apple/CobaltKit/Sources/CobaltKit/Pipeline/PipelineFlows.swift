@@ -1310,14 +1310,14 @@ extension Pipeline {
 }
 
 extension Pipeline {
-    /// Library "trim a new webp": reuse the post's open session, or reopen one from its private copy.
+    /// Library "trim a new webp": reuse the post's open session, or reopen one from its stored video file.
     func resumeFromLibrary(_ post: LibraryPost) {
         let linkInfo = post.link.flatMap { LinkInfo($0) }
         begin(input: linkInfo.map { .link($0) })
-        let privateCopy = post.files.first { $0.role == .privateCopy }
+        let sourceFile = post.files.first { $0.role == .privateCopy } ?? post.files.first { $0.role != .webp }
         let m = MediaInfo(
-            name: post.title ?? post.ref ?? post.id, duration: post.duration ?? privateCopy?.duration,
-            width: post.width, height: post.height, bytes: privateCopy?.bytes, isImage: false)
+            name: post.title ?? post.ref ?? post.id, duration: post.duration ?? sourceFile?.duration,
+            width: post.width, height: post.height, bytes: sourceFile?.bytes, isImage: false)
         media = m
         titleItemID = post.files.first?.id
         let open = post.session.flatMap { $0.status == .ready && $0.expiresAt > ctx.clock.now() ? $0.id : nil }
@@ -1330,7 +1330,7 @@ extension Pipeline {
             let sid: String
             if let open {
                 sid = open
-            } else if let item = privateCopy {
+            } else if let item = sourceFile {
                 let created: StudioCreated
                 do { created = try await p.openStudioRetrying(p.ctx.client, link: nil, item: item.id) }
                 catch { p.releaseLine(); throw error }

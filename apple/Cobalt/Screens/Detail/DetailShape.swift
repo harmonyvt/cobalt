@@ -45,7 +45,8 @@ extension Rendition {
         case .video:
             if let ext = local?.fileURL?.pathExtension.lowercased() ?? local?.name.split(separator: ".").last.map({ $0.lowercased() }),
                Self.stillExtensions.contains(ext) { return true }
-            return file?.contentType?.lowercased().hasPrefix("image/") == true && file?.contentType?.lowercased() != "image/gif"
+            let type = (file?.contentType ?? hosted?.contentType)?.lowercased()
+            return type?.hasPrefix("image/") == true && type != "image/gif"
         default: return false
         }
     }

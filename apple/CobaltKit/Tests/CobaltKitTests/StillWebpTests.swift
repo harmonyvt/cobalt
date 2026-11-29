@@ -253,5 +253,180 @@ struct StillWebpUpdateTests {
         #expect(library.posts.first?.files.count == 2)
         #expect(library.posts.first?.files.contains { $0.id == "m1" } == true)
     }
-}
 
+    @Test func hostedOnlyStillAndMadeStillRenditionsAreEligibleForAnimatedWebp() throws {
+        let h = Harness(.galleryOne)
+        let app = h.app
+
+        let hostedPhoto = LibraryFile(
+            id: "hosted-photo-1", kind: .public, source: .studio, name: "still.jpg",
+            url: URL(string: "https://media.example.com/hosted-photo-1.jpg"),
+            contentType: "image/jpeg", bytes: 90_000, width: 1080, height: 1080,
+            duration: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            deletable: true
+        )
+        let hostedPost = LibraryPost(
+            id: "hosted-post-1", link: nil,
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            files: [hostedPhoto]
+        )
+        let hostedItem = try #require(MediaItem.merge(local: nil, post: hostedPost))
+        let hostedRendition = try #require(hostedItem.renditions.first)
+        #expect(hostedRendition.file == nil)
+        #expect(hostedRendition.hosted?.id == "hosted-photo-1")
+        #expect(app.canMakeAnimatedWebp(of: hostedRendition, in: hostedItem))
+
+        let cropFile = LibraryFile(
+            id: "crop-1", kind: .private, source: .studio, name: "crop.png",
+            url: URL(string: "https://media.example.com/crop-1.png"),
+            contentType: "image/png", bytes: 50_000, width: 512, height: 512,
+            duration: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_010),
+            deletable: true, galleryRole: .crop
+        )
+        let cropRendition = Rendition(
+            id: "m:crop-1", kind: .crop(of: 0, spec: nil), file: cropFile,
+            createdAt: cropFile.createdAt
+        )
+        let galleryImgFile = LibraryFile(
+            id: "gimg-1", kind: .private, source: .studio, name: "grid.jpg",
+            url: URL(string: "https://media.example.com/gimg-1.jpg"),
+            contentType: "image/jpeg", bytes: 70_000, width: 1200, height: 800,
+            duration: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_020),
+            deletable: true, galleryRole: .slideshow
+        )
+        let galleryImgRendition = Rendition(
+            id: "m:gimg-1", kind: .galleryImage(layout: .grid2, number: 1), file: galleryImgFile,
+            createdAt: galleryImgFile.createdAt
+        )
+        let existingAnim = Rendition(
+            id: "m:anim-1", kind: .animated(item: 0), file: cropFile,
+            createdAt: cropFile.createdAt
+        )
+        let existingWebp = Rendition(
+            id: "f:webp-1", kind: .webp(number: 1), file: cropFile,
+            createdAt: cropFile.createdAt
+        )
+
+        #expect(app.canMakeAnimatedWebp(of: cropRendition, in: hostedItem))
+        #expect(app.canMakeAnimatedWebp(of: galleryImgRendition, in: hostedItem))
+        #expect(!app.canMakeAnimatedWebp(of: existingAnim, in: hostedItem))
+        #expect(!app.canMakeAnimatedWebp(of: existingWebp, in: hostedItem))
+    }
+
+    @Test func hostedOnlyStillAndCropReopenFromTheirOwnFileID() async throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var paths: [String] = []
+            func record(_ path: String) {
+                lock.lock(); defer { lock.unlock() }
+                paths.append(path)
+            }
+            var snapshot: [String] {
+                lock.lock(); defer { lock.unlock() }
+                return paths
+            }
+        }
+        let recorder = Recorder()
+        let server = try await LoopbackServer.start { req in
+            let path = req.path.split(separator: "?").first.map(String.init) ?? req.path
+            recorder.record("\(req.method) \(path)")
+            if path.hasPrefix("/library/items/") && path.hasSuffix("/studio") {
+                return .json(#"{"id":"reopened-sid","status":"ready"}"#, status: 201)
+            }
+            if path.hasPrefix("/studio/reopened-sid/slideshow") {
+                return .json(#"{"job":"job-1"}"#, status: 202)
+            }
+            if path.hasPrefix("/studio/reopened-sid") {
+                return .json(#"{"id":"reopened-sid","status":"ready","created_at":1800000000000,"expires_at":1900000000000,"item_count":1}"#)
+            }
+            return .json(#"{"status":"ok"}"#)
+        }
+        defer { server.stop() }
+
+        let h = Harness(.galleryOne)
+        let app = h.app
+        app.ctxForTests.client = HTTPCobaltClient(baseURL: server.base, apiKey: { "k" })
+
+        let hostedPhoto = LibraryFile(
+            id: "hosted-photo-1", kind: .public, source: .studio, name: "still.jpg",
+            url: URL(string: "https://media.example.com/hosted-photo-1.jpg"),
+            contentType: "image/jpeg", bytes: 90_000, width: 1080, height: 1080,
+            duration: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            deletable: true
+        )
+        let hostedPost = LibraryPost(
+            id: "hosted-post-1", link: nil,
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            files: [hostedPhoto]
+        )
+        let hostedItem = try #require(MediaItem.merge(local: nil, post: hostedPost))
+        let hostedRendition = try #require(hostedItem.renditions.first)
+        let job1 = try await app.makeAnimatedWebp(of: hostedRendition, in: hostedItem)
+        app.queue.dismiss(job1.id)
+        #expect(recorder.snapshot.contains("POST /library/items/hosted-photo-1/studio"))
+
+        // Even when the post has a live gallery session, a made crop must reopen its own file id.
+        let liveSession = LibrarySession(
+            id: "live-gallery-sid", status: .ready, expiresAt: Date().addingTimeInterval(600),
+            sourceURL: URL(string: "https://media.example.com/live-gallery-sid")!
+        )
+        let galleryPost = LibraryPost(
+            id: "gallery-post-1", link: URL(string: "https://x.com/a/status/1"),
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            session: liveSession, files: [hostedPhoto], kind: .gallery, itemCount: 2
+        )
+        let galleryItem = try #require(MediaItem.merge(local: nil, post: galleryPost))
+        let cropFile = LibraryFile(
+            id: "crop-file-9", kind: .private, source: .studio, name: "crop.png",
+            url: URL(string: "https://media.example.com/crop-file-9.png"),
+            contentType: "image/png", bytes: 50_000, width: 512, height: 512,
+            duration: nil, createdAt: Date(timeIntervalSince1970: 1_800_000_010),
+            deletable: true, galleryRole: .crop
+        )
+        let cropRendition = Rendition(id: "m:crop-file-9", kind: .crop(of: 0, spec: nil), file: cropFile, createdAt: cropFile.createdAt)
+        let job2 = try await app.makeAnimatedWebp(of: cropRendition, in: galleryItem)
+        app.queue.dismiss(job2.id)
+        #expect(recorder.snapshot.contains("POST /library/items/crop-file-9/studio"))
+    }
+
+    @Test func hostedOnlyVideoReopensFromLibraryItemWithoutSourceLink() async throws {
+        let opened = AsyncStream<String>.makeStream()
+        let server = try await LoopbackServer.start { req in
+            let path = req.path.split(separator: "?").first.map(String.init) ?? req.path
+            if path.hasPrefix("/library/items/") && path.hasSuffix("/studio") {
+                opened.continuation.yield(path)
+                return .json(#"{"id":"reopened-vid","status":"ready"}"#, status: 201)
+            }
+            if path.hasPrefix("/studio/reopened-vid") {
+                return .json(#"{"id":"reopened-vid","status":"ready","duration":4.2,"width":720,"height":1280}"#)
+            }
+            return .json(#"{"status":"ok"}"#)
+        }
+        defer { server.stop() }
+
+        let h = Harness(.galleryOne)
+        h.app.ctxForTests.client = HTTPCobaltClient(baseURL: server.base, apiKey: { "k" })
+
+        let hostedVideo = LibraryFile(
+            id: "hosted-vid-1", kind: .public, source: .studio, name: "clip.mp4",
+            url: URL(string: "https://media.example.com/hosted-vid-1.mp4"),
+            contentType: "video/mp4", bytes: 1_500_000, width: 720, height: 1280,
+            duration: 4.2, createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            deletable: true
+        )
+        let post = LibraryPost(
+            id: "upload-post-1", link: nil,
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            files: [hostedVideo]
+        )
+
+        h.pipeline.resumeFromLibrary(post)
+        var reopenedPath: String?
+        for await path in opened.stream {
+            reopenedPath = path
+            break
+        }
+        h.pipeline.reset()
+        #expect(reopenedPath == "/library/items/hosted-vid-1/studio")
+    }
+}

@@ -67,15 +67,17 @@ extension AppModel {
     /// The photo types the server can make an animated webp from (HEIC has no decoder there).
     static let animatedWebpTypes: Set<String> = ["image/jpeg", "image/png", "image/webp"]
 
-    /// Whether `rendition` is a photo the server can turn into an animated webp of itself (APP-API-CONTRACT 18.14): a photo
-    /// of a gallery or a single photo, which the library lists (the server makes it from its stored original).
+    /// Whether `rendition` is a still photo the server can turn into an animated webp of itself (APP-API-CONTRACT 18.14):
+    /// a photo of a gallery, a single photo, a crop, or a gallery image listed by the library (the server makes it from its
+    /// stored original).
     public func canMakeAnimatedWebp(of rendition: Rendition, in item: MediaItem) -> Bool {
-        guard !isHiddenPost(item), capabilities.stillWebp, capabilities.studio, let file = rendition.file,
+        guard !isHiddenPost(item), capabilities.stillWebp, capabilities.studio,
+              let file = rendition.file ?? rendition.hosted,
               Self.animatedWebpTypes.contains(file.contentType?.lowercased() ?? "")
         else { return false }
         switch rendition.kind {
         case .item(_, let type): return type == .photo
-        case .video: return true
+        case .video, .crop, .galleryImage: return true
         default: return false
         }
     }
@@ -108,17 +110,23 @@ extension AppModel {
     /// first (`POST /library/items/<id>/studio`: a photo session, ready in a few seconds).
     @discardableResult
     public func makeAnimatedWebp(of rendition: Rendition, in item: MediaItem) async throws -> Job {
-        guard canMakeAnimatedWebp(of: rendition, in: item), let file = rendition.file else { throw PipelineFailure.unsupported }
+        guard canMakeAnimatedWebp(of: rendition, in: item),
+              let file = rendition.file ?? rendition.hosted
+        else { throw PipelineFailure.unsupported }
         if let active = animatedWebpJob(for: rendition, in: item) { return active }
         let index = rendition.itemIndex ?? 0
         let m = GalleryMake.slideshow(SlideshowPlan.still(index: index, quality: .high))
-        let known = item.post?.session?.id ?? item.post?.id ?? item.local?.sessionIDs.first
-        if let known, let job = queue.galleryJob(session: known) {
+        // Reuse the post's live gallery session only for its own items/single photo; a made crop or
+        // gallery image is its own stored file and must reopen from `file.id` so index 0 is that image.
+        let canReuseSession = !rendition.isMade
+        if canReuseSession,
+           let known = item.post?.session?.id ?? item.post?.id ?? item.local?.sessionIDs.first,
+           let job = queue.galleryJob(session: known) {
             await job.pipeline.make(m)
             return job
         }
         let sid: String
-        if let session = gallerySession(of: item) {
+        if canReuseSession, let session = gallerySession(of: item) {
             sid = session.id
         } else {
             sid = try await reopenPhoto(file.id)
@@ -180,12 +188,13 @@ extension AppModel {
               let sid = item.post?.session?.id ?? item.post?.id ?? item.local?.sessionIDs.first
         else { return false }
         let local = rendition.local?.fileURL
-        guard local != nil || rendition.file != nil else { return false }
+        let file = rendition.file ?? rendition.hosted
+        guard local != nil || file != nil else { return false }
         let info = MediaInfo(
             name: item.titleText, duration: rendition.duration, width: rendition.width, height: rendition.height,
             bytes: rendition.bytes, isImage: false)
         selectedTab = .save
-        pipeline.resume(session: sid, media: info, item: index, localFile: local, libraryItem: rendition.file?.id)
+        pipeline.resume(session: sid, media: info, item: index, localFile: local, libraryItem: file?.id)
         pipeline.targetMediaID = item.local?.id
         return true
     }

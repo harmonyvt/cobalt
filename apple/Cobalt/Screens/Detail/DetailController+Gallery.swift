@@ -241,7 +241,7 @@ extension DetailController {
     /// item's file is here or on the server.
     func canMakeWebp(ofItem r: Rendition, in item: MediaItem) -> Bool {
         guard !model.isHiddenPost(item), model.capabilities.gallery, model.capabilities.studio, r.isMotionItem else { return false }
-        guard r.local?.fileURL != nil || r.file != nil else { return false }
+        guard r.local?.fileURL != nil || r.file != nil || r.hosted != nil else { return false }
         if let session = item.post?.session { return session.status == .ready && session.expiresAt > Date() }
         return item.post != nil || item.local?.sessionIDs.first != nil
     }

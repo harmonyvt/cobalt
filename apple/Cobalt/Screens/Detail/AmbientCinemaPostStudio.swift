@@ -226,6 +226,83 @@ struct AmbientCinemaPostStudio: View {
         hasTranscript ? [.access, .tools, .transcript] : [.access, .tools]
     }
 
+    private enum WebPConversionAction {
+        case classicVideo(hasExisting: Bool)
+        case galleryMotionItem(Rendition)
+        case stillImage(Rendition)
+
+        var tileTitle: String {
+            switch self {
+            case .classicVideo(let hasExisting): return hasExisting ? "Another WebP" : "Animated WebP"
+            case .galleryMotionItem, .stillImage: return "Animated WebP"
+            }
+        }
+
+        var menuTitle: String {
+            switch self {
+            case .classicVideo(let hasExisting): return hasExisting ? "Another Animated WebP" : "Convert to Animated WebP"
+            case .galleryMotionItem, .stillImage: return "Convert to Animated WebP"
+            }
+        }
+
+        var accessibilityLabel: String { menuTitle }
+
+        var symbol: String {
+            switch self {
+            case .classicVideo, .galleryMotionItem: return Symbol.Media.makeWebp
+            case .stillImage: return Symbol.Gallery.animatedWebp
+            }
+        }
+    }
+
+    private var webpAction: WebPConversionAction? {
+        if let r = activeRendition {
+            if r.isItem, controller.canMakeWebp(ofItem: r, in: item) {
+                return .galleryMotionItem(r)
+            }
+            if controller.canMakeAnimatedWebp(of: r, in: item) {
+                return .stillImage(r)
+            }
+        }
+        if controller.canMakeWebp(item) {
+            return .classicVideo(hasExisting: item.webpCount > 0)
+        }
+        return nil
+    }
+
+    private func webpStep(for action: WebPConversionAction) -> DetailController.Step {
+        switch action {
+        case .stillImage(let r): return controller.animatedWebpStep(for: r, in: item)
+        case .classicVideo, .galleryMotionItem: return .idle
+        }
+    }
+
+    private func performWebpAction(_ action: WebPConversionAction) {
+        switch action {
+        case .classicVideo:
+            compactSheetOpen = false
+            context.leave()
+            shell.makeWebp(item)
+        case .galleryMotionItem(let r):
+            if controller.makeWebp(ofItem: r, in: item) {
+                compactSheetOpen = false
+                context.leave()
+            } else if let notice = controller.notice {
+                showToast(notice)
+            }
+        case .stillImage(let r):
+            Task {
+                showToast(DetailWords.animatedWebpAsked)
+                await controller.makeAnimatedWebp(of: r, in: item)
+                if controller.animatedWebpStep(for: r, in: item) == .done {
+                    showToast("Animated WebP ready")
+                } else if let notice = controller.notice {
+                    showToast(notice)
+                }
+            }
+        }
+    }
+
     private func resolvedStatusBarMetrics(containerSize: CGSize) -> DuoStatusAdjacentBarMetrics {
         // Real iPhone Duo hardware (iOS 27.3) drops SwiftUI button taps placed inside `y < safeArea.top`
         // via `.ignoresSafeArea(.top)`. Keep interactive chrome in native `studioToolbar` (`UINavigationBar`)
@@ -841,6 +918,14 @@ struct AmbientCinemaPostStudio: View {
             Divider()
         }
 
+        if let action = webpAction {
+            let step = webpStep(for: action)
+            Button(action.menuTitle, systemImage: step == .done ? Symbol.checkmark : action.symbol) {
+                performWebpAction(action)
+            }
+            .disabled(offline || step == .working || controller.isDeleting)
+        }
+
         Button(Copy.Library2.rename, systemImage: Symbol.Library.rename) {
             renameDraft = displayTitle
             showIdentityPopover = true
@@ -1005,6 +1090,10 @@ struct AmbientCinemaPostStudio: View {
                 if visibilityChanging {
                     ProgressView().controlSize(.mini).tint(.white)
                 }
+
+                if let action = webpAction {
+                    dockWebpPill(action)
+                }
             }
 
             HStack(spacing: 8) {
@@ -1123,6 +1212,18 @@ struct AmbientCinemaPostStudio: View {
                 }
             }
 
+            if let status = controller.animatedWebpStatus(for: item) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini).tint(.white)
+                    Text(status)
+                        .font(Font.cobalt(11.5, .medium, relativeTo: .caption))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 2)
+            }
+
             if offline {
                 Text(Copy.Pane.offlineNote)
                     .font(Font.cobalt(11.5, .regular, relativeTo: .caption))
@@ -1135,6 +1236,50 @@ struct AmbientCinemaPostStudio: View {
         .padding(11)
         .mediaGlassRounded(cornerRadius: 20, interactive: false)
         .frame(maxWidth: 560)
+    }
+
+    private func dockWebpPill(_ action: WebPConversionAction) -> some View {
+        let step = webpStep(for: action)
+        let working = step == .working
+        let done = step == .done
+        return Button {
+            performWebpAction(action)
+        } label: {
+            HStack(spacing: 4.5) {
+                if working {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                } else {
+                    Image(systemName: done ? Symbol.checkmark : action.symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(done ? "Ready" : "WebP")
+                    .font(Font.cobalt(11.5, .semibold, relativeTo: .caption2))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9.5)
+            .frame(height: 26)
+            .background(
+                done ? CobaltColor.success.opacity(0.85) : Color.white.opacity(0.14),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        done ? CobaltColor.success : Color.white.opacity(0.22),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(offline || working || controller.isDeleting)
+        .opacity((offline || controller.isDeleting) ? 0.5 : 1)
+        .fixedSize()
+        .accessibilityLabel(action.accessibilityLabel)
+        .accessibilityIdentifier("ambient.webpButton")
     }
 
     private func dockAudioTab(title: String, active: Bool, tint: Color = .white, action: @escaping () -> Void) -> some View {
@@ -1817,15 +1962,17 @@ struct AmbientCinemaPostStudio: View {
                 StudioDeckSectionLabel(text: "STUDIO ACTIONS")
 
                 LazyVGrid(columns: columns, spacing: 8) {
-                    if controller.canMakeWebp(item) {
+                    if let action = webpAction {
+                        let step = webpStep(for: action)
                         toolTile(
-                            title: item.webpCount > 0 ? "Another WebP" : "Make WebP",
-                            symbol: Symbol.Media.makeWebp
+                            title: action.tileTitle,
+                            symbol: step == .done ? Symbol.checkmark : action.symbol,
+                            working: step == .working,
+                            done: step == .done
                         ) {
-                            compactSheetOpen = false
-                            context.leave()
-                            shell.makeWebp(item)
+                            performWebpAction(action)
                         }
+                        .disabled(offline || step == .working || controller.isDeleting)
                     }
 
                     if item.detailShape == .gallery {

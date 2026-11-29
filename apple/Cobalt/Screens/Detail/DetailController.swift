@@ -138,11 +138,13 @@ final class DetailController {
         return previewFailsDeletes
     }
 
-    /// A way to make a webp from this media: the library's post (reopened when its session expired), or a
-    /// session this device still holds.
+    /// A way to make a webp from a classic video media: the library's post (reopened from its stored video when its
+    /// session expired), or a session this device still holds. Photos and galleries use per-item / still animated WebP.
     func canMakeWebp(_ item: MediaItem) -> Bool {
-        guard model.capabilities.studio, !model.isHiddenPost(item) else { return false }
-        if let post = item.post { return post.session != nil || post.link != nil }
+        guard item.detailShape == .classic, model.capabilities.studio, !model.isHiddenPost(item) else { return false }
+        if let post = item.post {
+            return post.session != nil || post.link != nil || post.files.contains { $0.role != .webp }
+        }
         return item.local?.original?.sessionID != nil || !(item.local?.sessionIDs.isEmpty ?? true)
     }
 
