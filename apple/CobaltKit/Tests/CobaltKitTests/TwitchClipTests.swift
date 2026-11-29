@@ -1736,6 +1736,249 @@ struct TwitchClipTests {
         #expect(handle.end?.state.phase == .done)
         #expect(handle.end?.state.headline == "clip saved to library")
     }
+
+    // MARK: - Preview-vs-Render Chat Layout & Band Parity
+
+    @Test func chatLayoutMetricsAreStrictlyScaleInvariantAcrossPreviewGifAndMP4() {
+        let orientations: [TwitchClipOrientation] = [.portrait, .landscape]
+        let placements: [TwitchClipChatPlacement] = [.band, .bottom, .seam, .top]
+        let looks: [TwitchClipChatLook] = [.liquidGlass, .clearText]
+        let scales: [Double] = [0.8, 1.0, 1.3, 1.6]
+
+        for orientation in orientations {
+            for placement in placements {
+                var edit = TwitchClipEditConfig()
+                edit.orientation = orientation
+                edit.chat.enabled = true
+                edit.chat.placement = placement
+                let rect = TwitchClipTimelineBridge.chatOverlayRect(for: edit)
+                let mp4Canvas = TwitchClipTimelineBridge.canvasSize(for: edit)
+
+                // Three viewport scales: ~22.7% iPad preview, 50% Studio GIF, 100% 1080p MP4
+                let previewFactor = 245.5 / Double(mp4Canvas.w)
+                let gifFactor = 0.5
+                let boxMP4 = (w: rect.w * Double(mp4Canvas.w), h: rect.h * Double(mp4Canvas.h))
+                let boxGIF = (w: boxMP4.w * gifFactor, h: boxMP4.h * gifFactor)
+                let boxPreview = (w: boxMP4.w * previewFactor, h: boxMP4.h * previewFactor)
+
+                for look in looks {
+                    for scale in scales {
+                        var chat = edit.chat
+                        chat.look = look
+                        chat.scale = scale
+
+                        let mMP4 = TwitchClipTimelineBridge.chatLayoutMetrics(boxWidth: boxMP4.w, boxHeight: boxMP4.h, orientation: orientation, chat: chat)
+                        let mGIF = TwitchClipTimelineBridge.chatLayoutMetrics(boxWidth: boxGIF.w, boxHeight: boxGIF.h, orientation: orientation, chat: chat)
+                        let mPre = TwitchClipTimelineBridge.chatLayoutMetrics(boxWidth: boxPreview.w, boxHeight: boxPreview.h, orientation: orientation, chat: chat)
+
+                        #expect(mMP4.usePerRowPills == (look == .liquidGlass && placement != .band))
+                        #expect(mGIF.usePerRowPills == mMP4.usePerRowPills)
+                        #expect(mPre.usePerRowPills == mMP4.usePerRowPills)
+
+                        // Every spatial metric must keep the exact same proportion to box width across all resolutions
+                        #expect(abs((mPre.fontSize / mPre.boxWidth) - (mMP4.fontSize / mMP4.boxWidth)) < 1e-6)
+                        #expect(abs((mGIF.fontSize / mGIF.boxWidth) - (mMP4.fontSize / mMP4.boxWidth)) < 1e-6)
+                        #expect(abs((mPre.padX / mPre.boxWidth) - (mMP4.padX / mMP4.boxWidth)) < 1e-6)
+                        #expect(abs((mPre.padY / mPre.boxHeight) - (mMP4.padY / mMP4.boxHeight)) < 1e-6)
+                        #expect(abs((mPre.maxTextWidth / mPre.boxWidth) - (mMP4.maxTextWidth / mMP4.boxWidth)) < 1e-6)
+                        #expect(abs((mPre.rowSpacing / mPre.fontSize) - (mMP4.rowSpacing / mMP4.fontSize)) < 1e-6)
+                        #expect(abs((mPre.badgeSide / mPre.fontSize) - (mMP4.badgeSide / mMP4.fontSize)) < 1e-6)
+                        #expect(abs((mPre.emoteHeight / mPre.fontSize) - (mMP4.emoteHeight / mMP4.fontSize)) < 1e-6)
+                        #expect(abs((mPre.pillPadX / mPre.fontSize) - (mMP4.pillPadX / mMP4.fontSize)) < 1e-6)
+                        #expect(abs((mPre.pillPadY / mPre.fontSize) - (mMP4.pillPadY / mMP4.fontSize)) < 1e-6)
+                    }
+                }
+            }
+        }
+
+        // Verify 160% scale on 1080p portrait band is NOT clamped at the legacy 42px cap
+        var highScale = TwitchClipChatConfig()
+        highScale.placement = .band
+        highScale.scale = 1.6
+        let m100 = TwitchClipTimelineBridge.chatLayoutMetrics(boxWidth: 1080, boxHeight: 384, orientation: .portrait, chat: TwitchClipChatConfig(placement: .band, scale: 1.0))
+        let m160 = TwitchClipTimelineBridge.chatLayoutMetrics(boxWidth: 1080, boxHeight: 384, orientation: .portrait, chat: highScale)
+        #expect(abs(m100.fontSize - 43.2) < 1e-6)
+        #expect(abs(m160.fontSize - 69.12) < 1e-6)
+        #expect(abs((m160.fontSize / m100.fontSize) - 1.6) < 1e-6)
+
+        // Verify PiP corner radius scales linearly with canvas short side (28px at 1080p)
+        #expect(abs(TwitchClipTimelineBridge.pipCornerRadius(canvasWidth: 1080, canvasHeight: 1920) - 28.0) < 1e-6)
+        #expect(abs(TwitchClipTimelineBridge.pipCornerRadius(canvasWidth: 540, canvasHeight: 960) - 14.0) < 1e-6)
+        #expect(abs(TwitchClipTimelineBridge.pipCornerRadius(canvasWidth: 1920, canvasHeight: 1080) - 28.0) < 1e-6)
+    }
+
+    @Test func maxVisibleChatLinesSupportsHeightBasedBandFilling() {
+        var cfg = TwitchClipEditConfig()
+        cfg.orientation = .portrait
+        cfg.chat.placement = .band
+        #expect(TwitchClipTimelineBridge.maxVisibleChatLines(for: cfg) == 8)
+        cfg.chat.placement = .bottom
+        #expect(TwitchClipTimelineBridge.maxVisibleChatLines(for: cfg) == 10)
+
+        cfg.orientation = .landscape
+        cfg.chat.placement = .band
+        #expect(TwitchClipTimelineBridge.maxVisibleChatLines(for: cfg) == 18)
+        cfg.chat.placement = .seam
+        #expect(TwitchClipTimelineBridge.maxVisibleChatLines(for: cfg) == 18)
+        cfg.chat.placement = .bottom
+        #expect(TwitchClipTimelineBridge.maxVisibleChatLines(for: cfg) == 10)
+    }
+
+    private static func readRGBAPixels(from image: CGImage) throws -> (width: Int, height: Int, bytes: [UInt8]) {
+        let w = image.width
+        let h = image.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: &bytes,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return (w, h, bytes)
+    }
+
+    @Test func bandRasterizerFillsUpperBandAndPlacesOrientationAwareSeparator() throws {
+        let entries: [RecordedChatEntry] = (1...8).map { idx in
+            RecordedChatEntry(
+                id: "b-\(idx)",
+                t: Double(idx),
+                login: "viewer\(idx)",
+                displayName: "Viewer\(idx)",
+                color: 0x66CCFF,
+                fragments: [.text("hello chat message number \(idx) in the band")]
+            )
+        }
+
+        // 1. Portrait 1080×384 band: separator on TOP edge, chat fills into upper half (no 32% top void)
+        var portraitChat = TwitchClipChatConfig()
+        portraitChat.placement = .band
+        portraitChat.look = .liquidGlass
+        portraitChat.scale = 1.0
+
+        let portraitImg = try #require(TwitchClipRenderer.rasterizeChatOverlay(
+            entries: entries,
+            inGap: false,
+            config: portraitChat,
+            size: CGSize(width: 1080, height: 384),
+            orientation: .portrait
+        ))
+        let p = try Self.readRGBAPixels(from: portraitImg)
+        let fillR = Int((TwitchClipChatLayoutMetrics.bandFillRGB.r * 255.0).rounded())
+        let sepR = Int((TwitchClipChatLayoutMetrics.bandSeparatorRGB.r * 255.0).rounded())
+
+        // Row y=0 (top edge of image) should be the horizontal separator
+        let topMidIdx = (0 * p.width + p.width / 2) * 4
+        #expect(abs(Int(p.bytes[topMidIdx]) - sepR) <= 4)
+
+        // Find topmost row containing bright chat text pixels (below separator)
+        var minTextY = p.height
+        var maxTextY = -1
+        for y in 4..<p.height {
+            for x in 0..<p.width {
+                let i = (y * p.width + x) * 4
+                let r = Int(p.bytes[i])
+                let g = Int(p.bytes[i + 1])
+                let b = Int(p.bytes[i + 2])
+                if max(r, max(g, b)) > fillR + 40 {
+                    minTextY = min(minTextY, y)
+                    maxTextY = max(maxTextY, y)
+                    break
+                }
+            }
+        }
+        // With 8 messages available at 100%, text should reach well into the upper half (top < 30% of band height)
+        // and stay below top padding (padY ≈ 15px)
+        #expect(minTextY >= 12)
+        #expect(minTextY < 115)
+        #expect(maxTextY > 340)
+
+        // 2. Landscape 499×1080 sidebar band: separator on LEFT edge, NOT top edge
+        let landscapeImg = try #require(TwitchClipRenderer.rasterizeChatOverlay(
+            entries: entries,
+            inGap: false,
+            config: portraitChat,
+            size: CGSize(width: 499, height: 1080),
+            orientation: .landscape
+        ))
+        let l = try Self.readRGBAPixels(from: landscapeImg)
+        let leftEdgeIdx = (540 * l.width + 0) * 4
+        let topMiddleIdx = (0 * l.width + 250) * 4
+        #expect(abs(Int(l.bytes[leftEdgeIdx]) - sepR) <= 4)
+        #expect(abs(Int(l.bytes[topMiddleIdx]) - fillR) <= 4)
+    }
+
+    @Test func rasterizerScalesAboveLegacyCapAndDrawsTallNewestRow() throws {
+        let shortEntry = RecordedChatEntry(
+            id: "s-1",
+            t: 1.0,
+            login: "tester",
+            displayName: "Tester",
+            color: 0xFFAA33,
+            fragments: [.text("hello world")]
+        )
+
+        func nonTransparentBounds(_ img: CGImage) throws -> (minY: Int, maxY: Int, count: Int) {
+            let px = try Self.readRGBAPixels(from: img)
+            var minY = px.height
+            var maxY = -1
+            var count = 0
+            for y in 0..<px.height {
+                for x in 0..<px.width {
+                    if px.bytes[(y * px.width + x) * 4 + 3] > 24 {
+                        minY = min(minY, y)
+                        maxY = max(maxY, y)
+                        count += 1
+                    }
+                }
+            }
+            return (minY, maxY, count)
+        }
+
+        let img100 = try #require(TwitchClipRenderer.rasterizeChatOverlay(
+            entries: [shortEntry],
+            inGap: false,
+            config: TwitchClipChatConfig(placement: .bottom, look: .clearText, scale: 1.0),
+            size: CGSize(width: 1080, height: 384),
+            orientation: .portrait
+        ))
+        let img160 = try #require(TwitchClipRenderer.rasterizeChatOverlay(
+            entries: [shortEntry],
+            inGap: false,
+            config: TwitchClipChatConfig(placement: .bottom, look: .clearText, scale: 1.6),
+            size: CGSize(width: 1080, height: 384),
+            orientation: .portrait
+        ))
+        let b100 = try nonTransparentBounds(img100)
+        let b160 = try nonTransparentBounds(img160)
+        let h100 = max(1, b100.maxY - b100.minY)
+        let h160 = max(1, b160.maxY - b160.minY)
+        // At 160% vs 100%, rendered text height must grow substantially (legacy 42px cap froze growth at ~1.08x)
+        #expect(Double(h160) / Double(h100) > 1.35)
+
+        // Single very tall wrapped message at 160% in a short box must still render non-empty pixels
+        let tallEntry = RecordedChatEntry(
+            id: "tall-1",
+            t: 2.0,
+            login: "longwriter",
+            displayName: "LongWriter",
+            color: 0x33FFAA,
+            fragments: [.text("this is a deliberately long chat message that wraps across multiple lines even at 160 percent scale")]
+        )
+        let tallImg = try #require(TwitchClipRenderer.rasterizeChatOverlay(
+            entries: [tallEntry],
+            inGap: false,
+            config: TwitchClipChatConfig(placement: .bottom, look: .liquidGlass, scale: 1.6),
+            size: CGSize(width: 1080, height: 150),
+            orientation: .portrait
+        ))
+        let tallBounds = try nonTransparentBounds(tallImg)
+        #expect(tallBounds.count > 1000)
+    }
 }
 
 @MainActor

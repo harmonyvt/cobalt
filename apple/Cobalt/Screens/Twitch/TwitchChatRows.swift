@@ -352,6 +352,9 @@ struct TwitchEmoteView: View {
 struct TwitchFlow: Layout {
     var spacing: CGFloat = 4
     var lineSpacing: CGFloat = 2
+    /// When `true`, `sizeThatFits` hugs the widest arranged row instead of expanding to `proposal.width`,
+    /// allowing per-message glass pills to wrap tightly around short chat lines.
+    var shrinkWrap: Bool = false
 
     struct Cache {
         var naturalSizes: [CGSize] = []
@@ -375,6 +378,9 @@ struct TwitchFlow: Layout {
         let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews, cache: &cache)
         let height = rows.reduce(0) { $0 + $1.height } + lineSpacing * CGFloat(max(0, rows.count - 1))
         let width = rows.map(\.width).max() ?? 0
+        if shrinkWrap {
+            return CGSize(width: min(proposal.width ?? width, width), height: height)
+        }
         return CGSize(width: proposal.width ?? width, height: height)
     }
 

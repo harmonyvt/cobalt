@@ -7,6 +7,11 @@ import Foundation
 import ImageIO
 import Synchronization
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // Off-main rendering engine for Twitch clip drafts (iOS & macOS):
 // 1. `renderChatGIF`: produces a compact, event-driven transparent animated GIF (`image/gif`) with real
@@ -385,6 +390,7 @@ public enum TwitchClipRenderer {
                 inGap: inGap,
                 config: config.chat,
                 size: size,
+                orientation: config.orientation,
                 at: sampleTime,
                 emoteAssets: emoteAssets
             ) else {
@@ -823,8 +829,9 @@ public enum TwitchClipRenderer {
         let chatBox = TwitchClipTimelineBridge.chatOverlayRect(for: config)
         let maxLines = TwitchClipTimelineBridge.maxVisibleChatLines(for: config)
         let hasBandBackdrop = config.chat.enabled && config.chat.placement == .band
+        let bandFill = TwitchClipChatLayoutMetrics.bandFillRGB
         let bandBackdropImage: CIImage? = hasBandBackdrop
-            ? CIImage(color: CIColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1))
+            ? CIImage(color: CIColor(red: bandFill.r, green: bandFill.g, blue: bandFill.b, alpha: 1))
                 .cropped(to: CGRect(
                     x: chatBox.x * outW,
                     y: outH - (chatBox.y + chatBox.h) * outH,
@@ -965,7 +972,8 @@ public enum TwitchClipRenderer {
                             .cropped(to: destRect)
 
                         if slot.isPiP {
-                            let masked = roundedPiP(positioned, in: destRect, radius: 28)
+                            let pipRadius = CGFloat(TwitchClipTimelineBridge.pipCornerRadius(canvasWidth: outW, canvasHeight: outH))
+                            let masked = roundedPiP(positioned, in: destRect, radius: pipRadius)
                             composite = masked.composited(over: composite)
                         } else {
                             composite = positioned.composited(over: composite)
@@ -997,6 +1005,7 @@ public enum TwitchClipRenderer {
                                 inGap: inGap,
                                 config: config.chat,
                                 size: CGSize(width: chatW, height: chatH),
+                                orientation: config.orientation,
                                 at: t,
                                 emoteAssets: emoteAssets
                             ) {
@@ -1224,12 +1233,13 @@ public enum TwitchClipRenderer {
         inGap: Bool,
         config: TwitchClipChatConfig,
         size: CGSize,
+        orientation: TwitchClipOrientation = .portrait,
         at time: Double = 0,
         emoteAssets: [URL: DecodedEmoteAsset] = [:]
     ) -> CGImage? {
         let w = max(2, Int(size.width.rounded()))
         let h = max(2, Int(size.height.rounded()))
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
             width: w,
@@ -1242,36 +1252,55 @@ public enum TwitchClipRenderer {
 
         ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
 
+        let metrics = TwitchClipTimelineBridge.chatLayoutMetrics(
+            boxWidth: Double(w),
+            boxHeight: Double(h),
+            orientation: orientation,
+            chat: config
+        )
+
         let isBand = config.placement == .band
         if isBand {
-            ctx.setFillColor(CGColor(red: 0.043, green: 0.043, blue: 0.043, alpha: 1))
+            let fill = TwitchClipChatLayoutMetrics.bandFillRGB
+            ctx.setFillColor(red: fill.r, green: fill.g, blue: fill.b, alpha: 1)
             ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-            // Subtle top separator line
-            ctx.setFillColor(CGColor(red: 0.22, green: 0.22, blue: 0.22, alpha: 1))
-            ctx.fill(CGRect(x: 0, y: CGFloat(h) - 1.5, width: CGFloat(w), height: 1.5))
+            // Subtle separator along the edge adjoining the video (top in portrait, left in landscape)
+            let sep = TwitchClipChatLayoutMetrics.bandSeparatorRGB
+            let sepW = CGFloat(metrics.bandSeparatorWidth)
+            ctx.setFillColor(red: sep.r, green: sep.g, blue: sep.b, alpha: 1)
+            if metrics.isBandHorizontalSeparator {
+                ctx.fill(CGRect(x: 0, y: CGFloat(h) - sepW, width: CGFloat(w), height: sepW))
+            } else {
+                ctx.fill(CGRect(x: 0, y: 0, width: sepW, height: CGFloat(h)))
+            }
         }
 
-        let baseFontSize = max(13.0, min(42.0, Double(w) * 0.036 * config.scale))
-        let padX = CGFloat(w) * (isBand ? 0.04 : 0.025)
-        let padY = CGFloat(h) * 0.04
-        let lineSpacing = CGFloat(baseFontSize) * 0.34
-        let pillPadX = CGFloat(baseFontSize) * 0.60
-        let pillPadY = CGFloat(baseFontSize) * 0.30
-        let maxTextWidth = max(60, CGFloat(w) - padX * 2 - (config.look == .liquidGlass && !isBand ? pillPadX * 2 : 0))
+        let baseFontSize = CGFloat(metrics.fontSize)
+        let padX = CGFloat(metrics.padX)
+        let padY = CGFloat(metrics.padY)
+        let rowSpacing = CGFloat(metrics.rowSpacing)
+        let pillPadX = CGFloat(metrics.pillPadX)
+        let pillPadY = CGFloat(metrics.pillPadY)
+        let usePill = metrics.usePerRowPills
+        let maxTextWidth = CGFloat(metrics.maxTextWidth)
 
         struct RenderedRow {
             let framesetter: CTFramesetter
             let textSize: CGSize
             let boxSize: CGSize
             let isPill: Bool
+            let isNotice: Bool
         }
 
         let itemsToDraw: [(attr: NSAttributedString, isNotice: Bool)]
         if inGap {
-            let noticeFont = CTFontCreateWithName("HelveticaNeue" as CFString, CGFloat(baseFontSize * 0.92), nil)
-            let attr = NSAttributedString(string: "chat was not recorded here", attributes: [
+            let noticeFont = systemCTFont(size: baseFontSize * 0.90, weight: .semibold)
+            let accent = TwitchClipChatLayoutMetrics.gapAccentRGB
+            let noticeColor = CGColor(colorSpace: colorSpace, components: [accent.r, accent.g, accent.b, 1.0])
+                ?? CGColor(red: accent.r, green: accent.g, blue: accent.b, alpha: 1.0)
+            let attr = NSAttributedString(string: "● chat was not recorded here", attributes: [
                 kCTFontAttributeName as NSAttributedString.Key: noticeFont,
-                kCTForegroundColorAttributeName as NSAttributedString.Key: CGColor(red: 1, green: 1, blue: 1, alpha: 0.72),
+                kCTForegroundColorAttributeName as NSAttributedString.Key: noticeColor,
             ])
             itemsToDraw = [(attr, true)]
         } else {
@@ -1280,7 +1309,7 @@ public enum TwitchClipRenderer {
                     buildAttributedLine(
                         entry: entry,
                         config: config,
-                        fontSize: CGFloat(baseFontSize),
+                        metrics: metrics,
                         at: time,
                         emoteAssets: emoteAssets
                     ),
@@ -1289,39 +1318,59 @@ public enum TwitchClipRenderer {
             }
         }
 
-        let usePill = config.look == .liquidGlass && !isBand
         var rows: [RenderedRow] = []
+        rows.reserveCapacity(itemsToDraw.count)
         for item in itemsToDraw {
             let fs = CTFramesetterCreateWithAttributedString(item.attr)
+            let rowUsePill = item.isNotice ? true : usePill
+            let rowMaxTextWidth = max(12.0, CGFloat(w) - padX * 2 - (rowUsePill ? pillPadX * 2 : 0))
             let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
                 fs, CFRange(location: 0, length: 0), nil,
-                CGSize(width: maxTextWidth, height: CGFloat(h) * 0.5),
+                CGSize(width: rowMaxTextWidth, height: .greatestFiniteMagnitude),
                 nil
             )
-            let tw = ceil(min(maxTextWidth, max(20, suggested.width)))
-            let th = ceil(max(CGFloat(baseFontSize * 1.25), suggested.height))
-            let bw = usePill ? min(CGFloat(w) - padX * 2, tw + pillPadX * 2) : tw
-            let bh = usePill ? th + pillPadY * 2 : th
-            rows.append(RenderedRow(framesetter: fs, textSize: CGSize(width: tw, height: th), boxSize: CGSize(width: bw, height: bh), isPill: usePill))
+            let tw = ceil(min(rowMaxTextWidth, max(12, suggested.width)))
+            let th = ceil(max(baseFontSize * 1.22, suggested.height))
+            let bw = rowUsePill ? min(CGFloat(w) - padX * 2, tw + pillPadX * 2) : tw
+            let bh = rowUsePill ? th + pillPadY * 2 : th
+            rows.append(RenderedRow(
+                framesetter: fs,
+                textSize: CGSize(width: tw, height: th),
+                boxSize: CGSize(width: bw, height: bh),
+                isPill: rowUsePill,
+                isNotice: item.isNotice
+            ))
         }
 
-        // Bottom-aligned stack (in CG coordinates, y = 0 is bottom, so start at padY and walk upward from newest -> oldest!)
+        // Bottom-aligned stack (in CG coordinates, y = 0 is bottom, so start at padY and walk upward from newest -> oldest).
+        // Always draws at least the newest row so a very tall message at 160% scale never renders blank.
+        let maxY = CGFloat(h) - padY
         var yCursor = padY
+        var drawnCount = 0
         for row in rows.reversed() {
-            if yCursor + row.boxSize.height > CGFloat(h) - padY * 0.5 {
+            if drawnCount > 0 && yCursor + row.boxSize.height > maxY + 0.5 {
                 break
             }
             let boxRect = CGRect(x: padX, y: yCursor, width: row.boxSize.width, height: row.boxSize.height)
-            if row.isPill {
-                let radius = min(row.boxSize.height * 0.45, CGFloat(baseFontSize) * 0.85)
+            if row.isNotice {
+                let radius = row.boxSize.height * 0.5
+                let capsulePath = CGPath(roundedRect: boxRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(capsulePath)
+                ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 0.65)
+                ctx.fillPath()
+                ctx.restoreGState()
+            } else if row.isPill {
+                let radius = min(row.boxSize.height * 0.45, CGFloat(metrics.pillCornerRadius))
                 let pillPath = CGPath(roundedRect: boxRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                let fill = TwitchClipChatLayoutMetrics.pillFillRGBA
                 ctx.saveGState()
                 ctx.addPath(pillPath)
-                ctx.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 0.58))
+                ctx.setFillColor(red: fill.r, green: fill.g, blue: fill.b, alpha: fill.a)
                 ctx.fillPath()
                 ctx.addPath(pillPath)
-                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.24))
-                ctx.setLineWidth(max(1.0, CGFloat(baseFontSize) * 0.055))
+                ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: TwitchClipChatLayoutMetrics.pillStrokeAlpha)
+                ctx.setLineWidth(CGFloat(metrics.pillStrokeWidth))
                 ctx.strokePath()
                 ctx.restoreGState()
             }
@@ -1329,7 +1378,7 @@ public enum TwitchClipRenderer {
             let textRect = CGRect(
                 x: boxRect.minX + (row.isPill ? pillPadX : 0),
                 y: boxRect.minY + (row.isPill ? pillPadY : 0),
-                width: row.textSize.width + 2,
+                width: min(maxTextWidth, row.textSize.width) + 2,
                 height: row.textSize.height + 2
             )
             let path = CGPath(rect: textRect, transform: nil)
@@ -1337,17 +1386,20 @@ public enum TwitchClipRenderer {
 
             ctx.saveGState()
             if !row.isPill {
+                let shadowOffset = max(1.0, baseFontSize * 0.04)
+                let shadowBlur = max(1.5, baseFontSize * 0.11)
                 ctx.setShadow(
-                    offset: CGSize(width: 0, height: -1.5),
-                    blur: 4.5,
-                    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.92)
+                    offset: CGSize(width: 0, height: -shadowOffset),
+                    blur: shadowBlur,
+                    color: CGColor(red: 0, green: 0, blue: 0, alpha: config.look == .clearText ? 0.95 : 0.45)
                 )
             }
             CTFrameDraw(frame, ctx)
             drawInlineRuns(in: frame, textRect: textRect, ctx: ctx, colorSpace: colorSpace)
             ctx.restoreGState()
 
-            yCursor += row.boxSize.height + lineSpacing
+            yCursor += row.boxSize.height + rowSpacing
+            drawnCount += 1
         }
 
         return ctx.makeImage()
@@ -1512,23 +1564,58 @@ public enum TwitchClipRenderer {
         out.append(NSAttributedString(string: "\u{FFFC}", attributes: attrs))
     }
 
+    private enum ChatFontWeight {
+        case medium
+        case semibold
+        case bold
+    }
+
+    private static func systemCTFont(size: CGFloat, weight: ChatFontWeight) -> CTFont {
+        let clampedSize = max(1.0, size)
+        #if canImport(UIKit)
+        let uiWeight: UIFont.Weight
+        switch weight {
+        case .medium: uiWeight = .medium
+        case .semibold: uiWeight = .semibold
+        case .bold: uiWeight = .bold
+        }
+        return UIFont.systemFont(ofSize: clampedSize, weight: uiWeight) as CTFont
+        #elseif canImport(AppKit)
+        let nsWeight: NSFont.Weight
+        switch weight {
+        case .medium: nsWeight = .medium
+        case .semibold: nsWeight = .semibold
+        case .bold: nsWeight = .bold
+        }
+        return NSFont.systemFont(ofSize: clampedSize, weight: nsWeight) as CTFont
+        #else
+        return CTFontCreateWithName(
+            (weight == .medium ? "HelveticaNeue-Medium" : "HelveticaNeue-Bold") as CFString,
+            clampedSize,
+            nil
+        )
+        #endif
+    }
+
     private static func buildAttributedLine(
         entry: RecordedChatEntry,
         config: TwitchClipChatConfig,
-        fontSize: CGFloat,
+        metrics: TwitchClipChatLayoutMetrics,
         at time: Double,
         emoteAssets: [URL: DecodedEmoteAsset]
     ) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        let boldFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
-        let regularFont = CTFontCreateWithName("HelveticaNeue" as CFString, fontSize, nil)
-        let spacerFont = CTFontCreateWithName("HelveticaNeue" as CFString, fontSize * 0.45, nil)
+        let fontSize = CGFloat(metrics.fontSize)
+        let boldFont = systemCTFont(size: fontSize, weight: .bold)
+        let semiboldFont = systemCTFont(size: fontSize, weight: .semibold)
+        let bodyFont = systemCTFont(size: fontSize, weight: .medium)
+        let spacerFont = systemCTFont(size: max(1.0, fontSize * 0.55), weight: .medium)
         let white = CGColor(red: 1, green: 1, blue: 1, alpha: 0.96)
         let colonColor = CGColor(red: 1, green: 1, blue: 1, alpha: 0.65)
 
         func appendSpace() {
             out.append(NSAttributedString(string: " ", attributes: [
-                kCTFontAttributeName as NSAttributedString.Key: regularFont,
+                kCTFontAttributeName as NSAttributedString.Key: bodyFont,
                 kCTForegroundColorAttributeName as NSAttributedString.Key: white,
             ]))
         }
@@ -1542,8 +1629,8 @@ public enum TwitchClipRenderer {
 
         // 1. Badges (real bitmap when fetched, compact colored glyph fallback otherwise)
         if config.showBadges && !entry.badges.isEmpty {
-            let badgeFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize * 0.72, nil)
-            let badgeH = fontSize * 1.05
+            let badgeFont = systemCTFont(size: fontSize * 0.72, weight: .bold)
+            let badgeH = CGFloat(metrics.badgeSide)
             for badge in entry.badges.prefix(3) {
                 if let asset = emoteAssets[badge.url] {
                     let img = badge.animated ? asset.frame(at: time) : asset.frames[0]
@@ -1554,7 +1641,7 @@ public enum TwitchClipRenderer {
                         descent: badgeH * 0.20,
                         images: [(img, aspect)]
                     )
-                    appendInlineAttachment(attachment, to: out, font: regularFont)
+                    appendInlineAttachment(attachment, to: out, font: bodyFont)
                     appendTightSpace()
                 } else {
                     let tag = badgeSymbol(for: badge)
@@ -1579,24 +1666,25 @@ public enum TwitchClipRenderer {
         if entry.isAction {
             appendSpace()
         } else {
-            out.append(NSAttributedString(string: ": ", attributes: [
-                kCTFontAttributeName as NSAttributedString.Key: regularFont,
+            out.append(NSAttributedString(string: ":", attributes: [
+                kCTFontAttributeName as NSAttributedString.Key: boldFont,
                 kCTForegroundColorAttributeName as NSAttributedString.Key: colonColor,
             ]))
+            appendSpace()
         }
 
         // 3. Message fragments (real inline 7TV/Twitch emotes & zero-width stacks + space-preserving text)
         let bodyColor = entry.isAction ? nameColor : white
-        let emoteH = fontSize * 1.38
+        let emoteH = CGFloat(metrics.emoteHeight)
         var needsSpace = false
 
-        func appendTextRun(_ text: String, bold: Bool = false) {
+        func appendTextRun(_ text: String, font: CTFont? = nil) {
             guard !text.isEmpty else { return }
             if needsSpace, let first = text.first, !first.isWhitespace {
                 appendSpace()
             }
             out.append(NSAttributedString(string: text, attributes: [
-                kCTFontAttributeName as NSAttributedString.Key: bold ? boldFont : regularFont,
+                kCTFontAttributeName as NSAttributedString.Key: font ?? bodyFont,
                 kCTForegroundColorAttributeName as NSAttributedString.Key: bodyColor,
             ]))
             needsSpace = text.last.map { !$0.isWhitespace } ?? false
@@ -1626,11 +1714,11 @@ public enum TwitchClipRenderer {
             }
             let attachment = InlineAttachment(
                 width: emoteH * resolvedAspect,
-                ascent: emoteH * 0.76,
-                descent: emoteH * 0.24,
+                ascent: emoteH * 0.78,
+                descent: emoteH * 0.22,
                 images: layers
             )
-            appendInlineAttachment(attachment, to: out, font: regularFont)
+            appendInlineAttachment(attachment, to: out, font: bodyFont)
             needsSpace = true
         }
 
@@ -1659,12 +1747,29 @@ public enum TwitchClipRenderer {
                 appendEmoteStack(base: base, overlays: overlays)
                 idx += 1
             case .mention(let m):
-                appendTextRun("@\(m)", bold: true)
+                appendTextRun("@\(m)", font: semiboldFont)
                 idx += 1
             case .link(let u):
                 appendTextRun(u.host() ?? u.absoluteString)
                 idx += 1
             }
+        }
+
+        if out.length > 0 {
+            var lineSpacing = CGFloat(metrics.wrappedLineSpacing)
+            let paragraphStyle = withUnsafeBytes(of: &lineSpacing) { buf -> CTParagraphStyle in
+                var setting = CTParagraphStyleSetting(
+                    spec: .lineSpacingAdjustment,
+                    valueSize: MemoryLayout<CGFloat>.size,
+                    value: buf.baseAddress!
+                )
+                return CTParagraphStyleCreate(&setting, 1)
+            }
+            out.addAttribute(
+                kCTParagraphStyleAttributeName as NSAttributedString.Key,
+                value: paragraphStyle,
+                range: NSRange(location: 0, length: out.length)
+            )
         }
 
         return out

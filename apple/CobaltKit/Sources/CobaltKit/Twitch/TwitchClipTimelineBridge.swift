@@ -47,6 +47,115 @@ public enum TwitchClipResizeCorner: String, Sendable, Equatable, CaseIterable {
     case bottomRight
 }
 
+/// Shared, scale-invariant layout and typography metrics for the Twitch clip chat layer.
+/// Both the SwiftUI live preview (`TwitchClipEditorView`) and the CoreGraphics rasterizer
+/// (`TwitchClipRenderer`, for both 1080p MP4s and half-res Studio GIFs) consume these exact
+/// proportional values so font size, line wrapping, padding, emotes, badges, glass pills,
+/// and band framing match across all viewport sizes, placements, looks, and scale settings.
+public struct TwitchClipChatLayoutMetrics: Sendable, Equatable {
+    public var boxWidth: Double
+    public var boxHeight: Double
+    public var fontSize: Double
+    public var padX: Double
+    public var padY: Double
+    /// Vertical gap between distinct chat messages.
+    public var rowSpacing: Double
+    /// Vertical gap between wrapped lines within a single chat message.
+    public var wrappedLineSpacing: Double
+    /// Horizontal gap between words / tokens in a chat message.
+    public var wordSpacing: Double
+    /// Horizontal gap between adjacent badges and between the last badge and username.
+    public var badgeSpacing: Double
+    public var badgeSide: Double
+    public var emoteHeight: Double
+    /// True when each row renders inside an individual dark translucent glass pill (`liquidGlass` on non-band placements).
+    public var usePerRowPills: Bool
+    public var pillPadX: Double
+    public var pillPadY: Double
+    public var pillCornerRadius: Double
+    public var pillStrokeWidth: Double
+    /// Maximum content width available for text & inline emotes inside padding (and pill padding when `usePerRowPills`).
+    public var maxTextWidth: Double
+    /// Thickness of the `.band` edge separator (`0` for non-band placements).
+    public var bandSeparatorWidth: Double
+    /// `true` when `.band` sits along the bottom (portrait -> horizontal top separator), `false` for right sidebar (landscape -> vertical left separator).
+    public var isBandHorizontalSeparator: Bool
+
+    public static let minScale: Double = 0.8
+    public static let maxScale: Double = 1.6
+
+    /// Shared dark charcoal fill for `.band` background (RGB in `0...1`).
+    public static let bandFillRGB: (r: Double, g: Double, b: Double) = (0.055, 0.055, 0.060)
+    /// Shared subtle separator color along the `.band` video edge (RGB in `0...1`).
+    public static let bandSeparatorRGB: (r: Double, g: Double, b: Double) = (0.22, 0.22, 0.24)
+    /// Shared dark translucent pill fill for `liquidGlass` rows (RGBA in `0...1`).
+    public static let pillFillRGBA: (r: Double, g: Double, b: Double, a: Double) = (0.08, 0.08, 0.09, 0.58)
+    /// Shared glass pill border stroke opacity (white).
+    public static let pillStrokeAlpha: Double = 0.24
+    /// Shared red accent for disconnect gap notices (RGB in `0...1`).
+    public static let gapAccentRGB: (r: Double, g: Double, b: Double) = (0.95, 0.30, 0.30)
+
+    public static func resolve(
+        boxWidth: Double,
+        boxHeight: Double,
+        orientation: TwitchClipOrientation,
+        config: TwitchClipChatConfig
+    ) -> TwitchClipChatLayoutMetrics {
+        let w = max(1.0, boxWidth)
+        let h = max(1.0, boxHeight)
+        let scale = max(minScale, min(maxScale, config.scale))
+        let isBand = config.placement == .band
+        let usePerRowPills = config.look == .liquidGlass && !isBand
+
+        // Narrow landscape right-side columns (`.band` 26% width, `.seam` 28% width) use a slightly higher
+        // width-relative factor so text remains legible on 1920x1080; all other placements share 4.0% of box width.
+        let fontWidthFraction: Double
+        if orientation == .landscape && (config.placement == .band || config.placement == .seam) {
+            fontWidthFraction = 0.052
+        } else {
+            fontWidthFraction = 0.040
+        }
+
+        let fontSize = max(1.0, w * fontWidthFraction * scale)
+        let padX = w * (isBand ? 0.032 : 0.020)
+        let padY = min(h * 0.040, w * 0.032)
+        let rowSpacing = fontSize * 0.28
+        let wrappedLineSpacing = fontSize * 0.12
+        let wordSpacing = fontSize * 0.25
+        let badgeSpacing = fontSize * 0.14
+        let badgeSide = fontSize * 1.10
+        let emoteHeight = fontSize * 1.48
+        let pillPadX = fontSize * 0.48
+        let pillPadY = fontSize * 0.24
+        let pillCornerRadius = fontSize * 0.65
+        let pillStrokeWidth = max(0.5, fontSize * 0.045)
+        let maxTextWidth = max(12.0, w - padX * 2.0 - (usePerRowPills ? pillPadX * 2.0 : 0.0))
+        let bandSeparatorWidth = isBand ? max(0.75, min(w, h) * 0.004) : 0.0
+
+        return TwitchClipChatLayoutMetrics(
+            boxWidth: w,
+            boxHeight: h,
+            fontSize: fontSize,
+            padX: padX,
+            padY: padY,
+            rowSpacing: rowSpacing,
+            wrappedLineSpacing: wrappedLineSpacing,
+            wordSpacing: wordSpacing,
+            badgeSpacing: badgeSpacing,
+            badgeSide: badgeSide,
+            emoteHeight: emoteHeight,
+            usePerRowPills: usePerRowPills,
+            pillPadX: pillPadX,
+            pillPadY: pillPadY,
+            pillCornerRadius: pillCornerRadius,
+            pillStrokeWidth: pillStrokeWidth,
+            maxTextWidth: maxTextWidth,
+            bandSeparatorWidth: bandSeparatorWidth,
+            isBandHorizontalSeparator: orientation == .portrait
+        )
+    }
+}
+
 public enum TwitchClipTimelineBridge {
     /// Dedicated bottom chat band fraction of the 9:16 canvas height.
     public static let chatBandFraction: Double = 0.20
@@ -441,17 +550,41 @@ public enum TwitchClipTimelineBridge {
         }
     }
 
-    /// Recommended maximum visible chat lines for the current orientation & placement.
+    /// Recommended maximum candidate visible chat entries for the current orientation & placement.
+    /// Both the live preview (`BottomUpChatStack`) and `TwitchClipRenderer.rasterizeChatOverlay`
+    /// walk newest-to-oldest and omit any older row that would exceed the chat box height, so
+    /// supplying enough candidates lets the band/overlay fill cleanly across `0.8...1.6` scales
+    /// without leaving an artificial blank gap at the top.
     public static func maxVisibleChatLines(for config: TwitchClipEditConfig) -> Int {
         switch config.orientation {
         case .portrait:
-            return config.chat.placement == .band ? 4 : 6
+            return config.chat.placement == .band ? 8 : 10
         case .landscape:
             switch config.chat.placement {
-            case .band, .seam: return 12
-            case .bottom, .top: return 6
+            case .band, .seam: return 18
+            case .bottom, .top: return 10
             }
         }
+    }
+
+    /// Proportional PiP corner radius (`28px` on a `1080` short-side canvas) shared by preview and MP4 renderer.
+    public static func pipCornerRadius(canvasWidth: Double, canvasHeight: Double) -> Double {
+        max(2.0, min(canvasWidth, canvasHeight) * (28.0 / 1080.0))
+    }
+
+    /// Resolves scale-invariant chat typography, padding, pill, and band metrics for any rendered or previewed chat box size.
+    public static func chatLayoutMetrics(
+        boxWidth: Double,
+        boxHeight: Double,
+        orientation: TwitchClipOrientation,
+        chat: TwitchClipChatConfig
+    ) -> TwitchClipChatLayoutMetrics {
+        TwitchClipChatLayoutMetrics.resolve(
+            boxWidth: boxWidth,
+            boxHeight: boxHeight,
+            orientation: orientation,
+            config: chat
+        )
     }
 
     /// Builds a Cobalt Studio Editor v2 `EditTimeline` (`1080×1920` portrait or `1920×1080` landscape @ 30fps)

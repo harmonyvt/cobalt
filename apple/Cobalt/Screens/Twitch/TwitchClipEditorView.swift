@@ -841,6 +841,10 @@ struct TwitchClipEditorView: View {
                 let bandW = TwitchClipTimelineBridge.bandWidth(for: edit)
                 let videoAreaH = size.height * CGFloat(1.0 - bandH)
                 let videoAreaW = size.width * CGFloat(1.0 - bandW)
+                let pipRadius = CGFloat(TwitchClipTimelineBridge.pipCornerRadius(
+                    canvasWidth: Double(size.width),
+                    canvasHeight: Double(size.height)
+                ))
 
                 ZStack(alignment: .topLeading) {
                     Color.black
@@ -862,10 +866,10 @@ struct TwitchClipEditorView: View {
                             slotSize: CGSize(width: slotW, height: slotH),
                             draft: draft
                         )
-                        .clipShape(.rect(cornerRadius: slot.isPiP ? 10 : 0))
+                        .clipShape(.rect(cornerRadius: slot.isPiP ? pipRadius : 0))
                         .overlay {
                             if slot.isPiP {
-                                RoundedRectangle(cornerRadius: 10)
+                                RoundedRectangle(cornerRadius: pipRadius)
                                     .stroke(TwitchClipPalette.regionA, lineWidth: selectedRegion == .a ? 2.5 : 1.5)
                                     .allowsHitTesting(false)
                             } else if isActivelyEditingSlot(slot.region) {
@@ -969,16 +973,44 @@ struct TwitchClipEditorView: View {
 
                     // Dedicated bottom chat band (portrait) or right chat sidebar (landscape)
                     if bandH > 0 {
+                        let bandSize = CGSize(width: size.width, height: max(1, size.height - videoAreaH))
+                        let bandFill = TwitchClipChatLayoutMetrics.bandFillRGB
+                        let bandSep = TwitchClipChatLayoutMetrics.bandSeparatorRGB
+                        let sepW = CGFloat(TwitchClipTimelineBridge.chatLayoutMetrics(
+                            boxWidth: Double(bandSize.width),
+                            boxHeight: Double(bandSize.height),
+                            orientation: edit.orientation,
+                            chat: edit.chat
+                        ).bandSeparatorWidth)
                         Rectangle()
-                            .fill(Color(white: 0.08))
-                            .frame(width: size.width, height: size.height - videoAreaH)
+                            .fill(Color(red: bandFill.r, green: bandFill.g, blue: bandFill.b))
+                            .overlay(alignment: .top) {
+                                Rectangle()
+                                    .fill(Color(red: bandSep.r, green: bandSep.g, blue: bandSep.b))
+                                    .frame(height: sepW)
+                            }
+                            .frame(width: bandSize.width, height: bandSize.height)
                             .offset(y: videoAreaH)
                             .allowsHitTesting(false)
                             .zIndex(2)
                     } else if bandW > 0 {
+                        let bandSize = CGSize(width: max(1, size.width - videoAreaW), height: size.height)
+                        let bandFill = TwitchClipChatLayoutMetrics.bandFillRGB
+                        let bandSep = TwitchClipChatLayoutMetrics.bandSeparatorRGB
+                        let sepW = CGFloat(TwitchClipTimelineBridge.chatLayoutMetrics(
+                            boxWidth: Double(bandSize.width),
+                            boxHeight: Double(bandSize.height),
+                            orientation: edit.orientation,
+                            chat: edit.chat
+                        ).bandSeparatorWidth)
                         Rectangle()
-                            .fill(Color(white: 0.08))
-                            .frame(width: size.width - videoAreaW, height: size.height)
+                            .fill(Color(red: bandFill.r, green: bandFill.g, blue: bandFill.b))
+                            .overlay(alignment: .leading) {
+                                Rectangle()
+                                    .fill(Color(red: bandSep.r, green: bandSep.g, blue: bandSep.b))
+                                    .frame(width: sepW)
+                            }
+                            .frame(width: bandSize.width, height: bandSize.height)
                             .offset(x: videoAreaW)
                             .allowsHitTesting(false)
                             .zIndex(2)
@@ -1059,12 +1091,17 @@ struct TwitchClipEditorView: View {
                     // Live Synced Chat Overlay
                     if edit.chat.enabled {
                         let chatRect = TwitchClipTimelineBridge.chatOverlayRect(for: edit)
-                        liveChatOverlay(draft: draft, config: edit.chat)
+                        let chatBoxSize = CGSize(
+                            width: max(1, CGFloat(chatRect.w) * size.width),
+                            height: max(1, CGFloat(chatRect.h) * size.height)
+                        )
+                        liveChatOverlay(draft: draft, config: edit.chat, boxSize: chatBoxSize)
                             .frame(
-                                width: CGFloat(chatRect.w) * size.width,
-                                height: CGFloat(chatRect.h) * size.height,
+                                width: chatBoxSize.width,
+                                height: chatBoxSize.height,
                                 alignment: .bottomLeading
                             )
+                            .clipped()
                             .offset(
                                 x: CGFloat(chatRect.x) * size.width,
                                 y: CGFloat(chatRect.y) * size.height
@@ -1123,48 +1160,54 @@ struct TwitchClipEditorView: View {
     }
 
     @ViewBuilder
-    private func liveChatOverlay(draft: TwitchClipDraft, config: TwitchClipChatConfig) -> some View {
+    private func liveChatOverlay(draft: TwitchClipDraft, config: TwitchClipChatConfig, boxSize: CGSize) -> some View {
         let log = chatLog ?? RecordedChatLog(channel: draft.channel, duration: draft.duration, entries: [])
         let tt = playhead - config.syncOffset
         let inGap = log.isInGap(at: tt)
         let maxLines = TwitchClipTimelineBridge.maxVisibleChatLines(for: draft.edit)
         let entries = inGap ? [] : log.visibleEntries(at: playhead, syncOffset: config.syncOffset, maxLines: maxLines)
-        let fontSize = CGFloat((draft.edit.orientation == .landscape ? 9.5 : 10.5) * config.scale)
+        let metrics = TwitchClipTimelineBridge.chatLayoutMetrics(
+            boxWidth: Double(boxSize.width),
+            boxHeight: Double(boxSize.height),
+            orientation: draft.edit.orientation,
+            chat: config
+        )
+        let fontSize = CGFloat(metrics.fontSize)
+        let padX = CGFloat(metrics.padX)
+        let padY = CGFloat(metrics.padY)
 
-        VStack(alignment: .leading, spacing: 3) {
-            Spacer(minLength: 0)
+        BottomUpChatStack(spacing: CGFloat(metrics.rowSpacing)) {
             if inGap {
-                HStack(spacing: 4) {
-                    Circle().fill(TwitchClipPalette.recRed).frame(width: 6, height: 6)
+                let accent = TwitchClipChatLayoutMetrics.gapAccentRGB
+                let accentColor = Color(red: accent.r, green: accent.g, blue: accent.b)
+                HStack(spacing: max(2, fontSize * 0.24)) {
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: max(4, fontSize * 0.45), height: max(4, fontSize * 0.45))
                     Text(Copy.Twitch.chatDroppedHere)
-                        .font(.system(size: max(9, fontSize * 0.9), weight: .semibold))
-                        .foregroundStyle(TwitchClipPalette.recRed)
+                        .font(.system(size: fontSize * 0.90, weight: .semibold))
+                        .foregroundStyle(accentColor)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, CGFloat(metrics.pillPadX))
+                .padding(.vertical, CGFloat(metrics.pillPadY))
                 .background(.black.opacity(0.65), in: Capsule())
             } else {
                 ForEach(entries) { entry in
-                    chatOverlayLine(entry: entry, config: config, fontSize: fontSize)
+                    chatOverlayLine(entry: entry, config: config, metrics: metrics)
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-        .background {
-            if config.look == .liquidGlass && config.placement != .band && (!entries.isEmpty || inGap) {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(.white.opacity(0.18), lineWidth: 0.75)
-                    )
-            }
-        }
+        .padding(.horizontal, padX)
+        .padding(.vertical, padY)
+        .frame(width: boxSize.width, height: boxSize.height, alignment: .bottomLeading)
     }
 
-    private func chatOverlayLine(entry: RecordedChatEntry, config: TwitchClipChatConfig, fontSize: CGFloat) -> some View {
+    @ViewBuilder
+    private func chatOverlayLine(
+        entry: RecordedChatEntry,
+        config: TwitchClipChatConfig,
+        metrics: TwitchClipChatLayoutMetrics
+    ) -> some View {
         let rgb = entry.resolvedColorRGB
         let nameColor = Color(rgb24: rgb)
         let fallbackRGBA = SevenTvRGBA(
@@ -1173,49 +1216,77 @@ struct TwitchClipEditorView: View {
             b: Float(rgb & 0xFF) / 255.0,
             a: 1.0
         )
-        let badgeSide = max(11, fontSize * 1.15)
-        let emoteHeight = max(16, fontSize * 1.65)
+        let fontSize = CGFloat(metrics.fontSize)
+        let badgeSide = CGFloat(metrics.badgeSide)
+        let emoteHeight = CGFloat(metrics.emoteHeight)
         let pieces = entry.renderPieces(showEmotes: config.showEmotes)
 
-        return TwitchFlow(spacing: 3, lineSpacing: 2) {
-            if config.showBadges {
-                ForEach(Array(entry.badges.prefix(3).enumerated()), id: \.offset) { _, badge in
-                    EmotePicture(url: badge.url, animated: badge.animated, side: badgeSide)
-                        .frame(width: badgeSide, height: badgeSide)
+        let flow = TwitchFlow(
+            spacing: CGFloat(metrics.wordSpacing),
+            lineSpacing: CGFloat(metrics.wrappedLineSpacing),
+            shrinkWrap: metrics.usePerRowPills
+        ) {
+            if config.showBadges && !entry.badges.isEmpty {
+                HStack(spacing: CGFloat(metrics.badgeSpacing)) {
+                    ForEach(Array(entry.badges.prefix(3).enumerated()), id: \.offset) { _, badge in
+                        EmotePicture(url: badge.url, animated: badge.animated, side: badgeSide)
+                            .frame(width: badgeSide, height: badgeSide)
+                    }
                 }
             }
 
-            if config.showPaints, let paint = entry.paint?.asSevenTvPaint {
-                SevenTvPaintedLabel(
-                    text: entry.displayName,
-                    font: .system(size: fontSize, weight: .bold),
-                    paint: paint,
-                    fallback: fallbackRGBA
-                )
-            } else {
-                Text(entry.displayName)
-                    .font(.system(size: fontSize, weight: .bold))
-                    .foregroundStyle(nameColor)
-            }
+            HStack(spacing: 0) {
+                if config.showPaints, let paint = entry.paint?.asSevenTvPaint {
+                    SevenTvPaintedLabel(
+                        text: entry.displayName,
+                        font: .system(size: fontSize, weight: .bold),
+                        paint: paint,
+                        fallback: fallbackRGBA
+                    )
+                } else {
+                    Text(entry.displayName)
+                        .font(.system(size: fontSize, weight: .bold))
+                        .foregroundStyle(nameColor)
+                }
 
-            if !entry.isAction {
-                Text(":")
-                    .font(.system(size: fontSize, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.65))
-                    .padding(.leading, -3)
+                if !entry.isAction {
+                    Text(":")
+                        .font(.system(size: fontSize, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
             }
 
             ForEach(Array(pieces.enumerated()), id: \.offset) { _, piece in
                 chatOverlayPiece(piece, isAction: entry.isAction, nameColor: nameColor, fontSize: fontSize, emoteHeight: emoteHeight)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .shadow(
-            color: config.look == .clearText ? .black.opacity(0.95) : .black.opacity(0.35),
-            radius: config.look == .clearText ? 2 : 1,
-            x: 0,
-            y: 1
-        )
+
+        if metrics.usePerRowPills {
+            let fill = TwitchClipChatLayoutMetrics.pillFillRGBA
+            let pillRadius = CGFloat(metrics.pillCornerRadius)
+            flow
+                .padding(.horizontal, CGFloat(metrics.pillPadX))
+                .padding(.vertical, CGFloat(metrics.pillPadY))
+                .background(
+                    RoundedRectangle(cornerRadius: pillRadius)
+                        .fill(Color(red: fill.r, green: fill.g, blue: fill.b, opacity: fill.a))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: pillRadius)
+                                .stroke(.white.opacity(TwitchClipChatLayoutMetrics.pillStrokeAlpha), lineWidth: CGFloat(metrics.pillStrokeWidth))
+                        )
+                )
+        } else {
+            let shadowOffset = max(0.5, fontSize * 0.04)
+            let shadowRadius = max(0.75, fontSize * 0.08)
+            flow
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .shadow(
+                    color: config.look == .clearText ? .black.opacity(0.95) : .black.opacity(0.45),
+                    radius: shadowRadius,
+                    x: 0,
+                    y: shadowOffset
+                )
+        }
     }
 
     @ViewBuilder
@@ -1712,3 +1783,67 @@ private extension Color {
         )
     }
 }
+
+/// Stacks chat rows from bottom (newest) to top (oldest), matching `TwitchClipRenderer.rasterizeChatOverlay`:
+/// always displays at least the newest row, and omits whole older rows that would overflow the top edge
+/// instead of half-clipping or bleeding them upward over the video canvas.
+private struct BottomUpChatStack: Layout {
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        let maxH = proposal.height ?? .infinity
+        let childProposal = ProposedViewSize(width: maxW.isFinite ? maxW : nil, height: nil)
+        var totalH: CGFloat = 0
+        var widest: CGFloat = 0
+        var placed = 0
+
+        for subview in subviews.reversed() {
+            let s = subview.sizeThatFits(childProposal)
+            let nextH = placed == 0 ? s.height : totalH + spacing + s.height
+            if placed > 0 && maxH.isFinite && nextH > maxH + 0.5 {
+                break
+            }
+            totalH = nextH
+            widest = max(widest, s.width)
+            placed += 1
+        }
+
+        return CGSize(
+            width: maxW.isFinite ? maxW : widest,
+            height: maxH.isFinite ? maxH : totalH
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
+        var yCursor = bounds.maxY
+        var placed = 0
+        var origins: [Int: CGPoint] = [:]
+
+        for idx in subviews.indices.reversed() {
+            let s = subviews[idx].sizeThatFits(childProposal)
+            let topY = placed == 0 ? (yCursor - s.height) : (yCursor - spacing - s.height)
+            if placed > 0 && topY < bounds.minY - 0.5 {
+                break
+            }
+            origins[idx] = CGPoint(x: bounds.minX, y: topY)
+            yCursor = topY
+            placed += 1
+        }
+
+        let offscreenY = bounds.minY - max(10_000, bounds.height * 2)
+        for idx in subviews.indices {
+            if let origin = origins[idx] {
+                subviews[idx].place(at: origin, anchor: .topLeading, proposal: childProposal)
+            } else {
+                subviews[idx].place(
+                    at: CGPoint(x: bounds.minX, y: offscreenY),
+                    anchor: .bottomLeading,
+                    proposal: ProposedViewSize(width: bounds.width, height: 0)
+                )
+            }
+        }
+    }
+}
+
