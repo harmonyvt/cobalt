@@ -208,6 +208,7 @@ struct QueueScreen: View {
         switch action {
         case .cancel:
             if case .edit = item.kind { return Copy.Editor.cancelRender }
+            if case .clipRender = item.kind { return Copy.Editor.cancelRender }
             if case .download = item.kind { return Copy.Queue.stop }
             if let job = item.job, JobCardFacts.exit(for: job.pipeline, lineMode: model.queue.lineMode) == .stop {
                 return Copy.Queue.stopFollowing
@@ -374,6 +375,34 @@ struct QueueRowFacts: Equatable {
             case .failed:
                 headline = "audio leveling failed"
                 detail = job.error
+                isError = true
+            }
+        case .clipRender(let job):
+            symbol = Symbol.Twitch.renderExport
+            title = job.title
+            let size = "\(job.orientation.outputWidth)×\(job.orientation.outputHeight)"
+            switch job.state {
+            case .queued:
+                headline = "waiting to render clip"
+                detail = "\(job.channel) · \(size)"
+            case .rendering(let p):
+                let pct = Int((min(1, max(0, p)) * 100).rounded())
+                headline = "rendering clip · \(pct)%"
+                detail = "\(job.channel) · \(size)"
+                fraction = job.fraction
+                showsBar = true
+            case .uploading:
+                headline = "uploading clip to library"
+                detail = "\(job.channel) · \(size)"
+                fraction = job.fraction
+                showsBar = true
+            case .done(_, let finishedAt):
+                let when = Format.when(finishedAt, now: now)
+                headline = Copy.Queue.finishedAt(Copy.Twitch.savedPrivate, when: when)
+                detail = "\(job.channel) · \(size)"
+            case .failed(let message, _):
+                headline = "clip render failed"
+                detail = message
                 isError = true
             }
         case .job:

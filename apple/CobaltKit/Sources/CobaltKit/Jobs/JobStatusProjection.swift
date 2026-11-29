@@ -392,6 +392,51 @@ extension JobStatus {
             canRetry: retry, canDismiss: dismiss)
     }
 
+    /// An on-device Twitch clip render job (`TwitchClipDraftStore.renderJobs`).
+    public init(clipRender job: TwitchClipRenderJob, queueAhead: Int?, now: Date) {
+        let stage: Stage
+        var fraction = job.fraction
+        var retry = false
+        var dismiss = false
+        var cancel = false
+        switch job.state {
+        case .queued:
+            stage = .queued(ahead: queueAhead)
+            fraction = nil
+            cancel = true
+        case .rendering:
+            stage = .rendering(phase: .decode, done: nil, total: nil)
+            cancel = true
+        case .uploading:
+            stage = .storing(bytes: nil, total: nil)
+            cancel = true
+        case .done:
+            stage = .completed(cloudSaved: true, deviceCopy: .notNeeded)
+            fraction = 1
+            dismiss = true
+        case .failed(let message, _):
+            stage = .failed(failure: .server(code: message), retryable: true)
+            fraction = nil
+            retry = true
+            dismiss = true
+        }
+        self.init(
+            id: "clip-render:\(job.id)",
+            ref: .clipRender(id: job.id),
+            kind: .clipRender,
+            title: job.title,
+            mediaID: job.itemID.map { "post:\($0)" },
+            stage: stage,
+            fraction: fraction,
+            startedAt: job.startedAt ?? job.createdAt,
+            updatedAt: job.isActive ? now : job.lastMoment,
+            failedStep: .store,
+            canCancel: cancel,
+            canRetry: retry,
+            canDismiss: dismiss
+        )
+    }
+
     /// A job that finished and left the queue (`UnifiedQueue.finishedHistory`). The receipt is what is known: a stored media
     /// means the original is on this device.
     public init(finished work: FinishedWork) {

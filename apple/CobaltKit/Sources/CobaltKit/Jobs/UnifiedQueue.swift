@@ -139,10 +139,12 @@ public struct QueueItem: Identifiable {
         case edit(EditRender)
         /// An audio loudness leveling job (local optimistic or server `GET /queue` `audio`).
         case audioLevel(QueueSnapshot.AudioLevelJob)
+        /// An on-device Twitch clip composite render & upload (`TwitchClipDraftStore.renderJobs`).
+        case clipRender(TwitchClipRenderJob)
     }
 
     /// Stable across refreshes: "job:<uuid>", "server:…", "download:<key>", "photos", "indexing", "posters",
-    /// "finished:<uuid>", "edit:<id>", "audio:<itemID>".
+    /// "finished:<uuid>", "edit:<id>", "audio:<itemID>", "clip-render:<id>".
     public let id: String
     public let section: QueueSection
     public let kind: Kind
@@ -173,6 +175,8 @@ public struct QueueItem: Identifiable {
             return .edit(projectID: render.projectID)
         case .audioLevel(let job):
             return .media("post:\(job.itemID)")
+        case .clipRender(let job):
+            return job.itemID.map { .media("post:\($0)") }
         case .server, .download: return nil
         }
     }
@@ -238,6 +242,14 @@ public final class UnifiedQueue {
     @ObservationIgnored var audioLevels: (@MainActor () -> [QueueSnapshot.AudioLevelJob])?
     /// Retries a failed audio leveling job by item ID, wired by `AppModel`.
     @ObservationIgnored var retryAudioLevel: (@MainActor (String) async -> Void)?
+    /// On-device Twitch clip renders (`TwitchClipDraftStore.renderJobs`), wired by `AppModel`.
+    @ObservationIgnored var clipRenders: (@MainActor () -> [TwitchClipRenderJob])?
+    /// Cancels an active or queued Twitch clip render by job ID, wired by `AppModel`.
+    @ObservationIgnored var cancelClipRender: (@MainActor (String) -> Void)?
+    /// Retries a failed Twitch clip render by job ID, wired by `AppModel`.
+    @ObservationIgnored var retryClipRender: (@MainActor (String) -> Void)?
+    /// Dismisses a finished or failed Twitch clip render by job ID, wired by `AppModel`.
+    @ObservationIgnored var dismissClipRender: (@MainActor (String) -> Void)?
     /// The renders of each fresh snapshot (the Live Activities of renders); wired by `AppModel`.
     @ObservationIgnored var onEdits: (@MainActor ([EditRender]) -> Void)? {
         get { activityStore.onEdits }
@@ -286,7 +298,8 @@ public final class UnifiedQueue {
             jobs: jobs.jobs, snapshot: ctx.capabilities.queue ? snapshot : nil,
             downloads: offline.rows, photos: photos.status, finished: finishedHistory, now: ctx.clock.now(),
             edits: mergedEdits, dismissedEdits: dismissedEdits,
-            audioLevels: mergedAudioLevels, dismissedAudioLevels: dismissedAudioLevels)
+            audioLevels: mergedAudioLevels, dismissedAudioLevels: dismissedAudioLevels,
+            clipRenders: clipRenders?() ?? [])
     }
 
     /// The server's renders (`GET /queue`) and this device's, one per render id, the freshest copy of each.
@@ -319,6 +332,7 @@ public final class UnifiedQueue {
         return jobs.live.count + offline.unfinishedCount
             + mergedEdits.filter { $0.isActive && !dismissedEdits.contains($0.id) }.count
             + mergedAudioLevels.filter { $0.isActive && !dismissedAudioLevels.contains($0.itemID) }.count
+            + (clipRenders?().filter(\.isActive).count ?? 0)
     }
 
     /// Nothing to show at all: the empty state.
@@ -394,6 +408,12 @@ public final class UnifiedQueue {
         case (.audioLevel(let job), .retry):
             activityStore.dismissedAudioLevels.remove(job.itemID)
             await retryAudioLevel?(job.itemID)
+        case (.clipRender(let job), .cancel):
+            cancelClipRender?(job.id)
+        case (.clipRender(let job), .retry):
+            retryClipRender?(job.id)
+        case (.clipRender(let job), .dismiss):
+            dismissClipRender?(job.id)
         default:
             break
         }
@@ -412,7 +432,7 @@ public final class UnifiedQueue {
         jobs: [Job], snapshot: QueueSnapshot?, downloads: [OfflineDownloadRow],
         photos: PhotosSync.Status, finished: [FinishedWork], now: Date, edits: [EditRender] = [],
         dismissedEdits: Set<String> = [], audioLevels: [QueueSnapshot.AudioLevelJob] = [],
-        dismissedAudioLevels: Set<String> = []
+        dismissedAudioLevels: Set<String> = [], clipRenders: [TwitchClipRenderJob] = []
     ) -> [QueueItem] {
         var now_: [QueueItem] = []
         var waiting: [(item: QueueItem, place: Int, order: Int)] = []
@@ -552,6 +572,28 @@ public final class UnifiedQueue {
             case .failed:
                 if now.timeIntervalSince(job.lastMoment) < finishedLinger {
                     failed.append(QueueItem(id: id, section: .failed, kind: .audioLevel(job), actions: [.retry, .open, .dismiss]))
+                }
+            }
+        }
+
+        // (h) on-device Twitch clip composite renders: active is now, queued waits, ended lingers for 30 minutes
+        var clipWaitingIndex = 0
+        for (i, job) in clipRenders.enumerated() {
+            let id = "clip-render:\(job.id)"
+            switch job.state {
+            case .queued:
+                clipWaitingIndex += 1
+                waiting.append((QueueItem(id: id, section: .waiting, kind: .clipRender(job), actions: [.cancel]), clipWaitingIndex, jobs.count + 2_000 + i))
+            case .rendering, .uploading:
+                now_.append(QueueItem(id: id, section: .now, kind: .clipRender(job), actions: [.cancel]))
+            case .done(let itemID, let finishedAt):
+                if now.timeIntervalSince(finishedAt) < finishedLinger {
+                    let actions: [QueueAction] = itemID != nil ? [.open, .dismiss] : [.dismiss]
+                    finishedRows.append((QueueItem(id: id, section: .finished, kind: .clipRender(job), actions: actions), finishedAt))
+                }
+            case .failed(_, let failedAt):
+                if now.timeIntervalSince(failedAt) < finishedLinger {
+                    failed.append(QueueItem(id: id, section: .failed, kind: .clipRender(job), actions: [.retry, .dismiss]))
                 }
             }
         }

@@ -236,7 +236,19 @@ struct TwitchClipDraftsSheet: View {
                             .font(CobaltType.bodyMedium)
                             .foregroundStyle(CobaltColor.text)
                             .lineLimit(1)
-                        if draft.isFresh {
+                        if let renderJob = store.activeRenderJob(for: draft.id) {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                                Text(Self.renderBadge(for: renderJob))
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(CobaltColor.linkBlue, in: Capsule())
+                        } else if draft.isFresh {
                             Text(Copy.Twitch.draftNewBadge)
                                 .font(.system(size: 9.5, weight: .bold))
                                 .foregroundStyle(.white)
@@ -371,6 +383,21 @@ struct TwitchClipDraftsSheet: View {
             } catch {
                 errorNote = error.localizedDescription
             }
+        }
+    }
+
+    static func renderBadge(for job: TwitchClipRenderJob) -> String {
+        switch job.state {
+        case .queued:
+            return "queued"
+        case .rendering(let p):
+            return "\(Int((min(1, max(0, p)) * 100).rounded()))%"
+        case .uploading:
+            return "uploading"
+        case .done:
+            return "done"
+        case .failed:
+            return "failed"
         }
     }
 

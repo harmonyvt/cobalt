@@ -319,6 +319,14 @@ public final class AppModel {
             guard let self else { return }
             _ = try? await self.audioLeveling.levelItem(id: itemID, target: self.audioLeveling.settings.target)
         }
+        unifiedQueue.clipRenders = { [weak self] in self?.twitchClips.renderJobs ?? [] }
+        unifiedQueue.cancelClipRender = { [weak self] id in self?.twitchClips.cancelRender(id: id) }
+        unifiedQueue.retryClipRender = { [weak self] id in self?.twitchClips.retryRender(id: id) }
+        unifiedQueue.dismissClipRender = { [weak self] id in self?.twitchClips.dismissRender(id: id) }
+        twitchClips.onRenderCompleted = { [weak self] _ in
+            guard let self, self.capabilities.library else { return }
+            Task { await self.library.refresh() }
+        }
         audioLeveling.onJobsChanged = { [weak self] _ in
             guard let self, let live = self.audioLevelLive else { return }
             let merged = self.unifiedQueue.mergedAudioLevels

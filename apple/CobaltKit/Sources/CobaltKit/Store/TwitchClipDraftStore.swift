@@ -31,6 +31,104 @@ public enum TwitchClipExportError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+public struct TwitchClipRenderJob: Sendable, Equatable, Identifiable {
+    public enum State: Sendable, Equatable {
+        case queued
+        case rendering(progress: Double)
+        case uploading(progress: Double)
+        case done(itemID: String?, finishedAt: Date)
+        case failed(message: String, failedAt: Date)
+    }
+
+    public let id: String
+    public let draftID: String
+    public let title: String
+    public let channel: String
+    public let orientation: TwitchClipOrientation
+    public let duration: Double
+    /// Frozen draft snapshot at enqueue time so subsequent edits do not mutate an in-flight render.
+    public let draftSnapshot: TwitchClipDraft
+    public var state: State
+    public let createdAt: Date
+    public var startedAt: Date?
+    public var updatedAt: Date
+    public var stats: TwitchClipRenderStats?
+
+    public init(
+        id: String = UUID().uuidString,
+        draft: TwitchClipDraft,
+        state: State = .queued,
+        createdAt: Date = Date(),
+        startedAt: Date? = nil,
+        updatedAt: Date? = nil,
+        stats: TwitchClipRenderStats? = nil
+    ) {
+        self.id = id
+        self.draftID = draft.id
+        self.title = draft.title
+        self.channel = draft.channel
+        self.orientation = draft.edit.orientation
+        self.duration = draft.duration
+        self.draftSnapshot = draft
+        self.state = state
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt ?? createdAt
+        self.stats = stats
+    }
+
+    public var isActive: Bool {
+        switch state {
+        case .queued, .rendering, .uploading: return true
+        case .done, .failed: return false
+        }
+    }
+
+    public var isWaiting: Bool {
+        if case .queued = state { return true }
+        return false
+    }
+
+    public var isDone: Bool {
+        if case .done = state { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    public var itemID: String? {
+        if case .done(let id, _) = state { return id }
+        return nil
+    }
+
+    public var errorMessage: String? {
+        if case .failed(let message, _) = state { return message }
+        return nil
+    }
+
+    /// Overall 0...1 progress across local H.264 render (0...0.85) and library upload (0.85...1.0).
+    public var fraction: Double? {
+        switch state {
+        case .queued: return nil
+        case .rendering(let p): return min(0.85, max(0.01, p * 0.85))
+        case .uploading(let p): return 0.85 + 0.15 * min(1, max(0, p))
+        case .done: return 1.0
+        case .failed: return nil
+        }
+    }
+
+    public var lastMoment: Date {
+        switch state {
+        case .done(_, let at): return at
+        case .failed(_, let at): return at
+        case .queued, .rendering, .uploading: return updatedAt
+        }
+    }
+}
+
 public struct TwitchClipToast: Sendable, Equatable, Identifiable {
     public let id: String
     public let draftID: String
@@ -149,8 +247,10 @@ public final class TwitchClipDraftStore {
     public var selectedClipDuration: Int = 30
     /// Non-blocking save confirmation toast on the Twitch watch view.
     public var toast: TwitchClipToast?
-    /// Active export / Studio handoff state.
+    /// Active Studio handoff / foreground export state.
     public private(set) var exportState: ExportState = .idle
+    /// Store-owned background render jobs surfaced in Cobalt's Queue & Activity surfaces.
+    public private(set) var renderJobs: [TwitchClipRenderJob] = []
     /// Set by UI to present a specific draft in the split-frame editor.
     public var presentedDraftID: String?
     /// Render stats from the most recent `renderAndUpload` run (for PostHog telemetry).
@@ -161,7 +261,28 @@ public final class TwitchClipDraftStore {
     @ObservationIgnored private let ctx: PipelineContext
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRenderTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRenderJobID: String?
+    @ObservationIgnored private var holdingBackgroundGrace = false
     @ObservationIgnored private var booted = false
+
+    /// Called by `AppModel` when a queued render completes so the Library refreshes automatically.
+    @ObservationIgnored var onRenderCompleted: (@MainActor (TwitchClipRenderJob) -> Void)?
+    /// Called by the app layer to emit analytics when a queued render succeeds or fails.
+    @ObservationIgnored public var onRenderTelemetry: (@MainActor (TwitchClipRenderJob) -> Void)?
+    /// Test injection point for the off-main MP4 renderer.
+    @ObservationIgnored var renderMP4: @Sendable (
+        URL, RecordedChatLog, TwitchClipEditConfig, Double, URL, (@Sendable (Double) -> Void)?
+    ) async throws -> TwitchClipRenderStats = { videoURL, log, config, duration, outputURL, progress in
+        try await TwitchClipRenderer.renderCompositeMP4(
+            videoURL: videoURL,
+            log: log,
+            config: config,
+            duration: duration,
+            outputURL: outputURL,
+            progress: progress
+        )
+    }
 
     public var unreadCount: Int { drafts.count(where: { $0.isFresh }) }
 
@@ -170,6 +291,14 @@ public final class TwitchClipDraftStore {
         case .sendingToStudio, .rendering: return true
         case .idle, .done, .failed: return false
         }
+    }
+
+    public var activeRenderCount: Int {
+        renderJobs.count(where: \.isActive)
+    }
+
+    public func activeRenderJob(for draftID: String) -> TwitchClipRenderJob? {
+        renderJobs.first { $0.draftID == draftID && $0.isActive }
     }
 
     init(context: PipelineContext, directory: URL? = nil) {
@@ -283,6 +412,10 @@ public final class TwitchClipDraftStore {
     }
 
     public func delete(draftID: String) {
+        let doomedRenderIDs = renderJobs.filter { $0.draftID == draftID && $0.isActive }.map(\.id)
+        for id in doomedRenderIDs {
+            cancelRender(id: id)
+        }
         guard let idx = drafts.firstIndex(where: { $0.id == draftID }) else { return }
         let removed = drafts.remove(at: idx)
         if presentedDraftID == draftID { presentedDraftID = nil }
@@ -405,6 +538,230 @@ public final class TwitchClipDraftStore {
             let err = TwitchClipExportError.studioCreateFailed(error)
             exportState = .failed(draftID: currentDraft.id, message: err.localizedDescription)
             throw err
+        }
+    }
+
+    // MARK: - Background Render Queue (Integrated into Cobalt Queue & Activity)
+
+    /// Enqueues a clip render to run in the background (detached from the clip editor view lifecycle)
+    /// and uploads the finished MP4 to the Private Library.
+    @discardableResult
+    public func enqueueRender(draft: TwitchClipDraft) -> TwitchClipRenderJob {
+        flushPendingSave()
+        let currentDraft = self.draft(id: draft.id) ?? draft
+        let now = ctx.clock.now()
+        let job = TwitchClipRenderJob(
+            id: UUID().uuidString,
+            draft: currentDraft,
+            state: .queued,
+            createdAt: now,
+            startedAt: nil,
+            updatedAt: now
+        )
+        renderJobs.append(job)
+        trimSettledRenderJobs()
+        pumpRenderQueue()
+        return job
+    }
+
+    /// Cancels a queued or currently running clip render job and removes it from the queue.
+    public func cancelRender(id: String) {
+        if activeRenderJobID == id {
+            activeRenderTask?.cancel()
+            renderJobs.removeAll { $0.id == id }
+        } else {
+            renderJobs.removeAll { $0.id == id && $0.isWaiting }
+        }
+        syncBackgroundGrace()
+    }
+
+    /// Re-queues a failed clip render job.
+    public func retryRender(id: String) {
+        guard let idx = renderJobs.firstIndex(where: { $0.id == id && $0.isFailed }) else { return }
+        let old = renderJobs[idx]
+        let latestDraft = self.draft(id: old.draftID) ?? old.draftSnapshot
+        let now = ctx.clock.now()
+        let retried = TwitchClipRenderJob(
+            id: old.id,
+            draft: latestDraft,
+            state: .queued,
+            createdAt: now,
+            startedAt: nil,
+            updatedAt: now
+        )
+        renderJobs.remove(at: idx)
+        renderJobs.append(retried)
+        pumpRenderQueue()
+    }
+
+    /// Removes a finished or failed clip render job from the queue.
+    public func dismissRender(id: String) {
+        renderJobs.removeAll { $0.id == id && !$0.isActive }
+    }
+
+    /// Tests: waits until the currently active background render job (and any queued behind it) finishes.
+    func waitForRenderQueue() async {
+        while let task = activeRenderTask {
+            await task.value
+        }
+    }
+
+    private func pumpRenderQueue() {
+        syncBackgroundGrace()
+        guard activeRenderTask == nil else { return }
+        guard let nextIdx = renderJobs.firstIndex(where: { $0.isWaiting }) else { return }
+        let job = renderJobs[nextIdx]
+        let jobID = job.id
+        let now = ctx.clock.now()
+        renderJobs[nextIdx].state = .rendering(progress: 0.01)
+        renderJobs[nextIdx].startedAt = now
+        renderJobs[nextIdx].updatedAt = now
+        activeRenderJobID = jobID
+        syncBackgroundGrace()
+
+        activeRenderTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runQueuedRender(jobID: jobID, draft: job.draftSnapshot)
+            if self.activeRenderJobID == jobID {
+                self.activeRenderJobID = nil
+                self.activeRenderTask = nil
+            }
+            self.trimSettledRenderJobs()
+            self.pumpRenderQueue()
+        }
+    }
+
+    private func runQueuedRender(jobID: String, draft currentDraft: TwitchClipDraft) async {
+        let localVideoURL = videoURL(for: currentDraft)
+        guard await storage.hasAsset(at: localVideoURL) else {
+            finishRenderFailed(jobID: jobID, message: TwitchClipExportError.missingSourceVideo.localizedDescription)
+            return
+        }
+
+        let log = await loadChatLog(for: currentDraft)
+        guard !Task.isCancelled else {
+            renderJobs.removeAll { $0.id == jobID }
+            return
+        }
+
+        let outURL = directory.appendingPathComponent("\(jobID)-render.mp4")
+        let renderFn = self.renderMP4
+        let stats: TwitchClipRenderStats
+        do {
+            stats = try await renderFn(
+                localVideoURL,
+                log,
+                currentDraft.edit,
+                currentDraft.duration,
+                outURL,
+                { [weak self] frac in
+                    Task { @MainActor [weak self] in
+                        self?.updateRenderProgress(jobID: jobID, rendering: frac)
+                    }
+                }
+            )
+            lastRenderStats = stats
+        } catch is CancellationError {
+            await storage.removeFile(at: outURL)
+            renderJobs.removeAll { $0.id == jobID }
+            return
+        } catch {
+            await storage.removeFile(at: outURL)
+            let err = TwitchClipExportError.renderFailed(error.localizedDescription)
+            finishRenderFailed(jobID: jobID, message: err.localizedDescription)
+            return
+        }
+
+        guard !Task.isCancelled else {
+            await storage.removeFile(at: outURL)
+            renderJobs.removeAll { $0.id == jobID }
+            return
+        }
+
+        updateRenderUploadProgress(jobID: jobID, progress: 0)
+        do {
+            let result = try await ctx.client.upload(
+                file: outURL,
+                name: Self.safeFilename(currentDraft.title, ext: "mp4"),
+                contentType: "video/mp4",
+                public: false,
+                queue: false,
+                title: currentDraft.title,
+                progress: { [weak self] transfer in
+                    guard let total = transfer.total, total > 0 else { return }
+                    let frac = min(1, max(0, Double(transfer.bytes) / Double(total)))
+                    Task { @MainActor [weak self] in
+                        self?.updateRenderUploadProgress(jobID: jobID, progress: frac)
+                    }
+                }
+            )
+            await storage.removeFile(at: outURL)
+            finishRenderDone(jobID: jobID, itemID: result.item.id, stats: stats)
+        } catch is CancellationError {
+            await storage.removeFile(at: outURL)
+            renderJobs.removeAll { $0.id == jobID }
+        } catch {
+            await storage.removeFile(at: outURL)
+            let err = TwitchClipExportError.uploadFailed(error.localizedDescription)
+            finishRenderFailed(jobID: jobID, message: err.localizedDescription, stats: stats)
+        }
+    }
+
+    private func updateRenderProgress(jobID: String, rendering frac: Double) {
+        guard let idx = renderJobs.firstIndex(where: { $0.id == jobID }),
+              case .rendering = renderJobs[idx].state else { return }
+        renderJobs[idx].state = .rendering(progress: min(1, max(0, frac)))
+        renderJobs[idx].updatedAt = ctx.clock.now()
+    }
+
+    private func updateRenderUploadProgress(jobID: String, progress frac: Double) {
+        guard let idx = renderJobs.firstIndex(where: { $0.id == jobID }),
+              renderJobs[idx].isActive else { return }
+        renderJobs[idx].state = .uploading(progress: min(1, max(0, frac)))
+        renderJobs[idx].updatedAt = ctx.clock.now()
+    }
+
+    private func finishRenderDone(jobID: String, itemID: String?, stats: TwitchClipRenderStats) {
+        guard let idx = renderJobs.firstIndex(where: { $0.id == jobID }) else { return }
+        let now = ctx.clock.now()
+        renderJobs[idx].state = .done(itemID: itemID, finishedAt: now)
+        renderJobs[idx].updatedAt = now
+        renderJobs[idx].stats = stats
+        let completed = renderJobs[idx]
+        onRenderCompleted?(completed)
+        onRenderTelemetry?(completed)
+    }
+
+    private func finishRenderFailed(jobID: String, message: String, stats: TwitchClipRenderStats? = nil) {
+        guard let idx = renderJobs.firstIndex(where: { $0.id == jobID }) else { return }
+        let now = ctx.clock.now()
+        renderJobs[idx].state = .failed(message: message, failedAt: now)
+        renderJobs[idx].updatedAt = now
+        if let stats { renderJobs[idx].stats = stats }
+        let failed = renderJobs[idx]
+        onRenderTelemetry?(failed)
+    }
+
+    private func trimSettledRenderJobs() {
+        let settled = renderJobs.filter { !$0.isActive }
+        guard settled.count > UnifiedQueue.finishedLimit else { return }
+        let keepIDs = Set(
+            settled
+                .sorted { $0.lastMoment > $1.lastMoment }
+                .prefix(UnifiedQueue.finishedLimit)
+                .map(\.id)
+        )
+        renderJobs.removeAll { !$0.isActive && !keepIDs.contains($0.id) }
+    }
+
+    private func syncBackgroundGrace() {
+        let needsGrace = renderJobs.contains(where: \.isActive)
+        if needsGrace && !holdingBackgroundGrace {
+            holdingBackgroundGrace = true
+            ctx.background.grace.begin()
+        } else if !needsGrace && holdingBackgroundGrace {
+            holdingBackgroundGrace = false
+            ctx.background.grace.end()
         }
     }
 

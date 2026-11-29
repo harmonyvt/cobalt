@@ -72,6 +72,7 @@ public final class ActivityModel {
             clock: context.clock, pipelines: pipelines,
             sources: [
                 pipelines,
+                ClipRenderActivitySource(unified: unified),
                 DownloadActivitySource(offline: offline, photos: photos),
                 ServerActivitySource(context: context, unified: unified),
                 RecentActivitySource(context: context, queue: queue, unified: unified),

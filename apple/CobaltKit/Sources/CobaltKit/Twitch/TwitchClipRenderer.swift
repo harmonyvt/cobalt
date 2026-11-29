@@ -5,6 +5,7 @@ import CoreMedia
 import CoreText
 import Foundation
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 
 // Off-main rendering engine for Twitch clip drafts (iOS & macOS):
@@ -15,11 +16,24 @@ import UniformTypeIdentifiers
 //    and burned-in chat overlay with frame-accurate animated & static 7TV/Twitch emotes, zero-width stacks,
 //    badges, and 7TV gradient paints.
 
-public enum TwitchClipRendererError: Error, Sendable, Equatable {
+public enum TwitchClipRendererError: Error, Sendable, Equatable, LocalizedError {
     case unreadableSource
     case cannotCreateWriter(String)
     case exportFailed(String)
     case gifFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableSource:
+            return "could not read clip video"
+        case .cannotCreateWriter(let msg):
+            return msg.isEmpty ? "could not start video writer" : msg
+        case .exportFailed(let msg):
+            return msg.isEmpty ? "video render failed" : msg
+        case .gifFailed:
+            return "could not render chat overlay"
+        }
+    }
 }
 
 /// Summary telemetry produced by `TwitchClipRenderer.renderCompositeMP4`.
@@ -523,7 +537,7 @@ public enum TwitchClipRenderer {
         outputURL: URL,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> TwitchClipRenderStats {
-        try await Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) {
             try await renderCompositeMP4OffMain(
                 videoURL: videoURL,
                 log: log,
@@ -532,7 +546,113 @@ public enum TwitchClipRenderer {
                 outputURL: outputURL,
                 progress: progress
             )
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    private final class TrackPumpState: @unchecked Sendable {
+        struct Snapshot {
+            var cancelled = false
+            var firstError: (any Error)?
+            var videoDone = false
+            var audioDone = false
+            var overlayRasterizations = 0
+        }
+
+        let lock = Mutex(Snapshot())
+        let group = DispatchGroup()
+        let videoQueue = DispatchQueue(label: "cobalt.twitch.clip.render.video", qos: .userInitiated)
+        let audioQueue = DispatchQueue(label: "cobalt.twitch.clip.render.audio", qos: .userInitiated)
+        let writer: AVAssetWriter
+        let videoReader: AVAssetReader
+        let videoWriterInput: AVAssetWriterInput
+        let audioReader: AVAssetReader?
+        let audioWriterInput: AVAssetWriterInput?
+
+        init(
+            writer: AVAssetWriter,
+            videoReader: AVAssetReader,
+            videoWriterInput: AVAssetWriterInput,
+            audioReader: AVAssetReader?,
+            audioWriterInput: AVAssetWriterInput?
+        ) {
+            self.writer = writer
+            self.videoReader = videoReader
+            self.videoWriterInput = videoWriterInput
+            self.audioReader = audioReader
+            self.audioWriterInput = audioWriterInput
+            if audioReader == nil || audioWriterInput == nil {
+                lock.withLock { $0.audioDone = true }
+            }
+        }
+
+        var shouldStop: Bool {
+            lock.withLock { $0.cancelled || $0.firstError != nil }
+        }
+
+        func recordError(_ error: any Error) {
+            lock.withLock { state in
+                if state.firstError == nil { state.firstError = error }
+            }
+        }
+
+        func setOverlayRasterizations(_ count: Int) {
+            lock.withLock { $0.overlayRasterizations = count }
+        }
+
+        /// Must run on `videoQueue`.
+        func finishVideoOnQueue(aborting: Bool) {
+            let needsLeave = lock.withLock { state -> Bool in
+                guard !state.videoDone else { return false }
+                state.videoDone = true
+                return true
+            }
+            guard needsLeave else { return }
+            if aborting {
+                videoReader.cancelReading()
+            }
+            if writer.status == .writing {
+                videoWriterInput.markAsFinished()
+            }
+            group.leave()
+        }
+
+        /// Must run on `audioQueue`.
+        func finishAudioOnQueue(aborting: Bool) {
+            let needsLeave = lock.withLock { state -> Bool in
+                guard !state.audioDone else { return false }
+                state.audioDone = true
+                return true
+            }
+            guard needsLeave else { return }
+            if aborting {
+                audioReader?.cancelReading()
+            }
+            if writer.status == .writing {
+                audioWriterInput?.markAsFinished()
+            }
+            group.leave()
+        }
+
+        func abortBoth(error: any Error) {
+            recordError(error)
+            videoQueue.async { [self] in finishVideoOnQueue(aborting: true) }
+            if audioWriterInput != nil {
+                audioQueue.async { [self] in finishAudioOnQueue(aborting: true) }
+            }
+        }
+
+        func cancelBoth() {
+            lock.withLock { $0.cancelled = true }
+            videoQueue.async { [self] in finishVideoOnQueue(aborting: true) }
+            if audioWriterInput != nil {
+                audioQueue.async { [self] in finishAudioOnQueue(aborting: true) }
+            }
+        }
     }
 
     private static func renderCompositeMP4OffMain(
@@ -575,10 +695,13 @@ public enum TwitchClipRenderer {
         let fm = FileManager.default
         if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
 
-        let reader: AVAssetReader
+        // Use two independent AVAssetReaders (one for video, one for audio) driven via
+        // `AVAssetWriterInput.requestMediaDataWhenReady(on:)` on dedicated serial queues so AVAssetWriter
+        // pulls audio and video freely for interleaving without ever deadlocking on an artificial lookahead cap.
+        let videoReader: AVAssetReader
         let writer: AVAssetWriter
         do {
-            reader = try AVAssetReader(asset: asset)
+            videoReader = try AVAssetReader(asset: asset)
             writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         } catch {
             throw TwitchClipRendererError.cannotCreateWriter(error.localizedDescription)
@@ -591,10 +714,10 @@ public enum TwitchClipRenderer {
             outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         )
         videoReaderOutput.alwaysCopiesSampleData = false
-        guard reader.canAdd(videoReaderOutput) else {
+        guard videoReader.canAdd(videoReaderOutput) else {
             throw TwitchClipRendererError.unreadableSource
         }
-        reader.add(videoReaderOutput)
+        videoReader.add(videoReaderOutput)
 
         // Video writer (1080×1920 portrait or 1920×1080 landscape H.264)
         let videoSettings: [String: Any] = [
@@ -624,20 +747,25 @@ public enum TwitchClipRenderer {
             sourcePixelBufferAttributes: adaptorAttrs
         )
 
-        // Optional audio reader + writer (PCM -> AAC 128 kbps stereo)
+        // Optional independent audio reader + writer (PCM 48 kHz stereo -> AAC 128 kbps stereo)
+        let sourceAudio = try? await asset.loadTracks(withMediaType: .audio).first
+        var audioReader: AVAssetReader?
         var audioReaderOutput: AVAssetReaderTrackOutput?
         var audioWriterInput: AVAssetWriterInput?
-        if let sourceAudio = try? await asset.loadTracks(withMediaType: .audio).first {
+        if let sourceAudio, let aReader = try? AVAssetReader(asset: asset) {
             let aOut = AVAssetReaderTrackOutput(
                 track: sourceAudio,
                 outputSettings: [
                     AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 48_000,
+                    AVNumberOfChannelsKey: 2,
                     AVLinearPCMBitDepthKey: 16,
                     AVLinearPCMIsFloatKey: false,
                     AVLinearPCMIsBigEndianKey: false,
                     AVLinearPCMIsNonInterleaved: false,
                 ]
             )
+            aOut.alwaysCopiesSampleData = false
             let aIn = AVAssetWriterInput(
                 mediaType: .audio,
                 outputSettings: [
@@ -648,22 +776,44 @@ public enum TwitchClipRenderer {
                 ]
             )
             aIn.expectsMediaDataInRealTime = false
-            if reader.canAdd(aOut) && writer.canAdd(aIn) {
-                reader.add(aOut)
+            if aReader.canAdd(aOut) && writer.canAdd(aIn) {
+                aReader.add(aOut)
                 writer.add(aIn)
+                audioReader = aReader
                 audioReaderOutput = aOut
                 audioWriterInput = aIn
             }
         }
 
-        guard reader.startReading() else {
-            throw TwitchClipRendererError.exportFailed(reader.error?.localizedDescription ?? "reader failed to start")
+        // Align session start to the earliest track start time (typically .zero).
+        var minStart = CMTime.positiveInfinity
+        if let vr = try? await sourceVideo.load(.timeRange), vr.start.isValid, vr.start.seconds.isFinite {
+            minStart = min(minStart, vr.start)
+        }
+        if let sourceAudio, let ar = try? await sourceAudio.load(.timeRange), ar.start.isValid, ar.start.seconds.isFinite {
+            minStart = min(minStart, ar.start)
+        }
+        let sessionStart: CMTime
+        if minStart.isValid, minStart.seconds.isFinite, minStart.seconds > 0.001 {
+            sessionStart = minStart
+        } else {
+            sessionStart = .zero
+        }
+        let sessionStartSeconds = max(0, sessionStart.seconds)
+
+        guard videoReader.startReading() else {
+            throw TwitchClipRendererError.exportFailed(videoReader.error?.localizedDescription ?? "video reader failed to start")
+        }
+        if let audioReader, !audioReader.startReading() {
+            videoReader.cancelReading()
+            throw TwitchClipRendererError.exportFailed(audioReader.error?.localizedDescription ?? "audio reader failed to start")
         }
         guard writer.startWriting() else {
-            reader.cancelReading()
+            videoReader.cancelReading()
+            audioReader?.cancelReading()
             throw TwitchClipRendererError.exportFailed(writer.error?.localizedDescription ?? "writer failed to start")
         }
-        writer.startSession(atSourceTime: .zero)
+        writer.startSession(atSourceTime: sessionStart)
 
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -685,185 +835,313 @@ public enum TwitchClipRenderer {
         let baseBackdrop = CIImage(color: CIColor(red: 0.043, green: 0.043, blue: 0.043, alpha: 1))
             .cropped(to: CGRect(x: 0, y: 0, width: outW, height: outH))
 
-        var cachedChatKey: String?
-        var cachedChatImage: CIImage?
-        var overlayRasterizations = 0
-        var lastProgress = -1.0
+        let pump = TrackPumpState(
+            writer: writer,
+            videoReader: videoReader,
+            videoWriterInput: videoWriterInput,
+            audioReader: audioReader,
+            audioWriterInput: audioWriterInput
+        )
 
-        // Interleave audio alongside video so AVAssetWriter never stalls waiting for earlier audio samples.
-        var pendingAudio: CMSampleBuffer?
-        var audioEOF = (audioReaderOutput == nil || audioWriterInput == nil)
+        pump.group.enter()
+        if audioWriterInput != nil {
+            pump.group.enter()
+        }
 
-        func drainAudio(upTo targetSeconds: Double?) {
-            guard !audioEOF, let aOut = audioReaderOutput, let aIn = audioWriterInput else { return }
-            while writer.status == .writing && aIn.isReadyForMoreMediaData {
-                let sample: CMSampleBuffer
-                if let buffered = pendingAudio {
-                    sample = buffered
-                    pendingAudio = nil
-                } else if let next = aOut.copyNextSampleBuffer() {
-                    sample = next
-                } else {
-                    audioEOF = true
-                    aIn.markAsFinished()
+        // Owned exclusively by `pump.videoQueue`.
+        final class VideoPumpBox: @unchecked Sendable {
+            let writer: AVAssetWriter
+            let reader: AVAssetReader
+            let readerOutput: AVAssetReaderTrackOutput
+            let writerInput: AVAssetWriterInput
+            let adaptor: AVAssetWriterInputPixelBufferAdaptor
+            let ciContext: CIContext
+            let colorSpace: CGColorSpace
+            let baseBackdrop: CIImage
+            let bandBackdropImage: CIImage?
+            var cachedChatKey: String?
+            var cachedChatImage: CIImage?
+            var overlayRasterizations = 0
+            var lastProgress = -1.0
+
+            init(
+                writer: AVAssetWriter,
+                reader: AVAssetReader,
+                readerOutput: AVAssetReaderTrackOutput,
+                writerInput: AVAssetWriterInput,
+                adaptor: AVAssetWriterInputPixelBufferAdaptor,
+                ciContext: CIContext,
+                colorSpace: CGColorSpace,
+                baseBackdrop: CIImage,
+                bandBackdropImage: CIImage?
+            ) {
+                self.writer = writer
+                self.reader = reader
+                self.readerOutput = readerOutput
+                self.writerInput = writerInput
+                self.adaptor = adaptor
+                self.ciContext = ciContext
+                self.colorSpace = colorSpace
+                self.baseBackdrop = baseBackdrop
+                self.bandBackdropImage = bandBackdropImage
+            }
+        }
+
+        let videoBox = VideoPumpBox(
+            writer: writer,
+            reader: videoReader,
+            readerOutput: videoReaderOutput,
+            writerInput: videoWriterInput,
+            adaptor: adaptor,
+            ciContext: ciContext,
+            colorSpace: colorSpace,
+            baseBackdrop: baseBackdrop,
+            bandBackdropImage: bandBackdropImage
+        )
+
+        videoWriterInput.requestMediaDataWhenReady(on: pump.videoQueue) {
+            while videoBox.writerInput.isReadyForMoreMediaData {
+                if pump.shouldStop {
+                    pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                    pump.finishVideoOnQueue(aborting: true)
                     return
                 }
-                if let limit = targetSeconds {
-                    let aSec = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                    if aSec.isFinite && aSec > limit {
-                        pendingAudio = sample
+                if videoBox.writer.status != .writing {
+                    let err = videoBox.writer.error ?? TwitchClipRendererError.exportFailed("video writer stopped unexpectedly")
+                    pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                    pump.abortBoth(error: err)
+                    return
+                }
+
+                let finished = autoreleasepool { () -> Bool in
+                    guard let sampleBuffer = videoBox.readerOutput.copyNextSampleBuffer() else {
+                        pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                        if videoBox.reader.status == .failed {
+                            let err = videoBox.reader.error ?? TwitchClipRendererError.exportFailed("video reader failed")
+                            pump.abortBoth(error: err)
+                        } else {
+                            pump.finishVideoOnQueue(aborting: false)
+                        }
+                        return true
+                    }
+                    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                        return false
+                    }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                    let t = max(0, pts.seconds - sessionStartSeconds)
+
+                    let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
+                    let srcExtent = srcCI.extent
+                    var composite = videoBox.baseBackdrop
+
+                    // Draw each slot (Region B, then Region A / PiP)
+                    for slot in slots {
+                        let cropNorm = TwitchClipTimelineBridge.cropRect(
+                            for: slot.region,
+                            config: config,
+                            sourceAspect: sourceAspect
+                        )
+                        // CoreImage origin is bottom-left (y up), while our normalized rect is top-left (y down).
+                        let cropX = srcExtent.minX + cropNorm.x * srcExtent.width
+                        let cropW = max(2.0, cropNorm.w * srcExtent.width)
+                        let cropH = max(2.0, cropNorm.h * srcExtent.height)
+                        let cropY = srcExtent.maxY - (cropNorm.y + cropNorm.h) * srcExtent.height
+                        let cropCGRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).intersection(srcExtent)
+                        guard cropCGRect.width >= 2, cropCGRect.height >= 2 else { continue }
+
+                        let destX = slot.rect.x * outW
+                        let destW = max(2.0, slot.rect.w * outW)
+                        let destH = max(2.0, slot.rect.h * outH)
+                        let destY = outH - (slot.rect.y + slot.rect.h) * outH
+                        let destRect = CGRect(x: destX, y: destY, width: destW, height: destH)
+
+                        let cropped = srcCI.cropped(to: cropCGRect)
+                        let sx = destW / cropCGRect.width
+                        let sy = destH / cropCGRect.height
+                        let positioned = cropped
+                            .transformed(by: CGAffineTransform(translationX: -cropCGRect.minX, y: -cropCGRect.minY))
+                            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                            .transformed(by: CGAffineTransform(translationX: destRect.minX, y: destRect.minY))
+                            .cropped(to: destRect)
+
+                        if slot.isPiP {
+                            let masked = roundedPiP(positioned, in: destRect, radius: 28)
+                            composite = masked.composited(over: composite)
+                        } else {
+                            composite = positioned.composited(over: composite)
+                        }
+                    }
+
+                    if let bandBackdropImage = videoBox.bandBackdropImage {
+                        composite = bandBackdropImage.composited(over: composite)
+                    }
+
+                    // Composite chat overlay (re-rasterized whenever visible messages OR any visible animated emote frame changes)
+                    if config.chat.enabled {
+                        let tt = t - config.chat.syncOffset
+                        let inGap = log.isInGap(at: tt)
+                        let visible = inGap ? [] : log.visibleEntries(at: t, syncOffset: config.chat.syncOffset, maxLines: maxLines)
+                        let key = overlayCacheKey(
+                            inGap: inGap,
+                            entries: visible,
+                            config: config.chat,
+                            at: t,
+                            emoteAssets: emoteAssets
+                        )
+                        if key != videoBox.cachedChatKey {
+                            videoBox.cachedChatKey = key
+                            let chatW = max(120, Int((chatBox.w * outW).rounded()))
+                            let chatH = max(80, Int((chatBox.h * outH).rounded()))
+                            if let cg = rasterizeChatOverlay(
+                                entries: visible,
+                                inGap: inGap,
+                                config: config.chat,
+                                size: CGSize(width: chatW, height: chatH),
+                                at: t,
+                                emoteAssets: emoteAssets
+                            ) {
+                                videoBox.overlayRasterizations += 1
+                                let chatDestX = chatBox.x * outW
+                                let chatDestY = outH - (chatBox.y + chatBox.h) * outH
+                                videoBox.cachedChatImage = CIImage(cgImage: cg)
+                                    .transformed(by: CGAffineTransform(translationX: chatDestX, y: chatDestY))
+                            } else {
+                                videoBox.cachedChatImage = nil
+                            }
+                        }
+                        if let chatCI = videoBox.cachedChatImage {
+                            composite = chatCI.composited(over: composite)
+                        }
+                    }
+
+                    guard let pool = videoBox.adaptor.pixelBufferPool else {
+                        let err = videoBox.writer.error ?? TwitchClipRendererError.exportFailed("video pixel buffer pool unavailable")
+                        pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                        pump.abortBoth(error: err)
+                        return true
+                    }
+                    var outBuffer: CVPixelBuffer?
+                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer)
+                    guard status == kCVReturnSuccess, let dstBuffer = outBuffer else {
+                        let err = videoBox.writer.error ?? TwitchClipRendererError.exportFailed("could not allocate video frame buffer (\(status))")
+                        pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                        pump.abortBoth(error: err)
+                        return true
+                    }
+
+                    videoBox.ciContext.render(
+                        composite,
+                        to: dstBuffer,
+                        bounds: CGRect(x: 0, y: 0, width: outW, height: outH),
+                        colorSpace: videoBox.colorSpace
+                    )
+                    guard videoBox.adaptor.append(dstBuffer, withPresentationTime: pts) else {
+                        let err = videoBox.writer.error ?? TwitchClipRendererError.exportFailed("video encoder failed")
+                        pump.setOverlayRasterizations(videoBox.overlayRasterizations)
+                        pump.abortBoth(error: err)
+                        return true
+                    }
+
+                    let pct = min(0.98, max(0, t / totalDuration))
+                    if pct - videoBox.lastProgress >= 0.01 {
+                        videoBox.lastProgress = pct
+                        progress?(pct)
+                    }
+                    return false
+                }
+                if finished { return }
+            }
+        }
+
+        if let audioReader, let audioReaderOutput, let audioWriterInput {
+            // Owned exclusively by `pump.audioQueue`.
+            final class AudioPumpBox: @unchecked Sendable {
+                let writer: AVAssetWriter
+                let reader: AVAssetReader
+                let readerOutput: AVAssetReaderTrackOutput
+                let writerInput: AVAssetWriterInput
+                init(
+                    writer: AVAssetWriter,
+                    reader: AVAssetReader,
+                    readerOutput: AVAssetReaderTrackOutput,
+                    writerInput: AVAssetWriterInput
+                ) {
+                    self.writer = writer
+                    self.reader = reader
+                    self.readerOutput = readerOutput
+                    self.writerInput = writerInput
+                }
+            }
+            let audioBox = AudioPumpBox(
+                writer: writer,
+                reader: audioReader,
+                readerOutput: audioReaderOutput,
+                writerInput: audioWriterInput
+            )
+            audioWriterInput.requestMediaDataWhenReady(on: pump.audioQueue) {
+                while audioBox.writerInput.isReadyForMoreMediaData {
+                    if pump.shouldStop {
+                        pump.finishAudioOnQueue(aborting: true)
                         return
                     }
-                }
-                _ = aIn.append(sample)
-            }
-        }
-
-        // Process video frames (interleaving audio chunks within 0.5 s of video PTS)
-        while let sampleBuffer = videoReaderOutput.copyNextSampleBuffer() {
-            if Task.isCancelled {
-                reader.cancelReading()
-                writer.cancelWriting()
-                try? fm.removeItem(at: outputURL)
-                throw CancellationError()
-            }
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let t = max(0, pts.seconds)
-
-            let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
-            let srcExtent = srcCI.extent
-            var composite = baseBackdrop
-
-            // Draw each slot (Region B, then Region A / PiP)
-            for slot in slots {
-                let cropNorm = TwitchClipTimelineBridge.cropRect(
-                    for: slot.region,
-                    config: config,
-                    sourceAspect: sourceAspect
-                )
-                // CoreImage origin is bottom-left (y up), while our normalized rect is top-left (y down).
-                let cropX = srcExtent.minX + cropNorm.x * srcExtent.width
-                let cropW = max(2.0, cropNorm.w * srcExtent.width)
-                let cropH = max(2.0, cropNorm.h * srcExtent.height)
-                let cropY = srcExtent.maxY - (cropNorm.y + cropNorm.h) * srcExtent.height
-                let cropCGRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).intersection(srcExtent)
-                guard cropCGRect.width >= 2, cropCGRect.height >= 2 else { continue }
-
-                let destX = slot.rect.x * outW
-                let destW = max(2.0, slot.rect.w * outW)
-                let destH = max(2.0, slot.rect.h * outH)
-                let destY = outH - (slot.rect.y + slot.rect.h) * outH
-                let destRect = CGRect(x: destX, y: destY, width: destW, height: destH)
-
-                let cropped = srcCI.cropped(to: cropCGRect)
-                let sx = destW / cropCGRect.width
-                let sy = destH / cropCGRect.height
-                let positioned = cropped
-                    .transformed(by: CGAffineTransform(translationX: -cropCGRect.minX, y: -cropCGRect.minY))
-                    .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-                    .transformed(by: CGAffineTransform(translationX: destRect.minX, y: destRect.minY))
-                    .cropped(to: destRect)
-
-                if slot.isPiP {
-                    let masked = roundedPiP(positioned, in: destRect, radius: 28)
-                    composite = masked.composited(over: composite)
-                } else {
-                    composite = positioned.composited(over: composite)
-                }
-            }
-
-            if let bandBackdropImage {
-                composite = bandBackdropImage.composited(over: composite)
-            }
-
-            // Composite chat overlay (re-rasterized whenever visible messages OR any visible animated emote frame changes)
-            if config.chat.enabled {
-                let tt = t - config.chat.syncOffset
-                let inGap = log.isInGap(at: tt)
-                let visible = inGap ? [] : log.visibleEntries(at: t, syncOffset: config.chat.syncOffset, maxLines: maxLines)
-                let key = overlayCacheKey(
-                    inGap: inGap,
-                    entries: visible,
-                    config: config.chat,
-                    at: t,
-                    emoteAssets: emoteAssets
-                )
-                if key != cachedChatKey {
-                    cachedChatKey = key
-                    let chatW = max(120, Int((chatBox.w * outW).rounded()))
-                    let chatH = max(80, Int((chatBox.h * outH).rounded()))
-                    if let cg = rasterizeChatOverlay(
-                        entries: visible,
-                        inGap: inGap,
-                        config: config.chat,
-                        size: CGSize(width: chatW, height: chatH),
-                        at: t,
-                        emoteAssets: emoteAssets
-                    ) {
-                        overlayRasterizations += 1
-                        let chatDestX = chatBox.x * outW
-                        let chatDestY = outH - (chatBox.y + chatBox.h) * outH
-                        cachedChatImage = CIImage(cgImage: cg)
-                            .transformed(by: CGAffineTransform(translationX: chatDestX, y: chatDestY))
-                    } else {
-                        cachedChatImage = nil
+                    if audioBox.writer.status != .writing {
+                        let err = audioBox.writer.error ?? TwitchClipRendererError.exportFailed("audio writer stopped unexpectedly")
+                        pump.abortBoth(error: err)
+                        return
                     }
+                    let finished = autoreleasepool { () -> Bool in
+                        guard let sample = audioBox.readerOutput.copyNextSampleBuffer() else {
+                            if audioBox.reader.status == .failed {
+                                let err = audioBox.reader.error ?? TwitchClipRendererError.exportFailed("audio reader failed")
+                                pump.abortBoth(error: err)
+                            } else {
+                                pump.finishAudioOnQueue(aborting: false)
+                            }
+                            return true
+                        }
+                        guard audioBox.writerInput.append(sample) else {
+                            let err = audioBox.writer.error ?? TwitchClipRendererError.exportFailed("audio encoder failed")
+                            pump.abortBoth(error: err)
+                            return true
+                        }
+                        return false
+                    }
+                    if finished { return }
                 }
-                if let chatCI = cachedChatImage {
-                    composite = chatCI.composited(over: composite)
-                }
-            }
-
-            // Interleave audio up to t + 0.5s before waiting on video input
-            drainAudio(upTo: t + 0.5)
-
-            while !videoWriterInput.isReadyForMoreMediaData && writer.status == .writing {
-                if Task.isCancelled {
-                    reader.cancelReading()
-                    writer.cancelWriting()
-                    try? fm.removeItem(at: outputURL)
-                    throw CancellationError()
-                }
-                drainAudio(upTo: t + 0.5)
-                try? await Task.sleep(for: .milliseconds(3))
-            }
-            guard writer.status == .writing else { break }
-            guard let pool = adaptor.pixelBufferPool else { continue }
-            var outBuffer: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer)
-            guard let dstBuffer = outBuffer else { continue }
-            ciContext.render(
-                composite,
-                to: dstBuffer,
-                bounds: CGRect(x: 0, y: 0, width: outW, height: outH),
-                colorSpace: colorSpace
-            )
-            adaptor.append(dstBuffer, withPresentationTime: pts)
-
-            let pct = min(0.95, max(0, t / totalDuration))
-            if pct - lastProgress >= 0.03 {
-                lastProgress = pct
-                progress?(pct)
             }
         }
-        videoWriterInput.markAsFinished()
 
-        // Drain any remaining audio samples after video completes
-        if !audioEOF, let audioWriterInput {
-            while !audioEOF && writer.status == .writing {
-                drainAudio(upTo: nil)
-                if !audioEOF && !audioWriterInput.isReadyForMoreMediaData {
-                    try? await Task.sleep(for: .milliseconds(3))
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    pump.cancelBoth()
+                }
+                pump.group.notify(queue: .global(qos: .userInitiated)) {
+                    continuation.resume()
                 }
             }
-            if !audioEOF {
-                audioWriterInput.markAsFinished()
+        } onCancel: {
+            pump.cancelBoth()
+        }
+
+        let finalState = pump.lock.withLock { $0 }
+        if finalState.cancelled || Task.isCancelled {
+            writer.cancelWriting()
+            try? fm.removeItem(at: outputURL)
+            throw CancellationError()
+        }
+        if let err = finalState.firstError {
+            writer.cancelWriting()
+            try? fm.removeItem(at: outputURL)
+            if let renderErr = err as? TwitchClipRendererError {
+                throw renderErr
             }
+            throw TwitchClipRendererError.exportFailed(err.localizedDescription)
         }
 
         await writer.finishWriting()
         guard writer.status == .completed else {
+            try? fm.removeItem(at: outputURL)
             throw TwitchClipRendererError.exportFailed(writer.error?.localizedDescription ?? "MP4 render failed")
         }
         progress?(1.0)
@@ -876,7 +1154,7 @@ public enum TwitchClipRenderer {
             emotesPrefetched: prefetched.emoteCount,
             animatedEmotes: prefetched.animatedEmoteCount,
             badgesPrefetched: prefetched.badgeCount,
-            overlayRasterizations: overlayRasterizations
+            overlayRasterizations: finalState.overlayRasterizations
         )
         Telemetry.log(.info, .live, "twitch.clip.render", data: [
             "orientation": .string(config.orientation.rawValue),

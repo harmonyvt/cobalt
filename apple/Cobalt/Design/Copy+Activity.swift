@@ -111,6 +111,7 @@ extension Copy {
             case .deviceDownload: what = "a download"
             case .photosExport: what = "photos"
             case .audioLevel: what = "audio leveling"
+            case .clipRender: what = "a clip render"
             case .swarm: what = "a swarm"
             }
             if let name = s.remote?.keyName, !name.isEmpty { return "\(what) from your \(name)" }
@@ -146,6 +147,9 @@ extension Copy {
                 if case .failed = receipt { return Copy.Save.localCopyFailed }
                 return cloudSaved ? Copy.Save.inLibrary : "saved"
             case .failed(let failure, _):
+                if s.kind == .clipRender, case .server(let msg) = failure, !msg.hasPrefix("error.") {
+                    return msg
+                }
                 return Copy.failure(failure)
             case .awaitingChoice:
                 return "waiting for your pick"
@@ -160,6 +164,7 @@ extension Copy {
         private static func rendering(_ kind: JobStatus.Kind, _ phase: RenderPhase?) -> String {
             if kind == .editorRender { return "rendering your edit" }
             if kind == .audioLevel { return "leveling audio" }
+            if kind == .clipRender { return "rendering clip" }
             switch phase {
             case .pack?: return Copy.packing
             case .fetching?: return "fetching the video"

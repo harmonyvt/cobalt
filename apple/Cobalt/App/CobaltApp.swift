@@ -116,6 +116,42 @@ struct CobaltApp: App {
         // The swarm buttons (Live Activity intents, notification actions) call the API with this model's session client;
         // the system may launch the app in the background just to run one, so this is set before any scene.
         model.installSwarmIntentHost()
+        model.twitchClips.onRenderTelemetry = { job in
+            let edit = job.draftSnapshot.edit
+            switch job.state {
+            case .done:
+                var values: [String: TelemetryValue] = [
+                    "ok": .bool(true),
+                    "orientation": .string(edit.orientation.rawValue),
+                    "layout": .string(edit.layout.rawValue),
+                    "chat_enabled": .bool(edit.chat.enabled),
+                    "chat_placement": .string(edit.chat.placement.rawValue),
+                    "chat_look": .string(edit.chat.look.rawValue),
+                    "show_emotes": .bool(edit.chat.showEmotes),
+                    "show_badges": .bool(edit.chat.showBadges),
+                    "show_paints": .bool(edit.chat.showPaints),
+                ]
+                if let stats = job.stats {
+                    values["render_ms"] = .int(stats.renderMs)
+                    values["chat_entries"] = .int(stats.chatEntries)
+                    values["emotes_prefetched"] = .int(stats.emotesPrefetched)
+                    values["animated_emotes"] = .int(stats.animatedEmotes)
+                    values["badges_prefetched"] = .int(stats.badgesPrefetched)
+                    values["overlay_rasterizations"] = .int(stats.overlayRasterizations)
+                }
+                Analytics.event("twitch_clip_render", values: values)
+            case .failed:
+                Analytics.event("twitch_clip_render", values: [
+                    "ok": .bool(false),
+                    "orientation": .string(edit.orientation.rawValue),
+                    "layout": .string(edit.layout.rawValue),
+                    "chat_enabled": .bool(edit.chat.enabled),
+                    "show_emotes": .bool(edit.chat.showEmotes),
+                ])
+            case .queued, .rendering, .uploading:
+                break
+            }
+        }
         SwarmNotifier.registerCategory()
         SwarmNotifier.shared.start(model)
         #if os(macOS)

@@ -24,7 +24,7 @@ import Foundation
 
 public struct JobStatus: Sendable, Equatable, Identifiable {
     public enum Kind: Sendable, Equatable, CaseIterable {
-        case save, gallery, upload, webpRender, editorRender, audioLevel, deviceDownload, photosExport, swarm
+        case save, gallery, upload, webpRender, editorRender, clipRender, audioLevel, deviceDownload, photosExport, swarm
     }
 
     public enum Stage: Sendable, Equatable {
@@ -80,6 +80,8 @@ public struct JobStatus: Sendable, Equatable, Identifiable {
         case editRender(id: String)
         /// An audio loudness leveling job, by library item id.
         case audioLevel(itemID: String)
+        /// An on-device Twitch clip composite render and upload, by render job id.
+        case clipRender(id: String)
         /// A job that finished and left the queue (`FinishedWork.id`).
         case finished(UUID)
         /// The photos album adding saves.
@@ -278,6 +280,7 @@ public struct JobStep: Sendable, Equatable, Identifiable {
         case .save, .upload, .gallery: return [.queued, .wake, .source, .store, .device]
         case .webpRender: return [.queued, .wake, .store, .device]
         case .editorRender, .audioLevel, .swarm: return [.queued, .wake, .store]
+        case .clipRender: return [.queued, .store]
         case .deviceDownload, .photosExport: return [.queued, .device]
         }
     }
@@ -286,7 +289,7 @@ public struct JobStep: Sendable, Equatable, Identifiable {
     static func defaultFailure(_ kind: JobStatus.Kind) -> ID {
         switch kind {
         case .save, .upload, .gallery: return .source
-        case .webpRender, .editorRender, .audioLevel, .swarm: return .store
+        case .webpRender, .editorRender, .audioLevel, .clipRender, .swarm: return .store
         case .deviceDownload, .photosExport: return .device
         }
     }

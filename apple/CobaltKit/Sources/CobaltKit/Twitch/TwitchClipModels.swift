@@ -495,6 +495,20 @@ public struct TwitchClipChatConfig: Sendable, Equatable, Codable {
 public enum TwitchClipOrientation: String, Sendable, Equatable, Codable, CaseIterable {
     case portrait
     case landscape
+
+    public var outputWidth: Int {
+        switch self {
+        case .portrait: return 1080
+        case .landscape: return 1920
+        }
+    }
+
+    public var outputHeight: Int {
+        switch self {
+        case .portrait: return 1920
+        case .landscape: return 1080
+        }
+    }
 }
 
 public struct TwitchClipEditConfig: Sendable, Equatable, Codable {

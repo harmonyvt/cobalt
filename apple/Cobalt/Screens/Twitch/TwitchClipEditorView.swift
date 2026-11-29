@@ -41,7 +41,6 @@ struct TwitchClipEditorView: View {
     @State private var localError: String?
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
-    @State private var renderTask: Task<Void, Never>?
     @State private var audioSuppressionToken: UUID?
     @State private var audioSessionClaimID = "twitch.clip.editor.\(UUID().uuidString)"
 
@@ -94,8 +93,6 @@ struct TwitchClipEditorView: View {
             await loadDraftMedia()
         }
         .onDisappear {
-            renderTask?.cancel()
-            renderTask = nil
             activeDrag = nil
             activeZoom = nil
             tearDownPlayer()
@@ -283,12 +280,8 @@ struct TwitchClipEditorView: View {
                 triggerRender(draft)
             } label: {
                 HStack(spacing: 6) {
-                    if case .rendering(let id, _, _) = store.exportState, id == draft.id {
-                        ProgressView().controlSize(.mini).tint(.white)
-                    } else {
-                        Image(systemName: Symbol.Twitch.renderExport)
-                            .font(.system(size: 12, weight: .semibold))
-                    }
+                    Image(systemName: Symbol.Twitch.renderExport)
+                        .font(.system(size: 12, weight: .semibold))
                     Text(Copy.Twitch.renderVideo)
                         .font(CobaltType.captionSmall)
                         .fontWeight(.semibold)
@@ -310,6 +303,36 @@ struct TwitchClipEditorView: View {
 
     @ViewBuilder
     private func statusBanner(for draft: TwitchClipDraft) -> some View {
+        if let activeJob = store.activeRenderJob(for: draft.id) {
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(Self.renderStageLabel(activeJob))
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(CobaltColor.text)
+                    Spacer()
+                    if let frac = activeJob.fraction {
+                        Text("\(Int((frac * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(CobaltColor.linkBlue)
+                    }
+                    Button(Copy.Editor.cancel) {
+                        store.cancelRender(id: activeJob.id)
+                    }
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(CobaltColor.caption)
+                    .buttonStyle(.plain)
+                }
+                if let frac = activeJob.fraction {
+                    ProgressView(value: frac)
+                        .tint(CobaltColor.linkBlue)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(CobaltColor.linkBlue.opacity(0.10))
+        }
+
         switch store.exportState {
         case .sendingToStudio(let id, let stage) where id == draft.id:
             HStack(spacing: 8) {
@@ -325,32 +348,6 @@ struct TwitchClipEditorView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(TwitchClipPalette.chatPurple.opacity(0.12))
-
-        case .rendering(let id, let progress, let stage) where id == draft.id:
-            VStack(spacing: 4) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(stage)
-                        .font(CobaltType.captionSmall)
-                        .foregroundStyle(CobaltColor.text)
-                    Spacer()
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(CobaltColor.linkBlue)
-                    Button(Copy.Editor.cancel) {
-                        renderTask?.cancel()
-                        renderTask = nil
-                    }
-                    .font(CobaltType.captionSmall)
-                    .foregroundStyle(CobaltColor.caption)
-                    .buttonStyle(.plain)
-                }
-                ProgressView(value: progress)
-                    .tint(CobaltColor.linkBlue)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(CobaltColor.linkBlue.opacity(0.10))
 
         case .failed(let id, let message) where id == draft.id:
             HStack(spacing: 8) {
@@ -1674,46 +1671,22 @@ struct TwitchClipEditorView: View {
         localNotice = nil
         player?.pause()
         isPlaying = false
-        let edit = draft.edit
-        renderTask?.cancel()
-        renderTask = Task {
-            defer { renderTask = nil }
-            do {
-                _ = try await store.renderAndUpload(draft: draft)
-                var values: [String: TelemetryValue] = [
-                    "ok": .bool(true),
-                    "orientation": .string(edit.orientation.rawValue),
-                    "layout": .string(edit.layout.rawValue),
-                    "chat_enabled": .bool(edit.chat.enabled),
-                    "chat_placement": .string(edit.chat.placement.rawValue),
-                    "chat_look": .string(edit.chat.look.rawValue),
-                    "show_emotes": .bool(edit.chat.showEmotes),
-                    "show_badges": .bool(edit.chat.showBadges),
-                    "show_paints": .bool(edit.chat.showPaints),
-                ]
-                if let stats = store.lastRenderStats {
-                    values["render_ms"] = .int(stats.renderMs)
-                    values["chat_entries"] = .int(stats.chatEntries)
-                    values["emotes_prefetched"] = .int(stats.emotesPrefetched)
-                    values["animated_emotes"] = .int(stats.animatedEmotes)
-                    values["badges_prefetched"] = .int(stats.badgesPrefetched)
-                    values["overlay_rasterizations"] = .int(stats.overlayRasterizations)
-                }
-                Analytics.event("twitch_clip_render", values: values)
-                await model.library.refresh()
-                localNotice = Copy.Twitch.savedPrivate
-            } catch is CancellationError {
-                // User cancelled render cleanly; store resets its own state.
-            } catch {
-                Analytics.event("twitch_clip_render", values: [
-                    "ok": .bool(false),
-                    "orientation": .string(edit.orientation.rawValue),
-                    "layout": .string(edit.layout.rawValue),
-                    "chat_enabled": .bool(edit.chat.enabled),
-                    "show_emotes": .bool(edit.chat.showEmotes),
-                ])
-                localError = error.localizedDescription
-            }
+        store.enqueueRender(draft: draft)
+        dismiss()
+    }
+
+    private static func renderStageLabel(_ job: TwitchClipRenderJob) -> String {
+        switch job.state {
+        case .queued:
+            return "queued to render…"
+        case .rendering:
+            return "rendering \(job.orientation.outputWidth)×\(job.orientation.outputHeight)…"
+        case .uploading:
+            return "uploading to library…"
+        case .done:
+            return Copy.Twitch.savedPrivate
+        case .failed(let message, _):
+            return message
         }
     }
 

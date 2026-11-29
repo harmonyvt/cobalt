@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import CobaltKit
 
@@ -1111,5 +1112,416 @@ struct TwitchClipTests {
         #expect(gate.isEffectivelyMuted == true)
         #expect(gate.endSuppression(token: token4) == true)
         #expect(gate.isEffectivelyMuted == false)
+    }
+
+    // MARK: - Composite MP4 Renderer (Multi-Track Interleaving & Cancellation)
+
+    /// Synthesizes a genuine H.264 + AAC MP4 with both video and stereo 48kHz audio tracks.
+    /// Using >= 4 seconds ensures `AVAssetWriter` crosses its internal interleaving threshold,
+    /// covering the historical 5% interleaving deadlock regression.
+    private static func makeSampleVideoWithAudioMP4(
+        at url: URL,
+        durationSeconds: Double = 5.0,
+        width: Int = 640,
+        height: Int = 360,
+        fps: Int = 30
+    ) async throws {
+        try? FileManager.default.removeItem(at: url)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_500_000,
+                AVVideoMaxKeyFrameIntervalKey: fps,
+            ],
+        ])
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        #expect(writer.canAdd(videoInput))
+        writer.add(videoInput)
+
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 128_000,
+        ])
+        audioInput.expectsMediaDataInRealTime = false
+        #expect(writer.canAdd(audioInput))
+        writer.add(audioInput)
+
+        #expect(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let totalVideoFrames = Int((durationSeconds * Double(fps)).rounded())
+        let sampleRate = 48_000
+        let channels = 2
+        let samplesPerBuffer = 1024
+        let totalAudioBuffers = Int((durationSeconds * Double(sampleRate)).rounded()) / samplesPerBuffer
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: Float64(sampleRate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(channels * 2),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(channels * 2),
+            mChannelsPerFrame: UInt32(channels),
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var audioFormatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &audioFormatDesc
+        )
+        #expect(fmtStatus == noErr)
+        let formatDesc = try #require(audioFormatDesc)
+
+        final class PumpBox: @unchecked Sendable {
+            let videoInput: AVAssetWriterInput
+            let adaptor: AVAssetWriterInputPixelBufferAdaptor
+            let audioInput: AVAssetWriterInput
+            let formatDesc: CMAudioFormatDescription
+            var videoFrame = 0
+            var audioBufferIndex = 0
+            var videoDone = false
+            var audioDone = false
+            init(
+                videoInput: AVAssetWriterInput,
+                adaptor: AVAssetWriterInputPixelBufferAdaptor,
+                audioInput: AVAssetWriterInput,
+                formatDesc: CMAudioFormatDescription
+            ) {
+                self.videoInput = videoInput
+                self.adaptor = adaptor
+                self.audioInput = audioInput
+                self.formatDesc = formatDesc
+            }
+        }
+        let box = PumpBox(videoInput: videoInput, adaptor: adaptor, audioInput: audioInput, formatDesc: formatDesc)
+        let vq = DispatchQueue(label: "test.mp4.video")
+        let aq = DispatchQueue(label: "test.mp4.audio")
+        let group = DispatchGroup()
+
+        group.enter()
+        videoInput.requestMediaDataWhenReady(on: vq) {
+            while box.videoInput.isReadyForMoreMediaData && !box.videoDone {
+                if box.videoFrame >= totalVideoFrames {
+                    box.videoDone = true
+                    box.videoInput.markAsFinished()
+                    group.leave()
+                    return
+                }
+                autoreleasepool {
+                    if let pool = box.adaptor.pixelBufferPool {
+                        var pb: CVPixelBuffer?
+                        if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) == kCVReturnSuccess, let pb {
+                            CVPixelBufferLockBaseAddress(pb, [])
+                            if let base = CVPixelBufferGetBaseAddress(pb) {
+                                let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                                memset(base, Int32((box.videoFrame * 7) % 255), bytesPerRow * height)
+                            }
+                            CVPixelBufferUnlockBaseAddress(pb, [])
+                            let pts = CMTime(value: CMTimeValue(box.videoFrame), timescale: CMTimeScale(fps))
+                            box.adaptor.append(pb, withPresentationTime: pts)
+                        }
+                    }
+                    box.videoFrame += 1
+                }
+            }
+        }
+
+        group.enter()
+        audioInput.requestMediaDataWhenReady(on: aq) {
+            while box.audioInput.isReadyForMoreMediaData && !box.audioDone {
+                if box.audioBufferIndex >= totalAudioBuffers {
+                    box.audioDone = true
+                    box.audioInput.markAsFinished()
+                    group.leave()
+                    return
+                }
+                autoreleasepool {
+                    let byteCount = samplesPerBuffer * channels * MemoryLayout<Int16>.size
+                    var blockBuffer: CMBlockBuffer?
+                    let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+                        allocator: kCFAllocatorDefault,
+                        memoryBlock: nil,
+                        blockLength: byteCount,
+                        blockAllocator: kCFAllocatorDefault,
+                        customBlockSource: nil,
+                        offsetToData: 0,
+                        dataLength: byteCount,
+                        flags: 0,
+                        blockBufferOut: &blockBuffer
+                    )
+                    if bbStatus == kCMBlockBufferNoErr, let blockBuffer {
+                        CMBlockBufferFillDataBytes(with: 0, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
+                        let sampleOffset = Int64(box.audioBufferIndex * samplesPerBuffer)
+                        let pts = CMTime(value: sampleOffset, timescale: CMTimeScale(sampleRate))
+                        var sampleBuffer: CMSampleBuffer?
+                        let sbStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                            allocator: kCFAllocatorDefault,
+                            dataBuffer: blockBuffer,
+                            formatDescription: box.formatDesc,
+                            sampleCount: samplesPerBuffer,
+                            presentationTimeStamp: pts,
+                            packetDescriptions: nil,
+                            sampleBufferOut: &sampleBuffer
+                        )
+                        if sbStatus == noErr, let sampleBuffer {
+                            box.audioInput.append(sampleBuffer)
+                        }
+                    }
+                    box.audioBufferIndex += 1
+                }
+            }
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                continuation.resume()
+            }
+        }
+
+        await writer.finishWriting()
+        #expect(writer.status == .completed, "fixture writer failed: \(writer.error?.localizedDescription ?? "unknown")")
+    }
+
+    @Test func renderCompositeMP4CompletesMultiTrackVideoAndAudioWithoutDeadlock() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("twitch-clip-render-5s-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceURL = tempDir.appendingPathComponent("source.mp4")
+        let outputURL = tempDir.appendingPathComponent("rendered.mp4")
+        try await Self.makeSampleVideoWithAudioMP4(at: sourceURL, durationSeconds: 5.0)
+
+        var config = TwitchClipEditConfig(orientation: .portrait, layout: .split, splitRatio: 0.45)
+        config.chat.enabled = true
+        config.chat.placement = .bottom
+        let log = RecordedChatLog(
+            channel: "gigguk",
+            duration: 5.0,
+            entries: [
+                RecordedChatEntry(id: "c1", t: 0.5, login: "viewer1", displayName: "Viewer1", color: 0x33CCFF, fragments: [.text("hello chat")]),
+                RecordedChatEntry(id: "c2", t: 2.5, login: "viewer2", displayName: "Viewer2", color: 0xFF6699, fragments: [.text("no more 5% freeze!")]),
+            ],
+            gaps: []
+        )
+
+        let progressSamples = Mutex<[Double]>([])
+        let stats = try await TwitchClipRenderer.renderCompositeMP4(
+            videoURL: sourceURL,
+            log: log,
+            config: config,
+            duration: 5.0,
+            outputURL: outputURL,
+            progress: { frac in
+                progressSamples.withLock { $0.append(frac) }
+            }
+        )
+
+        let samples = progressSamples.withLock { $0 }
+        #expect(samples.contains(where: { $0 > 0.25 && $0 < 0.99 }))
+        #expect(samples.last == 1.0)
+        #expect(stats.chatEntries == 2)
+        #expect(FileManager.default.fileExists(atPath: outputURL.path))
+
+        let outAsset = AVURLAsset(url: outputURL)
+        let videoTracks = try await outAsset.loadTracks(withMediaType: .video)
+        let audioTracks = try await outAsset.loadTracks(withMediaType: .audio)
+        let outDuration = try await outAsset.load(.duration).seconds
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 1)
+        #expect(outDuration >= 4.5 && outDuration <= 5.5)
+        let naturalSize = try await videoTracks[0].load(.naturalSize)
+        #expect(Int(naturalSize.width.rounded()) == 1080)
+        #expect(Int(naturalSize.height.rounded()) == 1920)
+    }
+
+    @Test func renderCompositeMP4CancellationStopsPromptlyAndCleansPartialFile() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("twitch-clip-render-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceURL = tempDir.appendingPathComponent("source.mp4")
+        let outputURL = tempDir.appendingPathComponent("cancelled.mp4")
+        try await Self.makeSampleVideoWithAudioMP4(at: sourceURL, durationSeconds: 5.0)
+
+        let config = TwitchClipEditConfig(orientation: .portrait, layout: .split, splitRatio: 0.50)
+        let log = RecordedChatLog(channel: "cdawg", duration: 5.0, entries: [], gaps: [])
+        let firstProgress = Gate()
+
+        let task = Task {
+            try await TwitchClipRenderer.renderCompositeMP4(
+                videoURL: sourceURL,
+                log: log,
+                config: config,
+                duration: 5.0,
+                outputURL: outputURL,
+                progress: { frac in
+                    if frac > 0.02 {
+                        Task { await firstProgress.open() }
+                    }
+                }
+            )
+        }
+
+        await firstProgress.wait()
+        task.cancel()
+
+        var caughtCancellation = false
+        do {
+            _ = try await task.value
+        } catch is CancellationError {
+            caughtCancellation = true
+        }
+        #expect(caughtCancellation == true)
+        #expect(!FileManager.default.fileExists(atPath: outputURL.path))
+    }
+
+    // MARK: - Background Render Queue + UnifiedQueue & ActivityModel Integration
+
+    @Test @MainActor func backgroundRenderQueueIntegratesWithUnifiedQueueAndActivityModel() async throws {
+        let h = Harness(.shortClip)
+        let client = h.ctx.client
+        let app = AppModel(context: h.ctx, library: LibraryModel(context: h.ctx), makeClient: { _ in client })
+        let store = app.twitchClips
+
+        // Seed two local drafts with dummy video files on disk
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+
+        let draft1 = TwitchClipDraft(
+            id: "draft-1",
+            channel: "gigguk",
+            title: "anime tier list moment",
+            kind: .clip,
+            duration: 12.0,
+            videoFileName: "draft-1.mp4",
+            chatFileName: "draft-1.chat.json",
+            chatLineCount: 4
+        )
+        let draft2 = TwitchClipDraft(
+            id: "draft-2",
+            channel: "cdawg",
+            title: "monke scream",
+            kind: .recording,
+            duration: 8.0,
+            videoFileName: "draft-2.mp4",
+            chatFileName: "draft-2.chat.json",
+            chatLineCount: 2
+        )
+        try Data([0x00, 0x01, 0x02]).write(to: store.videoURL(for: draft1))
+        try Data([0x00, 0x01, 0x02]).write(to: store.videoURL(for: draft2))
+
+        let gate1 = Gate()
+        let started1 = Gate()
+        let shouldFail = Mutex<Bool>(false)
+
+        store.renderMP4 = { _, _, _, _, outURL, progress in
+            progress?(0.35)
+            await started1.open()
+            await gate1.wait()
+            try Task.checkCancellation()
+            if shouldFail.withLock({ $0 }) {
+                throw TwitchClipRendererError.exportFailed("simulated encoder error")
+            }
+            try Data("fake-mp4".utf8).write(to: outURL)
+            progress?(1.0)
+            return TwitchClipRenderStats(
+                renderMs: 420,
+                chatEntries: 4,
+                emotesPrefetched: 0,
+                animatedEmotes: 0,
+                badgesPrefetched: 0,
+                overlayRasterizations: 2
+            )
+        }
+
+        var telemetryJobs: [TwitchClipRenderJob] = []
+        store.onRenderTelemetry = { job in telemetryJobs.append(job) }
+
+        // Enqueue both renders: first starts rendering immediately, second waits in line
+        let job1 = store.enqueueRender(draft: draft1)
+        let job2 = store.enqueueRender(draft: draft2)
+        await started1.wait()
+
+        #expect(store.activeRenderCount == 2)
+        #expect(app.activity.activeCount == 2)
+        #expect(app.unifiedQueue.badgeCount == 2)
+
+        let queueItems = app.unifiedQueue.items
+        #expect(queueItems.contains { $0.id == "clip-render:\(job1.id)" && $0.section == .now })
+        #expect(queueItems.contains { $0.id == "clip-render:\(job2.id)" && $0.section == .waiting })
+
+        let waitingStatus = try #require(app.activity.status("clip-render:\(job2.id)"))
+        #expect(waitingStatus.stage == .queued(ahead: 1))
+        #expect(waitingStatus.canCancel == true)
+
+        // Cancel the waiting job through ActivityModel
+        await app.activity.perform(.cancel, on: waitingStatus.id)
+        #expect(store.activeRenderCount == 1)
+        #expect(app.activity.activeCount == 1)
+        #expect(app.activity.status("clip-render:\(job2.id)") == nil)
+
+        // Complete the active render (drive Harness virtual clock through PreviewCobaltClient.upload)
+        await gate1.open()
+        await h.drive(until: { store.activeRenderCount == 0 })
+        await store.waitForRenderQueue()
+
+        let finishedJob = try #require(store.renderJobs.first(where: { $0.id == job1.id }))
+        #expect(finishedJob.isDone == true)
+        #expect(app.activity.activeCount == 0)
+        #expect(telemetryJobs.count == 1)
+        #expect(telemetryJobs.first?.isDone == true)
+
+        let settledStatus = try #require(app.activity.status("clip-render:\(job1.id)"))
+        #expect(settledStatus.bucket == .settled)
+        #expect(settledStatus.canDismiss == true)
+
+        // Dismiss through ActivityModel
+        await app.activity.perform(.dismiss, on: settledStatus.id)
+        #expect(store.renderJobs.isEmpty)
+        #expect(app.activity.status("clip-render:\(job1.id)") == nil)
+
+        // Verify failure -> attention -> retry -> success flow
+        shouldFail.withLock { $0 = true }
+        let failJob = store.enqueueRender(draft: draft2)
+        await h.drive(until: { store.activeRenderCount == 0 })
+        await store.waitForRenderQueue()
+
+        let failedStatus = try #require(app.activity.status("clip-render:\(failJob.id)"))
+        #expect(failedStatus.needsAttention == true)
+        #expect(failedStatus.canRetry == true)
+        #expect(app.activity.attentionCount == 1)
+
+        shouldFail.withLock { $0 = false }
+        await app.activity.perform(.retry, on: failedStatus.id)
+        await h.drive(until: { store.activeRenderCount == 0 })
+        await store.waitForRenderQueue()
+
+        let retriedJob = try #require(store.renderJobs.first(where: { $0.id == failJob.id }))
+        #expect(retriedJob.isDone == true)
+        #expect(app.activity.attentionCount == 0)
     }
 }

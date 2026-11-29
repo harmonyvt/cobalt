@@ -146,7 +146,7 @@ public final class SystemHealth {
                     warm.insert(container(for: item.engine))
                 default: break
                 }
-            case .deviceDownload, .photosExport:
+            case .deviceDownload, .photosExport, .clipRender:
                 break
             }
         }
