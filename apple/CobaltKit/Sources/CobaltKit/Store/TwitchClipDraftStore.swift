@@ -250,7 +250,12 @@ public final class TwitchClipDraftStore {
     /// Active Studio handoff / foreground export state.
     public private(set) var exportState: ExportState = .idle
     /// Store-owned background render jobs surfaced in Cobalt's Queue & Activity surfaces.
-    public private(set) var renderJobs: [TwitchClipRenderJob] = []
+    public private(set) var renderJobs: [TwitchClipRenderJob] = [] {
+        didSet {
+            guard renderJobs != oldValue else { return }
+            onRenderJobsChanged?(renderJobs)
+        }
+    }
     /// Set by UI to present a specific draft in the split-frame editor.
     public var presentedDraftID: String?
     /// Render stats from the most recent `renderAndUpload` run (for PostHog telemetry).
@@ -266,6 +271,8 @@ public final class TwitchClipDraftStore {
     @ObservationIgnored private var holdingBackgroundGrace = false
     @ObservationIgnored private var booted = false
 
+    /// Called by `AppModel` whenever `renderJobs` changes so Live Activities stay synchronized.
+    @ObservationIgnored var onRenderJobsChanged: (@MainActor ([TwitchClipRenderJob]) -> Void)?
     /// Called by `AppModel` when a queued render completes so the Library refreshes automatically.
     @ObservationIgnored var onRenderCompleted: (@MainActor (TwitchClipRenderJob) -> Void)?
     /// Called by the app layer to emit analytics when a queued render succeeds or fails.

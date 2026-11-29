@@ -83,6 +83,7 @@ enum JobLiveKinds {
     static let edits: Set<String> = ["edit"]
     static let chats: Set<String> = ["chat"]
     static let audio: Set<String> = [AudioLevelLiveManager.kind]
+    static let clipRender: Set<String> = [ClipRenderLiveManager.kind]
 }
 
 // MARK: - ActivityKit
@@ -135,7 +136,7 @@ final class ActivityKitJobHandle: JobActivityHandle {
 
 /// The real adapter behind all managers: `Activity<CobaltJobActivityAttributes>`, narrowed to the manager's kinds.
 @MainActor
-final class ActivityKitJobAdapter: LiveActivityAdapter, EditLiveAdapter, ChatLiveAdapter, AudioLevelLiveAdapter {
+final class ActivityKitJobAdapter: LiveActivityAdapter, EditLiveAdapter, ChatLiveAdapter, AudioLevelLiveAdapter, ClipRenderLiveAdapter {
     private let kinds: Set<String>
 
     private init(kinds: Set<String>) { self.kinds = kinds }
@@ -151,6 +152,9 @@ final class ActivityKitJobAdapter: LiveActivityAdapter, EditLiveAdapter, ChatLiv
 
     /// Audio loudness leveling (`AudioLevelLiveManager`).
     static func audio() -> ActivityKitJobAdapter { ActivityKitJobAdapter(kinds: JobLiveKinds.audio) }
+
+    /// On-device Twitch clip renders (`ClipRenderLiveManager`).
+    static func clipRender() -> ActivityKitJobAdapter { ActivityKitJobAdapter(kinds: JobLiveKinds.clipRender) }
 
     /// Live Activities are allowed for capystore (Settings > capystore > Live Activities).
     static var activitiesAllowed: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }

@@ -1524,4 +1524,238 @@ struct TwitchClipTests {
         #expect(retriedJob.isDone == true)
         #expect(app.activity.attentionCount == 0)
     }
+
+    // MARK: - Clip Render Live Activity
+
+    @Test @MainActor func clipRenderLiveActivitySingleJobProgressThrottleAndDone() async {
+        var clockNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let adapter = FakeClipRenderLiveAdapter(clock: { clockNow })
+        let manager = ClipRenderLiveManager(adapter: adapter, now: { clockNow })
+
+        let draft = TwitchClipDraft(
+            id: "d-live-1",
+            channel: "esfandtv",
+            title: "big clutch play",
+            kind: .clip,
+            duration: 30,
+            videoFileName: "d-live-1.mp4",
+            chatFileName: "d-live-1.chat.json",
+            chatLineCount: 12,
+            edit: TwitchClipEditConfig(orientation: .portrait)
+        )
+
+        // Start rendering -> requests one Live Activity on step 0 ("render")
+        let jStart = TwitchClipRenderJob(
+            id: "r1",
+            draft: draft,
+            state: .rendering(progress: 0.05),
+            createdAt: clockNow,
+            startedAt: clockNow,
+            updatedAt: clockNow
+        )
+        await manager.observe([jStart])
+        #expect(adapter.requests.count == 1)
+        let handle = adapter.handles[0]
+        #expect(handle.attributes.id == "clip-render")
+        #expect(handle.attributes.kind == "clip-render")
+        #expect(handle.attributes.title == "clip render")
+        #expect(handle.attributes.open == JobLiveLinks.jobs)
+        #expect(handle.state.phase == .working)
+        #expect(handle.state.steps == ["render", "upload"])
+        #expect(handle.state.step == 0)
+        #expect(handle.state.headline == "rendering big clutch play")
+        #expect(handle.state.detail == "esfandtv · 9:16")
+        #expect(handle.state.compact == "4%")
+
+        let initialUpdates = handle.updates.count
+
+        // Small 1% tick within 0.1s -> throttled (no ActivityKit spam)
+        clockNow = clockNow.addingTimeInterval(0.1)
+        var jTiny = jStart
+        jTiny.state = .rendering(progress: 0.06)
+        jTiny.updatedAt = clockNow
+        await manager.observe([jTiny])
+        #expect(handle.updates.count == initialUpdates)
+
+        // Larger jump (>= 5% overall fraction) -> pushed immediately
+        clockNow = clockNow.addingTimeInterval(0.2)
+        var jMid = jStart
+        jMid.state = .rendering(progress: 0.50)
+        jMid.updatedAt = clockNow
+        await manager.observe([jMid])
+        #expect(handle.updates.count == initialUpdates + 1)
+        #expect(handle.state.compact == "43%")
+
+        // Transition to upload step -> pushed immediately even within 0.1s
+        clockNow = clockNow.addingTimeInterval(0.1)
+        var jUpload = jStart
+        jUpload.state = .uploading(progress: 0.20)
+        jUpload.updatedAt = clockNow
+        await manager.observe([jUpload])
+        #expect(handle.updates.count == initialUpdates + 2)
+        #expect(handle.state.step == 1)
+        #expect(handle.state.headline == "uploading big clutch play")
+        #expect(handle.state.detail == "saving to library (private)")
+        #expect(handle.state.compact == "88%")
+
+        // Finish -> ends cleanly with done summary and 60s dismissal
+        clockNow = clockNow.addingTimeInterval(2.0)
+        var jDone = jStart
+        jDone.state = .done(itemID: "item-99", finishedAt: clockNow)
+        jDone.updatedAt = clockNow
+        await manager.observe([jDone])
+        #expect(handle.isEnded)
+        #expect(handle.end?.state.phase == .done)
+        #expect(handle.end?.state.step == 2)
+        #expect(handle.end?.state.headline == "clip saved to library")
+        #expect(handle.end?.state.result == "esfandtv · 9:16 · private")
+        #expect(handle.end?.dismissAt == clockNow.addingTimeInterval(JobLiveTimes.doneSeconds))
+    }
+
+    @Test @MainActor func clipRenderLiveActivityBatchAndCancellation() async {
+        var clockNow = Date(timeIntervalSince1970: 1_700_001_000)
+        let adapter = FakeClipRenderLiveAdapter(clock: { clockNow })
+        let manager = ClipRenderLiveManager(adapter: adapter, now: { clockNow })
+
+        let d1 = TwitchClipDraft(
+            id: "b1", channel: "cdawg", title: "clip one", kind: .clip, duration: 15,
+            videoFileName: "b1.mp4", chatFileName: "b1.chat.json", chatLineCount: 0
+        )
+        let d2 = TwitchClipDraft(
+            id: "b2", channel: "cdawg", title: "clip two", kind: .clip, duration: 20,
+            videoFileName: "b2.mp4", chatFileName: "b2.chat.json", chatLineCount: 0,
+            edit: TwitchClipEditConfig(orientation: .landscape)
+        )
+
+        // Two clips queued/rendering -> ONE grouped Live Activity
+        let j1 = TwitchClipRenderJob(id: "r1", draft: d1, state: .rendering(progress: 0.50), createdAt: clockNow, startedAt: clockNow, updatedAt: clockNow)
+        let j2 = TwitchClipRenderJob(id: "r2", draft: d2, state: .queued, createdAt: clockNow, updatedAt: clockNow)
+        await manager.observe([j1, j2])
+
+        #expect(adapter.requests.count == 1)
+        let batchHandle = adapter.handles[0]
+        #expect(batchHandle.state.headline == "rendering clips · 0 of 2")
+        #expect(batchHandle.state.detail == "clip one")
+        #expect(batchHandle.state.compact == "0/2")
+
+        // First clip finishes, second starts rendering
+        clockNow = clockNow.addingTimeInterval(4)
+        var j1Done = j1
+        j1Done.state = .done(itemID: "item-1", finishedAt: clockNow)
+        var j2Run = j2
+        j2Run.state = .rendering(progress: 0.25)
+        await manager.observe([j1Done, j2Run])
+        #expect(adapter.requests.count == 1)
+        #expect(batchHandle.state.headline == "rendering clips · 1 of 2")
+        #expect(batchHandle.state.detail == "clip two")
+        #expect(batchHandle.state.compact == "1/2")
+
+        // Second fails -> ends with mixed summary and failedSeconds dismissal
+        clockNow = clockNow.addingTimeInterval(3)
+        var j2Fail = j2
+        j2Fail.state = .failed(message: "upload timed out", failedAt: clockNow)
+        await manager.observe([j1Done, j2Fail])
+        #expect(batchHandle.isEnded)
+        #expect(batchHandle.end?.state.phase == .done)
+        #expect(batchHandle.end?.state.headline == "1 saved · 1 failed")
+        #expect(batchHandle.end?.state.compact == "1/2")
+        #expect(batchHandle.end?.dismissAt == clockNow.addingTimeInterval(JobLiveTimes.failedSeconds))
+
+        // Cancelling a solo clip dismisses the Live Activity immediately with no terminal banner
+        clockNow = clockNow.addingTimeInterval(5)
+        let jCancel = TwitchClipRenderJob(id: "r3", draft: d1, state: .rendering(progress: 0.30), createdAt: clockNow, startedAt: clockNow, updatedAt: clockNow)
+        await manager.observe([jCancel])
+        #expect(adapter.requests.count == 2)
+        let cancelHandle = adapter.handles[1]
+        #expect(!cancelHandle.isEnded)
+
+        clockNow = clockNow.addingTimeInterval(1)
+        await manager.observe([])
+        #expect(cancelHandle.isEnded)
+        #expect(cancelHandle.end?.dismissAt == nil)
+    }
+
+    @Test @MainActor func clipRenderLiveActivityWiresThroughAppModel() async throws {
+        let h = Harness(.shortClip)
+        let client = h.ctx.client
+        let app = AppModel(context: h.ctx, library: LibraryModel(context: h.ctx), makeClient: { _ in client })
+        let adapter = FakeClipRenderLiveAdapter(clock: { h.ctx.clock.now() })
+        let live = ClipRenderLiveManager(adapter: adapter, now: { h.ctx.clock.now() })
+        app.clipRenderLive = live
+
+        let store = app.twitchClips
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+
+        let draft = TwitchClipDraft(
+            id: "d-app-1",
+            channel: "gigguk",
+            title: "live activity clip",
+            kind: .clip,
+            duration: 10.0,
+            videoFileName: "d-app-1.mp4",
+            chatFileName: "d-app-1.chat.json",
+            chatLineCount: 0
+        )
+        try Data([0x00, 0x01, 0x02]).write(to: store.videoURL(for: draft))
+
+        let started = Gate()
+        let finishGate = Gate()
+        store.renderMP4 = { _, _, _, _, outURL, progress in
+            progress?(0.40)
+            await started.open()
+            await finishGate.wait()
+            try Data("fake-mp4".utf8).write(to: outURL)
+            progress?(1.0)
+            return TwitchClipRenderStats(
+                renderMs: 120,
+                chatEntries: 0,
+                emotesPrefetched: 0,
+                animatedEmotes: 0,
+                badgesPrefetched: 0,
+                overlayRasterizations: 0
+            )
+        }
+
+        _ = store.enqueueRender(draft: draft)
+        await started.wait()
+        await live.waitForScheduled()
+
+        #expect(adapter.requests.count == 1)
+        let handle = adapter.handles[0]
+        #expect(!handle.isEnded)
+        #expect(handle.attributes.kind == "clip-render")
+        #expect(handle.state.headline == "rendering live activity clip")
+
+        await finishGate.open()
+        await h.drive(until: { store.activeRenderCount == 0 })
+        await store.waitForRenderQueue()
+        await live.waitForScheduled()
+
+        #expect(handle.isEnded)
+        #expect(handle.end?.state.phase == .done)
+        #expect(handle.end?.state.headline == "clip saved to library")
+    }
 }
+
+@MainActor
+private final class FakeClipRenderLiveAdapter: ClipRenderLiveAdapter {
+    var isAvailable = true
+    var handles: [FakeLiveHandle] = []
+    var requests: [JobLiveJob] = []
+    let clock: @MainActor () -> Date
+
+    init(clock: @escaping @MainActor () -> Date) {
+        self.clock = clock
+    }
+
+    var activities: [any JobActivityHandle] { handles }
+
+    func request(_ job: JobLiveJob, staleDate: Date, push: Bool) throws -> any JobActivityHandle {
+        requests.append(job)
+        let h = FakeLiveHandle(job: job, staleDate: staleDate, clock: clock)
+        handles.append(h)
+        return h
+    }
+}
+

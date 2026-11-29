@@ -238,6 +238,16 @@ public final class AppModel {
             }
         }
     }
+    /// On-device Twitch clip render Live Activity (iOS only; nil on the Mac, in previews and in tests unless one is injected).
+    @ObservationIgnored var clipRenderLive: ClipRenderLiveManager? {
+        didSet {
+            guard let live = clipRenderLive else { return }
+            let current = twitchClips.renderJobs
+            if !current.isEmpty {
+                live.schedule(current)
+            }
+        }
+    }
 
     /// Crash reports and logs to the owner's server; nil in previews and tests.
     @ObservationIgnored public internal(set) var telemetry: TelemetryService?
@@ -326,6 +336,9 @@ public final class AppModel {
         twitchClips.onRenderCompleted = { [weak self] _ in
             guard let self, self.capabilities.library else { return }
             Task { await self.library.refresh() }
+        }
+        twitchClips.onRenderJobsChanged = { [weak self] jobs in
+            self?.clipRenderLive?.schedule(jobs)
         }
         audioLeveling.onJobsChanged = { [weak self] _ in
             guard let self, let live = self.audioLevelLive else { return }
@@ -456,6 +469,9 @@ public final class AppModel {
             now: { [unowned ctx] in ctx.clock.now() })
         model.audioLevelLive = AudioLevelLiveManager(
             adapter: ActivityKitJobAdapter.audio(),
+            now: { [unowned ctx] in ctx.clock.now() })
+        model.clipRenderLive = ClipRenderLiveManager(
+            adapter: ActivityKitJobAdapter.clipRender(),
             now: { [unowned ctx] in ctx.clock.now() })
         let chatLive = ChatLiveManager(
             adapter: ActivityKitJobAdapter.chats(), now: { [unowned ctx] in ctx.clock.now() },
