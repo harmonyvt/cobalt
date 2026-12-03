@@ -410,17 +410,6 @@ struct TwitchStreamPage: View {
                 .accessibilityIdentifier("twitch.toolbar.record")
             }
             .duoVisibilityPriority(.automatic)
-            ToolbarItem(placement: .automatic) {
-                let fav = store.isFavorite(login)
-                DuoToolbarButton(
-                    title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
-                    systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
-                ) {
-                    toggleFavorite(login)
-                }
-                .accessibilityIdentifier("twitch.toolbar.favourite")
-            }
-            .duoVisibilityPriority(.automatic)
         }
 
         if host.canTogglePiP {
@@ -451,6 +440,20 @@ struct TwitchStreamPage: View {
                 .accessibilityIdentifier("twitch.toolbar.addSecondStream")
             }
             .duoVisibilityPriority(isDualStream ? .low : .automatic)
+        }
+
+        if !isDualStream {
+            ToolbarItem(placement: .automatic) {
+                let fav = store.isFavorite(login)
+                DuoToolbarButton(
+                    title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                    systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(login)
+                }
+                .accessibilityIdentifier("twitch.toolbar.favourite")
+            }
+            .duoVisibilityPriority(.low)
         }
 
         ToolbarItem(placement: .automatic) {
