@@ -100,7 +100,10 @@ extension Copy {
 
         /// What the owner (or the link) calls the work; a foreign server row with no link is worded here ("a save from your mac").
         static func title(_ s: JobStatus) -> String {
-            if !s.title.isEmpty { return s.title }
+            if !s.title.isEmpty {
+                if s.kind == .emoteSync { return "\(s.title) · 7tv emotes" }
+                return s.title
+            }
             let what: String
             switch s.kind {
             case .save: what = "a save"
@@ -112,6 +115,7 @@ extension Copy {
             case .photosExport: what = "photos"
             case .audioLevel: what = "audio leveling"
             case .clipRender: what = "a clip render"
+            case .emoteSync: what = "7tv emotes"
             case .swarm: what = "a swarm"
             }
             if let name = s.remote?.keyName, !name.isEmpty { return "\(what) from your \(name)" }
@@ -135,19 +139,22 @@ extension Copy {
             case .storing(let bytes, let total):
                 return joined(Copy.Save.storing, ofBytes(bytes, total))
             case .galleryProgress(let done, let total, _, _):
+                if s.kind == .emoteSync { return "caching \(done) of \(total) emotes" }
                 return "saving \(done) of \(total)"
             case .readingFrames(let done, let total):
                 return joined(Copy.reading, total > 0 ? "\(done) of \(total)" : nil)
             case .rendering(let phase, let done, let total):
                 return joined(rendering(s.kind, phase), ofCount(done, total))
             case .deviceCopy(let bytes, let total):
+                if s.kind == .emoteSync { return "fetching 7tv emotes" }
                 let head = s.kind == .deviceDownload ? "downloading to this \(Copy.device)" : Copy.Save.localCopying
                 return joined(head, ofBytes(bytes, total))
             case .completed(let cloudSaved, let receipt):
+                if s.kind == .emoteSync { return "saved on this \(Copy.device)" }
                 if case .failed = receipt { return Copy.Save.localCopyFailed }
                 return cloudSaved ? Copy.Save.inLibrary : "saved"
             case .failed(let failure, _):
-                if s.kind == .clipRender, case .server(let msg) = failure, !msg.hasPrefix("error.") {
+                if (s.kind == .clipRender || s.kind == .emoteSync), case .server(let msg) = failure, !msg.hasPrefix("error.") {
                     return msg
                 }
                 return Copy.failure(failure)

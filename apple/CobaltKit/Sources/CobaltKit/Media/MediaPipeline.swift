@@ -251,7 +251,7 @@ public final class MediaAnimation: Sendable {
     }
 
     private func start(_ work: @escaping @Sendable () async -> Void) {
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .medium) {
             await work()
         }
         let alreadyStopped = state.withLock { s -> Bool in

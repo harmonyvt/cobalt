@@ -24,7 +24,8 @@ public enum LiveChatEngineFactory {
         credentials: TwitchCredentials?,
         session: URLSession = .shared,
         assetCache: TwitchChatAssetCache? = nil,
-        sendLimiter: TwitchChatSendLimiter? = nil
+        sendLimiter: TwitchChatSendLimiter? = nil,
+        offlineEmotes: OfflineEmoteSetEngine? = nil
     ) -> any LiveChatEngine {
         let address = StreamAddress.parse(channel)
         switch address?.platform ?? .twitch {
@@ -34,10 +35,11 @@ public enum LiveChatEngineFactory {
                 credentials: credentials,
                 session: session,
                 assetCache: assetCache,
-                sendLimiter: sendLimiter
+                sendLimiter: sendLimiter,
+                offlineEmotes: offlineEmotes
             )
         case .kick:
-            return KickChatEngine(address: address!, session: session)
+            return KickChatEngine(address: address!, session: session, offlineEmotes: offlineEmotes)
         case .youtube:
             return YouTubeLiveChatEngine(address: address!, session: session)
         }
@@ -295,6 +297,8 @@ public actor KickChatEngine: LiveChatEngine {
 
     private let address: StreamAddress
     private let session: URLSession
+    private let offlineEmotes: OfflineEmoteSetEngine?
+    private let emoteCache: EmoteCache
     private var snapshot: TwitchChatSnapshot
     private var namedEmotes: [String: ChatEmote] = [:]
 
@@ -306,9 +310,16 @@ public actor KickChatEngine: LiveChatEngine {
     private var runTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
 
-    public init(address: StreamAddress, session: URLSession = .shared) {
+    public init(
+        address: StreamAddress,
+        session: URLSession = .shared,
+        offlineEmotes: OfflineEmoteSetEngine? = nil,
+        emoteCache: EmoteCache = .shared
+    ) {
         self.address = address
         self.session = session
+        self.offlineEmotes = offlineEmotes ?? ((session === URLSession.shared && !RunningTests.now) ? .shared : nil)
+        self.emoteCache = emoteCache
         self.channelName = address.canonicalKey
         self.snapshot = TwitchChatSnapshot(channel: address.canonicalKey)
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -317,6 +328,9 @@ public actor KickChatEngine: LiveChatEngine {
     public func start() {
         guard !stopped, runTask == nil else { return }
         set(status: .connecting)
+        Task { [weak self] in
+            await self?.loadCachedOfflineEmotes()
+        }
         runTask = Task { [weak self] in
             await self?.runLoop()
         }
@@ -479,23 +493,81 @@ public actor KickChatEngine: LiveChatEngine {
         return KickChatParser.parseConnectionCredentials(data)
     }
 
+    private func loadCachedOfflineEmotes() async {
+        guard let offlineEmotes, !stopped else { return }
+        async let cachedGlobal = offlineEmotes.cachedGlobalEmotes()
+        async let cachedChannel = offlineEmotes.cachedChannelEmotes(for: channelName)
+        let (g, c) = await (cachedGlobal, cachedChannel)
+        guard !stopped else { return }
+        var merged = namedEmotes
+        if let g {
+            for (k, v) in g where merged[k] == nil { merged[k] = v }
+        }
+        if let c {
+            for (k, v) in c.emotes { merged[k] = v }
+        }
+        if !merged.isEmpty {
+            namedEmotes = merged
+        }
+        await offlineEmotes.warmChannelEmotesInMemory(for: channelName)
+    }
+
     private func loadSevenTvEmotes(kickUserID: Int?) async {
         MainThreadGuard.assertOffMain()
         var merged: [String: ChatEmote] = [:]
+        var globalMap: [String: ChatEmote] = [:]
+        var channelMap: [String: ChatEmote] = [:]
+        var setID: String?
+        var setName: String?
         if let globalURL = URL(string: "https://7tv.io/v3/emote-sets/global"),
            let (data, resp) = try? await session.data(from: globalURL),
            let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-            merged = KickChatParser.parseSevenTvEmotes(data, source: .sevenTvGlobal)
+            globalMap = KickChatParser.parseSevenTvEmotes(data, source: .sevenTvGlobal)
+            merged = globalMap
         }
         if let kickUserID,
            let userURL = URL(string: "https://7tv.io/v3/users/kick/\(kickUserID)"),
            let (data, resp) = try? await session.data(from: userURL),
            let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-            let channelMap = KickChatParser.parseSevenTvEmotes(data, source: .sevenTv)
+            if let wireUser = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.User.self, from: data) {
+                setID = wireUser.emoteSet?.id
+                setName = wireUser.emoteSet?.name
+            }
+            channelMap = KickChatParser.parseSevenTvEmotes(data, source: .sevenTv)
             for (k, v) in channelMap { merged[k] = v }
         }
         if !merged.isEmpty {
             namedEmotes = merged
+            let ch = channelName
+            let offline = offlineEmotes
+            let cache = emoteCache
+            let uid = kickUserID.map(String.init)
+            let resolvedSetID = setID
+            let resolvedSetName = setName
+            let globals = globalMap
+            let channels = channelMap
+            Task(priority: .utility) {
+                if let offline {
+                    if !globals.isEmpty {
+                        await offline.applyLiveGlobalEmotes(globals)
+                    }
+                    if !channels.isEmpty, await offline.isFavorite(ch) {
+                        await offline.applyLiveChannelEmotes(
+                            channel: ch,
+                            platformUserID: uid,
+                            emoteSetID: resolvedSetID,
+                            emoteSetName: resolvedSetName,
+                            emotes: channels
+                        )
+                        await offline.warmChannelEmotesInMemory(for: ch)
+                        return
+                    }
+                }
+                let animatedURLs = Array(channels.values.filter(\.animated).prefix(250).map(\.url))
+                if !animatedURLs.isEmpty {
+                    await cache.prefetch(animatedURLs)
+                }
+            }
         }
     }
 

@@ -304,6 +304,49 @@ extension JobStatus {
             id: "photos", ref: .photosAlbum, kind: .photosExport, stage: .deviceCopy(bytes: nil, total: nil),
             fraction: Self.ratio(progress.done, progress.total), startedAt: now, updatedAt: now)
     }
+
+    /// An offline 7TV emote set sync for one favourited stream (`OfflineEmoteSetsSnapshot.syncJobs`).
+    public init(emoteSync job: EmoteSyncJob, now: Date) {
+        let stage: Stage
+        var fraction = job.fraction
+        var cancel = false
+        var retry = false
+        var dismiss = false
+        switch job.state {
+        case .syncing(let cached, let total):
+            if total > 0 {
+                stage = .galleryProgress(done: cached, total: total, currentBytes: nil, currentTotal: nil)
+                fraction = Self.ratio(cached, total)
+            } else {
+                stage = .deviceCopy(bytes: nil, total: nil)
+                fraction = nil
+            }
+            cancel = true
+        case .done:
+            stage = .completed(cloudSaved: false, deviceCopy: .savedOnDevice)
+            fraction = 1
+            dismiss = true
+        case .failed(let message, _):
+            stage = .failed(failure: .server(code: message), retryable: true)
+            fraction = nil
+            retry = true
+            dismiss = true
+        }
+        self.init(
+            id: "emote-sync:\(job.channel)",
+            ref: .emoteSync(channel: job.channel),
+            kind: .emoteSync,
+            title: job.displayName,
+            stage: stage,
+            fraction: fraction,
+            startedAt: job.startedAt,
+            updatedAt: job.isActive ? now : job.lastMoment,
+            failedStep: .device,
+            canCancel: cancel,
+            canRetry: retry,
+            canDismiss: dismiss
+        )
+    }
 }
 
 // MARK: - From the server

@@ -85,16 +85,29 @@ private struct TwitchChannelList: View {
                 banner
                 if let me = store.session?.credentials?.login {
                     section(Copy.Twitch.yourChannel) {
-                        TwitchRecentChip(login: me, icon: Symbol.Twitch.pin, active: isWatching(me)) { watch(me) }
+                        TwitchRecentChip(
+                            login: me,
+                            icon: Symbol.Twitch.pin,
+                            active: isWatching(me),
+                            favourite: store.isFavorite(me)
+                        ) { watch(me) }
                             .contextMenu { alongsideMenuItems(for: me) }
                     }
+                }
+                if !store.favorites.isEmpty {
+                    favourites
                 }
                 live
                 if !store.recents.isEmpty {
                     section(Copy.Twitch.recent) {
                         TwitchFlow(spacing: 8, lineSpacing: 8) {
                             ForEach(store.recents, id: \.self) { login in
-                                TwitchRecentChip(login: login, icon: Symbol.Twitch.recent, active: isWatching(login)) { watch(login) }
+                                TwitchRecentChip(
+                                    login: login,
+                                    icon: Symbol.Twitch.recent,
+                                    active: isWatching(login),
+                                    favourite: store.isFavorite(login)
+                                ) { watch(login) }
                                     .contextMenu { alongsideMenuItems(for: login) }
                             }
                         }
@@ -203,6 +216,84 @@ private struct TwitchChannelList: View {
                 Label(labelText, systemImage: Symbol.Twitch.watchAlongside)
             }
         }
+        Divider()
+        let fav = store.isFavorite(login)
+        Button {
+            store.toggleFavorite(login)
+        } label: {
+            Label(
+                fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+            )
+        }
+        if fav {
+            Button {
+                store.syncFavoriteEmotes(channel: login, force: true)
+            } label: {
+                Label(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes)
+            }
+        }
+    }
+
+    @ViewBuilder private var favourites: some View {
+        let offline = store.offlineEmotes
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(Copy.Twitch.favourites)
+                    .font(Font.cobalt(12.5, .medium, relativeTo: .caption))
+                    .foregroundStyle(CobaltColor.caption)
+                if offline.totalDiskBytes > 0 {
+                    Text("·")
+                        .font(Font.cobalt(12, .medium))
+                        .foregroundStyle(CobaltColor.caption.opacity(0.6))
+                    Text(Copy.Twitch.offlineCacheSummary(bytes: offline.totalDiskBytes))
+                        .font(Font.cobalt(11.5, .medium).monospacedDigit())
+                        .foregroundStyle(CobaltColor.caption.opacity(0.85))
+                }
+                Spacer(minLength: 0)
+                Button {
+                    store.syncFavoriteEmotes(force: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        if offline.isAnySyncing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: Symbol.Twitch.syncEmotes)
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(offline.isAnySyncing ? Copy.Twitch.syncingEmotes : Copy.Twitch.syncAllEmotes)
+                            .font(Font.cobalt(11.5, .semibold))
+                    }
+                    .foregroundStyle(CobaltColor.caption)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(CobaltColor.surface, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(CobaltColor.hairline, lineWidth: 0.75)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(offline.isAnySyncing)
+                .accessibilityIdentifier("twitch.favourites.syncAll")
+            }
+
+            DuoAdaptiveGrid(minItemWidth: 220, spacing: 10, rowSpacing: 10, alignment: .leading) {
+                ForEach(store.favorites) { fav in
+                    let liveInfo = store.streamInfo(for: fav.channel)
+                    TwitchFavoriteCard(
+                        favorite: fav,
+                        live: liveInfo,
+                        watching: isWatching(fav.channel),
+                        syncing: offline.isSyncing(fav.channel),
+                        progress: offline.progress(for: fav.channel),
+                        onWatch: { watch(fav.channel) },
+                        onSync: { store.syncFavoriteEmotes(channel: fav.channel, force: true) }
+                    )
+                    .contextMenu { alongsideMenuItems(for: fav.channel) }
+                }
+            }
+        }
     }
 
     @ViewBuilder private var banner: some View {
@@ -230,7 +321,11 @@ private struct TwitchChannelList: View {
                             TwitchStreamCard(
                                 stream: s,
                                 watching: watching,
+                                isFavorite: store.isFavorite(s.login),
                                 onWatch: { watch(s.login) },
+                                onToggleFavorite: {
+                                    store.toggleFavorite(s.login, displayName: s.displayName, platformUserID: s.userID)
+                                },
                                 onAddDual: canAddDual ? { watchAlongside(s.login) } : nil
                             )
                             .contextMenu { alongsideMenuItems(for: s.login) }
@@ -312,6 +407,7 @@ private struct TwitchRecentChip: View {
     let login: String
     let icon: String
     var active = false
+    var favourite = false
     let action: () -> Void
 
     private var platform: StreamPlatform {
@@ -328,7 +424,7 @@ private struct TwitchRecentChip: View {
                 if platform != .twitch {
                     StreamPlatformBadge(platform: platform)
                 }
-                Label(label, systemImage: icon)
+                Label(label, systemImage: favourite ? Symbol.Twitch.favouriteFilled : icon)
                 if active {
                     Circle()
                         .fill(TwitchChatPalette.twitch)
@@ -354,10 +450,126 @@ private struct TwitchRecentChip: View {
     }
 }
 
+private struct TwitchFavoriteCard: View {
+    let favorite: FavoriteStream
+    let live: TwitchStreamInfo?
+    var watching = false
+    var syncing = false
+    var progress: EmoteSyncProgress?
+    let onWatch: () -> Void
+    let onSync: () -> Void
+
+    private var statusLine: String {
+        if syncing {
+            if let progress, progress.total > 0 {
+                return Copy.Twitch.syncingProgress(progress.cached, progress.total)
+            }
+            return Copy.Twitch.syncingEmotes
+        }
+        if !favorite.supportsSevenTv {
+            return favorite.platform.lowercaseName
+        }
+        if favorite.lastSyncedAt == nil {
+            return Copy.Twitch.waitingToSync
+        }
+        return Copy.Twitch.cachedEmotes(favorite.emoteCount, animated: favorite.animatedEmoteCount)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onWatch) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if let live {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 6.5, height: 6.5)
+                                .shadow(color: .red.opacity(0.75), radius: 2.5)
+                                .accessibilityHidden(true)
+                            Text(live.displayName)
+                                .font(Font.cobalt(14, .semibold))
+                                .foregroundStyle(CobaltColor.text)
+                                .lineLimit(1)
+                            Text(Copy.Twitch.viewers(live.viewers))
+                                .font(Font.cobalt(11, .semibold).monospacedDigit())
+                                .foregroundStyle(CobaltColor.caption)
+                                .lineLimit(1)
+                        } else {
+                            if favorite.platform != .twitch {
+                                StreamPlatformBadge(platform: favorite.platform)
+                            }
+                            Text(favorite.displayName)
+                                .font(Font.cobalt(14, .semibold))
+                                .foregroundStyle(CobaltColor.text)
+                                .lineLimit(1)
+                        }
+                        if watching {
+                            Circle()
+                                .fill(TwitchChatPalette.twitch)
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 5) {
+                        if syncing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if favorite.isFullyCached && favorite.emoteCount > 0 {
+                            Image(systemName: Symbol.Twitch.offlineEmotes)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(CobaltColor.success)
+                        } else {
+                            Image(systemName: Symbol.Twitch.favouriteFilled)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.yellow)
+                        }
+                        Text(statusLine)
+                            .font(Font.cobalt(11.5).monospacedDigit())
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if favorite.supportsSevenTv {
+                Button(action: onSync) {
+                    Image(systemName: Symbol.Twitch.syncEmotes)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(CobaltColor.caption)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(syncing)
+                .opacity(syncing ? 0.4 : 1)
+                .accessibilityLabel(Copy.Twitch.syncEmotes)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(watching ? TwitchChatPalette.twitch.opacity(0.12) : CobaltColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    watching ? TwitchChatPalette.twitch.opacity(0.55) : CobaltColor.hairline,
+                    lineWidth: watching ? 1.25 : 0.75
+                )
+        }
+        .accessibilityIdentifier("twitch.favourite.\(favorite.channel)")
+    }
+}
+
 private struct TwitchStreamCard: View {
     let stream: TwitchStreamInfo
     var watching = false
+    var isFavorite = false
     let onWatch: () -> Void
+    let onToggleFavorite: () -> Void
     var onAddDual: (() -> Void)? = nil
 
     private var uptimeText: String? {
@@ -442,6 +654,27 @@ private struct TwitchStreamCard: View {
                     }
                 }
                 .buttonStyle(.plain)
+
+                // Sibling button (never nested inside the watch button) for 1-tap favourite & offline 7TV emote caching.
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: isFavorite ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(isFavorite ? .yellow : .white)
+                                .frame(width: 30, height: 30)
+                                .mediaGlassCircle(tint: isFavorite ? Color.yellow.opacity(0.28) : nil)
+                                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit, alignment: .topTrailing)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isFavorite ? "\(Copy.Twitch.unfavourite) \(stream.displayName)" : "\(Copy.Twitch.favourite) \(stream.displayName)")
+                        .accessibilityIdentifier("twitch.card.favourite.\(stream.login)")
+                        .padding(6)
+                    }
+                    Spacer(minLength: 0)
+                }
 
                 // Sibling button (never nested inside the watch button) for 1-tap dual-stream promotion.
                 if let onAddDual {

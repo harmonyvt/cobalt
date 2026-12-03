@@ -44,9 +44,11 @@ public final class TwitchStore {
     /// Number of currently open streams (`0...4`).
     public var streamCount: Int { activeChannels.count }
     /// Multi-stream combined chat coordinator (manages up to 4 chat sockets, accents, filters, and foolproof composer locking).
-    public let combinedChat = TwitchCombinedChatModel()
+    public let combinedChat: TwitchCombinedChatModel
     public private(set) var chat: TwitchChatSnapshot?
     public private(set) var emotes = TwitchEmoteList()
+    /// Favourited streams and their offline synced 7TV emote sets (durable local cache).
+    public private(set) var offlineEmotes: OfflineEmoteSetsSnapshot = .empty
     /// Emotes picked in the emote picker (70.6), newest first. Memory only, like the rest of chat.
     public private(set) var recentEmotes: [ChatEmote] = []
     static let recentEmotesMax = 24
@@ -55,6 +57,8 @@ public final class TwitchStore {
     public private(set) var clipState: ClipState = .idle
     /// Channels opened before, newest first (names only).
     public private(set) var recents: [String] = []
+    /// Favourited streams in user order.
+    public var favorites: [FavoriteStream] { offlineEmotes.favorites }
 
     /// Chat can send: signed in with the chat scopes and joined on a platform that supports sending.
     public var canSend: Bool { isDualStream ? combinedChat.canSendAny : (chat?.canSend == true) }
@@ -68,6 +72,8 @@ public final class TwitchStore {
     }
 
     @ObservationIgnored private let ctx: PipelineContext
+    @ObservationIgnored private let offlineEmotesEngine: OfflineEmoteSetEngine
+    @ObservationIgnored private var offlineEmotesListen: Task<Void, Never>?
     @ObservationIgnored private var engine: (any LiveChatEngine)?
     @ObservationIgnored private var listen: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -83,13 +89,29 @@ public final class TwitchStore {
     static let recentsKey = "twitchRecentChannels"
     static let recentsMax = 8
 
-    init(context: PipelineContext) {
+    init(context: PipelineContext, offlineEmotesEngine: OfflineEmoteSetEngine? = nil) {
         self.ctx = context
+        let emotesEngine = offlineEmotesEngine ?? ((context.isPreview || RunningTests.now) ? .ephemeral() : .shared)
+        self.offlineEmotesEngine = emotesEngine
+        self.combinedChat = TwitchCombinedChatModel(offlineEmotes: emotesEngine)
         self.recents = context.settings.defaults.stringArray(forKey: Self.recentsKey) ?? []
         let conserve = AppLifecycle.shared.snapshot.shouldConservePower
         self.lowPowerMode = conserve
         self.combinedChat.setLowPowerMode(conserve)
         AppLifecycle.shared.register(self, order: .media)
+        self.offlineEmotesListen = Task { [weak self] in
+            await emotesEngine.setLowPowerMode(conserve)
+            let initial = await emotesEngine.boot()
+            if let self, initial != self.offlineEmotes {
+                self.offlineEmotes = initial
+            }
+            for await snap in emotesEngine.snapshots {
+                guard let self else { return }
+                if snap != self.offlineEmotes {
+                    self.offlineEmotes = snap
+                }
+            }
+        }
     }
 
     /// Propagates power-conservation / Low Power Mode to active single or combined chat engines.
@@ -97,8 +119,76 @@ public final class TwitchStore {
         guard lowPowerMode != enabled else { return }
         lowPowerMode = enabled
         combinedChat.setLowPowerMode(enabled)
+        let emotesEngine = offlineEmotesEngine
+        Task { await emotesEngine.setLowPowerMode(enabled) }
         if let active = engine {
             Task { await active.setLowPowerMode(enabled) }
+        }
+    }
+
+    /// True when `channel` is favourited (its 7TV emote set is synced and cached offline on this device).
+    public func isFavorite(_ channel: String) -> Bool {
+        offlineEmotes.isFavorite(channel)
+    }
+
+    /// Favourites or unfavourites `channel`. Favouriting immediately caches and syncs its 7TV emote set locally.
+    public func toggleFavorite(_ rawChannel: String, displayName: String? = nil, platformUserID: String? = nil) {
+        let key = Self.login(from: rawChannel) ?? StreamAddress.canonicalKey(for: rawChannel)
+        guard !key.isEmpty else { return }
+        let emotesEngine = offlineEmotesEngine
+        if offlineEmotes.isFavorite(key) {
+            Task {
+                _ = await emotesEngine.removeFavorite(key)
+            }
+        } else {
+            let bestName = displayName ?? self.displayName(for: key)
+            let bestID = platformUserID ?? streamInfo(for: key)?.userID ?? channelInfo(for: key)?.id
+            let creds = session?.credentials
+            Task {
+                _ = await emotesEngine.addFavorite(
+                    channel: key,
+                    displayName: bestName,
+                    platformUserID: bestID,
+                    credentials: creds
+                )
+            }
+        }
+    }
+
+    /// Refreshes one favourite stream's offline 7TV emote set (or every favourite when `channel` is `nil`).
+    public func syncFavoriteEmotes(channel rawChannel: String? = nil, force: Bool = true) {
+        let emotesEngine = offlineEmotesEngine
+        let creds = session?.credentials
+        if let rawChannel {
+            let key = Self.login(from: rawChannel) ?? StreamAddress.canonicalKey(for: rawChannel)
+            guard !key.isEmpty else { return }
+            Task {
+                _ = await emotesEngine.syncChannel(key, credentials: creds, force: force)
+            }
+        } else {
+            Task {
+                _ = await emotesEngine.syncAllFavorites(credentials: creds, force: force)
+            }
+        }
+    }
+
+    /// Cancels an active 7TV emote sync for `rawChannel`.
+    public func cancelEmoteSync(channel rawChannel: String) {
+        let key = Self.login(from: rawChannel) ?? StreamAddress.canonicalKey(for: rawChannel)
+        guard !key.isEmpty else { return }
+        let emotesEngine = offlineEmotesEngine
+        Task {
+            _ = await emotesEngine.cancelSync(key)
+        }
+    }
+
+    /// Dismisses a finished or failed 7TV emote sync row from Activity and Queue.
+    public func dismissEmoteSync(channel rawChannel: String) {
+        let key = Self.login(from: rawChannel) ?? StreamAddress.canonicalKey(for: rawChannel)
+        guard !key.isEmpty else { return }
+        let emotesEngine = offlineEmotesEngine
+        Task {
+            _ = await emotesEngine.dismissSyncJob(key)
         }
     }
 
@@ -109,6 +199,19 @@ public final class TwitchStore {
         await refreshSessionIfNeeded(force: force)
         await loadFollowing()
         rejoinIfChatGained()
+        let emotesEngine = offlineEmotesEngine
+        let creds = session?.credentials
+        let liveFavorites = following.filter { offlineEmotes.isFavorite($0.login) }
+        Task(priority: .utility) {
+            for live in liveFavorites {
+                await emotesEngine.updateMetadata(
+                    channel: live.login,
+                    displayName: live.displayName,
+                    platformUserID: live.userID
+                )
+            }
+            _ = await emotesEngine.syncAllFavorites(credentials: creds, force: force)
+        }
     }
 
     public func loadFollowing() async {
@@ -183,7 +286,10 @@ public final class TwitchStore {
                 guard gen == generation, activeChannels == [login] else { return }
             }
             let creds = platform == .twitch ? session?.credentials : nil
-            let engine = LiveChatEngineFactory.make(channel: login, credentials: creds)
+            let engine = LiveChatEngineFactory.make(
+                channel: login,
+                credentials: creds,
+                offlineEmotes: offlineEmotesEngine)
             self.engine = engine
             engineCanChat = creds?.canChat == true
             listen = Task { [weak self] in
@@ -206,13 +312,27 @@ public final class TwitchStore {
                     async let live = dir.stream(login: login)
                     let (i, l) = await (info, live)
                     guard gen == generation, activeChannels == [login] else { return }
-                    if let i { channelInfos[login] = i } else { channelInfos.removeValue(forKey: login) }
+                    if let i {
+                        channelInfos[login] = i
+                        if offlineEmotes.isFavorite(login) {
+                            await offlineEmotesEngine.updateMetadata(channel: login, displayName: i.displayName, platformUserID: i.id)
+                        }
+                    } else {
+                        channelInfos.removeValue(forKey: login)
+                    }
                     if let l { streamInfos[login] = l } else { streamInfos.removeValue(forKey: login) }
                 }
             } else {
                 if let meta = await ExternalLiveDirectory.fetchMetadata(for: login) {
                     guard gen == generation, activeChannels == [login] else { return }
                     channelInfos[login] = meta.asChannelInfo
+                    if offlineEmotes.isFavorite(login) {
+                        await offlineEmotesEngine.updateMetadata(
+                            channel: login,
+                            displayName: meta.displayName,
+                            platformUserID: meta.kickUserID.map(String.init)
+                        )
+                    }
                     if let live = meta.asStreamInfo {
                         streamInfos[login] = live
                     } else {
@@ -344,7 +464,13 @@ public final class TwitchStore {
             }
             guard gen == generation, activeChannels == normalized else { return }
             for (login, info, live) in results {
-                if let info { channelInfos[login] = info }
+                if let info {
+                    channelInfos[login] = info
+                    if offlineEmotes.isFavorite(login) {
+                        let uid = live?.userID ?? info.id
+                        await offlineEmotesEngine.updateMetadata(channel: login, displayName: info.displayName, platformUserID: uid)
+                    }
+                }
                 if let live { streamInfos[login] = live } else if StreamAddress.platform(for: login) == .twitch || info != nil {
                     streamInfos.removeValue(forKey: login)
                 }
@@ -376,6 +502,7 @@ public final class TwitchStore {
         let key = StreamAddress.canonicalKey(for: login)
         if let name = streamInfo(for: key)?.displayName, !name.isEmpty { return name }
         if let name = channelInfo(for: key)?.displayName, !name.isEmpty { return name }
+        if let name = offlineEmotes.favorite(for: key)?.displayName, !name.isEmpty { return name }
         return StreamAddress.displayLabel(for: key)
     }
 

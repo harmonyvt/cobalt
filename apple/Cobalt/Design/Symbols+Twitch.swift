@@ -70,5 +70,11 @@ extension Symbol {
         static let sendToStudio = "square.stack.3d.up"
         static let renderExport = "arrow.up.circle.fill"
         static let syncNudge = "clock.arrow.2.circlepath"
+        // favourites & offline 7tv emotes
+        static let favourite = "star"
+        static let favouriteFilled = "star.fill"
+        static let unfavourite = "star.slash"
+        static let syncEmotes = "arrow.triangle.2.circlepath"
+        static let offlineEmotes = "checkmark.circle.fill"
     }
 }

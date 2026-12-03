@@ -410,6 +410,17 @@ struct TwitchStreamPage: View {
                 .accessibilityIdentifier("twitch.toolbar.record")
             }
             .duoVisibilityPriority(.automatic)
+            ToolbarItem(placement: .automatic) {
+                let fav = store.isFavorite(login)
+                DuoToolbarButton(
+                    title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                    systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(login)
+                }
+                .accessibilityIdentifier("twitch.toolbar.favourite")
+            }
+            .duoVisibilityPriority(.automatic)
         }
 
         if host.canTogglePiP {
@@ -528,12 +539,36 @@ struct TwitchStreamPage: View {
                 }
                 Divider()
                 ForEach(channels, id: \.self) { ch in
+                    let fav = store.isFavorite(ch)
+                    Button(
+                        "\(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favouriteShort) (\(store.displayName(for: ch)))",
+                        systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                    ) {
+                        toggleFavorite(ch)
+                    }
+                }
+                Divider()
+                ForEach(channels, id: \.self) { ch in
                     let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
                     Button("\(openLabel) (\(store.displayName(for: ch)))", systemImage: Symbol.Twitch.open) {
                         openChannelOnTwitch(ch)
                     }
                 }
             } else {
+                let fav = store.isFavorite(login)
+                Button(
+                    fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                    systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(login)
+                }
+                if fav {
+                    Button(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
+                        store.syncFavoriteEmotes(channel: login, force: true)
+                    }
+                    .disabled(store.offlineEmotes.isSyncing(login))
+                }
+                Divider()
                 #if os(iOS)
                 Button(Copy.Twitch.watchOnTV, systemImage: Symbol.Twitch.tv) {
                     choosingTV = true
@@ -746,6 +781,8 @@ struct TwitchStreamPage: View {
             totalDrafts: clipStore.drafts.count,
             canClip: store.canClip, clipState: store.clipState, offline: offline,
             onTV: onTV,
+            isFavorite: store.isFavorite(login),
+            onToggleFavorite: { toggleFavorite(login) },
             onPlayPause: { host.setPaused(host.isPlaying) },
             onAddSecondStream: { streamPickerMode = .add },
             onSaveLocalClip: saveLocalClip,
@@ -1318,12 +1355,34 @@ struct TwitchStreamPage: View {
             }
             for ch in channels {
                 let name = store.displayName(for: ch)
+                let fav = store.isFavorite(ch)
+                out.append(PaneAction(
+                    "\(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favouriteShort) (\(name))",
+                    systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(ch)
+                })
+            }
+            for ch in channels {
+                let name = store.displayName(for: ch)
                 let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
                 if let url = StreamAddress.webURL(for: ch) {
                     out.append(PaneAction("\(openLabel) (\(name))", systemImage: Symbol.Twitch.open) { openURL(url) })
                 }
             }
         } else {
+            let fav = store.isFavorite(login)
+            out.append(PaneAction(
+                fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+            ) {
+                toggleFavorite(login)
+            })
+            if fav {
+                out.append(PaneAction(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
+                    store.syncFavoriteEmotes(channel: login, force: true)
+                })
+            }
             out.append(PaneAction(Copy.Twitch.addSecondStream, systemImage: Symbol.Twitch.addStream) {
                 streamPickerMode = .add
             })
@@ -1377,6 +1436,12 @@ struct TwitchStreamPage: View {
         if let url = StreamAddress.webURL(for: channel) {
             openURL(url)
         }
+    }
+
+    private func toggleFavorite(_ channel: String) {
+        let key = StreamAddress.canonicalKey(for: channel)
+        let uid = store.streamInfo(for: key)?.userID ?? store.channelInfo(for: key)?.id
+        store.toggleFavorite(key, displayName: store.displayName(for: key), platformUserID: uid)
     }
 
     private func makeClip() {
@@ -1532,12 +1597,23 @@ struct TwitchAddSecondStreamSheet: View {
         }
     }
 
+    private var filteredFavorites: [FavoriteStream] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let liveSet = Set(store.following.map { StreamAddress.canonicalKey(for: $0.login) })
+        return store.favorites.filter { fav in
+            guard !excluding.contains(fav.channel), !liveSet.contains(fav.channel) else { return false }
+            if q.isEmpty { return true }
+            return fav.channel.lowercased().contains(q) || fav.displayName.lowercased().contains(q)
+        }
+    }
+
     private var filteredRecents: [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let liveSet = Set(store.following.map { StreamAddress.canonicalKey(for: $0.login) })
+        let favSet = Set(store.favorites.map(\.channel))
         return store.recents.filter { login in
             let key = StreamAddress.canonicalKey(for: login)
-            guard !excluding.contains(key), !liveSet.contains(key) else { return false }
+            guard !excluding.contains(key), !liveSet.contains(key), !favSet.contains(key) else { return false }
             if q.isEmpty { return true }
             return key.lowercased().contains(q) || StreamAddress.displayLabel(for: login).lowercased().contains(q)
         }
@@ -1632,6 +1708,34 @@ struct TwitchAddSecondStreamSheet: View {
                         }
                     }
 
+                    if !filteredFavorites.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(Copy.Twitch.favourites)
+                                .font(Font.cobalt(12.5, .medium, relativeTo: .caption))
+                                .foregroundStyle(CobaltColor.caption)
+                            TwitchFlow(spacing: 8, lineSpacing: 8) {
+                                ForEach(filteredFavorites) { fav in
+                                    Button {
+                                        pick(fav.channel)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if fav.platform != .twitch {
+                                                StreamPlatformBadge(platform: fav.platform)
+                                            }
+                                            Label(fav.displayName, systemImage: Symbol.Twitch.favouriteFilled)
+                                        }
+                                        .font(Font.cobalt(13.5, .medium))
+                                        .foregroundStyle(CobaltColor.text)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: Metrics.hit)
+                                        .background(CobaltColor.surface, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
                     if !filteredRecents.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(Copy.Twitch.recent)
@@ -1662,7 +1766,7 @@ struct TwitchAddSecondStreamSheet: View {
                         }
                     }
 
-                    if filteredLive.isEmpty && filteredRecents.isEmpty {
+                    if filteredLive.isEmpty && filteredFavorites.isEmpty && filteredRecents.isEmpty {
                         Text(Copy.Twitch.pickSecondStreamEmpty)
                             .font(CobaltType.caption)
                             .foregroundStyle(CobaltColor.caption)
@@ -1772,6 +1876,8 @@ private struct TwitchStreamBar: View {
     let clipState: TwitchStore.ClipState
     let offline: Bool
     let onTV: Bool
+    let isFavorite: Bool
+    let onToggleFavorite: () -> Void
     let onPlayPause: () -> Void
     let onAddSecondStream: () -> Void
     let onSaveLocalClip: () -> Void
@@ -1999,6 +2105,15 @@ private struct TwitchStreamBar: View {
                 .help(Copy.Twitch.draftsTitle)
                 .accessibilityLabel(Copy.Twitch.drafts)
                 .accessibilityIdentifier("twitch.drafts")
+
+                Button(action: onToggleFavorite) {
+                    Label(
+                        isFavorite ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                        systemImage: isFavorite ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                    )
+                }
+                .buttonStyle(.cobaltIcon(.small, tint: isFavorite ? .yellow : nil))
+                .accessibilityIdentifier("twitch.favourite")
 
                 Button(action: onAddSecondStream) {
                     Label(Copy.Twitch.addSecondStream, systemImage: Symbol.Twitch.addStream)

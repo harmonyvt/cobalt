@@ -39,6 +39,8 @@ extension AppModel {
             selectedTab = .settings
         case .edit(let projectID):
             Task { await openEdit(projectID, confirmRender: false) }
+        case .twitch:
+            selectedTab = capabilities.stage ? .twitch : .save
         }
     }
 

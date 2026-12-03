@@ -210,6 +210,7 @@ struct QueueScreen: View {
             if case .edit = item.kind { return Copy.Editor.cancelRender }
             if case .clipRender = item.kind { return Copy.Editor.cancelRender }
             if case .download = item.kind { return Copy.Queue.stop }
+            if case .emoteSync = item.kind { return Copy.Queue.stop }
             if let job = item.job, JobCardFacts.exit(for: job.pipeline, lineMode: model.queue.lineMode) == .stop {
                 return Copy.Queue.stopFollowing
             }
@@ -221,6 +222,7 @@ struct QueueScreen: View {
             case .library?: return Copy.Queue.openLibrary
             case .settings?: return Copy.Queue.openSettings
             case .edit?: return Copy.Editor.openEdit
+            case .twitch?: return Copy.Twitch.title
             default: return Copy.Queue.open
             }
         }
@@ -402,6 +404,24 @@ struct QueueRowFacts: Equatable {
                 detail = "\(job.channel) · \(size)"
             case .failed(let message, _):
                 headline = "clip render failed"
+                detail = message
+                isError = true
+            }
+        case .emoteSync(let job):
+            symbol = Symbol.Twitch.syncEmotes
+            title = "\(job.displayName) · 7tv emotes"
+            switch job.state {
+            case .syncing(let cached, let total):
+                headline = total > 0 ? "caching \(cached) of \(total) emotes" : "fetching 7tv emotes"
+                fraction = job.fraction
+                showsBar = true
+            case .done(let count, let animated, let finishedAt):
+                symbol = Symbol.Twitch.offlineEmotes
+                let when = Format.when(finishedAt, now: now)
+                headline = Copy.Queue.finishedAt(Copy.Twitch.cachedEmotes(count, animated: animated), when: when)
+            case .failed(let message, _):
+                symbol = Symbol.offlineFailed
+                headline = "7tv emote sync failed"
                 detail = message
                 isError = true
             }

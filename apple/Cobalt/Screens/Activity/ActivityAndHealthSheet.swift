@@ -255,13 +255,17 @@ private struct ActivityRow: View {
         .contentShape(Rectangle())
     }
 
-    /// What a tap does: a job of this device opens in focus; anything with a stored media opens its detail; the rest is not tappable.
+    /// What a tap does: a job of this device opens in focus; anything with a stored media opens its detail; a finished
+    /// emote sync opens twitch; the rest is not tappable.
     private var opener: (() -> Void)? {
         if status.canFocus {
             return { open(focus: true) }
         }
         if status.mediaID != nil, bucket == .settled || !status.isActive {
             return { open(focus: false) }
+        }
+        if case .emoteSync = status.ref, bucket == .settled {
+            return { openTwitch() }
         }
         return nil
     }
@@ -277,6 +281,12 @@ private struct ActivityRow: View {
             model.queueShown = false                    // the sheet gives way to where the work lives
             model.selectedTab = .save
         }
+    }
+
+    private func openTwitch() {
+        actionTicks += 1
+        model.queueShown = false
+        model.selectedTab = model.capabilities.stage ? .twitch : .save
     }
 
     // MARK: finished
@@ -341,6 +351,8 @@ private struct ActivityRow: View {
     private var menu: some View {
         if status.canFocus {
             Button(Copy.Activity.open) { open(focus: true) }
+        } else if case .emoteSync = status.ref, bucket == .settled {
+            Button(Copy.Activity.open) { openTwitch() }
         }
         if status.canRetry { Button(Copy.Activity.retry) { run(.retry) } }
         if status.canCancel { Button(Copy.Activity.cancel, role: .destructive) { run(.cancel) } }

@@ -275,5 +275,33 @@ extension Copy {
         static let renameDraftTitle = "rename draft"
         static let deleteDraft = "delete draft"
         static let studioTag = "stream draft"
+
+        // MARK: favourites & offline 7tv emotes
+
+        static let favourites = "favourites"
+        static let favourite = "favourite & cache 7tv"
+        static let favouriteShort = "favourite"
+        static let unfavourite = "remove favourite"
+        static let favourited = "favourited"
+        static let syncEmotes = "sync 7tv emotes"
+        static let syncAllEmotes = "sync"
+        static let syncingEmotes = "syncing 7tv…"
+        static func syncingProgress(_ cached: Int, _ total: Int) -> String {
+            total > 0 ? "caching \(cached)/\(total) emotes…" : syncingEmotes
+        }
+        static func cachedEmotes(_ count: Int, animated: Int) -> String {
+            guard count > 0 else { return noSevenTvSet }
+            if count == 1 { return "1 7tv emote · offline" }
+            if animated > 0 { return "\(count) 7tv emotes (\(animated) animated) · offline" }
+            return "\(count) 7tv emotes · offline"
+        }
+        static func cachedEmotesCompact(_ count: Int) -> String {
+            count == 1 ? "1 7tv emote" : "\(count) 7tv emotes"
+        }
+        static let noSevenTvSet = "no 7tv set"
+        static let waitingToSync = "waiting to sync 7tv"
+        static func offlineCacheSummary(bytes: Int64) -> String {
+            "\(Copy.Storage.size(bytes)) offline"
+        }
     }
 }

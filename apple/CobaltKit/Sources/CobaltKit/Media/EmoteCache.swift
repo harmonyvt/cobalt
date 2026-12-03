@@ -15,7 +15,10 @@ public actor EmoteCache {
     /// The app's cache. Its memory copies go when the app leaves the screen and on a memory warning (`purgeMemory`, through
     /// a `PurgeHook`: AppLifecycle's purgeables are main-actor objects, this is an actor); the files on disk stay.
     public static let shared: EmoteCache = {
-        let cache = EmoteCache()
+        let pinned = RunningTests.now
+            ? nil
+            : AppGroup.directory("EmoteSets").appendingPathComponent("files", isDirectory: true)
+        let cache = EmoteCache(pinnedDirectory: pinned)
         Task { @MainActor in
             PurgeHook.register { [weak cache] _ in cache?.purgeMemory() }
         }
@@ -30,6 +33,9 @@ public actor EmoteCache {
     public typealias Fetch = @Sendable (URL) async throws -> Data
 
     private let dir: URL
+    /// Durable offline folder for pinned favourite-stream and global 7TV emote files (never LRU-trimmed by `trim()`,
+    /// excluded from iCloud backup). Nil in isolated tests unless provided.
+    private let pinnedDir: URL?
     private let limit: Int
     private let fetch: Fetch
     /// Thread-safe on its own; read synchronously by `memoryData(for:)`.
@@ -46,9 +52,15 @@ public actor EmoteCache {
     private var failuresInARow = 0
     static let prefetchGiveUp = 8
 
-    public init(directory: URL? = nil, limit: Int = EmoteCache.defaultLimit, fetch: Fetch? = nil) {
+    public init(
+        directory: URL? = nil,
+        pinnedDirectory: URL? = nil,
+        limit: Int = EmoteCache.defaultLimit,
+        fetch: Fetch? = nil
+    ) {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         dir = directory ?? caches.appendingPathComponent("cobalt-emotes", isDirectory: true)
+        pinnedDir = pinnedDirectory
         self.limit = limit
         self.fetch = fetch ?? EmoteCache.networkFetch
         let memory = NSCache<NSURL, NSData>()
@@ -87,9 +99,14 @@ public actor EmoteCache {
         memory.removeAllObjects()
     }
 
-    /// The picture's bytes: memory, disk, else one network fetch shared by every caller. `nil` when it cannot be had.
+    /// The picture's bytes: memory, durable pinned offline folder, LRU cache disk, else one network fetch shared by
+    /// every caller. `nil` when it cannot be had.
     public func data(for url: URL) async -> Data? {
         if let hit = memoryData(for: url) { return hit }
+        if let hit = readPinnedDisk(url) {
+            remember(hit, url)
+            return hit
+        }
         if let hit = readDisk(url) {
             remember(hit, url)
             return hit
@@ -97,12 +114,18 @@ public actor EmoteCache {
         return await download(url)
     }
 
-    /// The picture is on this device (memory or disk).
+    /// The picture is on this device (memory, pinned offline folder, or LRU cache disk).
     public func has(_ url: URL) -> Bool {
-        memoryData(for: url) != nil || FileManager.default.fileExists(atPath: path(url).path)
+        memoryData(for: url) != nil || hasPinned(url) || FileManager.default.fileExists(atPath: path(url).path)
     }
 
-    private func download(_ url: URL) async -> Data? {
+    /// The picture is stored durably in the pinned offline folder (immune to LRU cache eviction).
+    public func hasPinned(_ url: URL) -> Bool {
+        guard let file = pinnedPath(url) else { return false }
+        return FileManager.default.fileExists(atPath: file.path)
+    }
+
+    private func fetchSingleFlight(_ url: URL) async -> Data? {
         if let flight = flights[url] { return await flight.value }
         let fetch = self.fetch
         // an empty body is a failure for every caller waiting on it, not only the one that writes
@@ -113,7 +136,11 @@ public actor EmoteCache {
         flights[url] = flight
         let data = await flight.value
         flights[url] = nil
-        guard let data else { return nil }
+        return data
+    }
+
+    private func download(_ url: URL) async -> Data? {
+        guard let data = await fetchSingleFlight(url) else { return nil }
         remember(data, url)
         writeDisk(data, url)
         return data
@@ -121,6 +148,162 @@ public actor EmoteCache {
 
     private func remember(_ data: Data, _ url: URL) {
         memory.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
+    }
+
+    // MARK: pinned offline emotes (favourite streams & global set)
+
+    /// Ensures `url` is stored in the durable `pinnedDir` (promoting from memory or LRU disk with zero network if
+    /// already cached). Returns `true` when the bytes are on pinned disk.
+    @discardableResult
+    public func pin(_ url: URL) async -> Bool {
+        MainThreadGuard.assertOffMain()
+        guard pinnedDir != nil else { return false }
+        if hasPinned(url) { return true }
+        if let existing = memoryData(for: url) ?? readDisk(url) {
+            return writePinnedDisk(existing, url)
+        }
+        guard let data = await fetchSingleFlight(url) else { return false }
+        remember(data, url)
+        return writePinnedDisk(data, url)
+    }
+
+    /// Pins a batch of emote URLs into `pinnedDir` in order (callers should place animated emotes first so they are
+    /// ready immediately), skipping already-pinned URLs and downloading missing ones with bounded concurrency.
+    public func pinBatch(
+        _ urls: [URL],
+        concurrency: Int = 4,
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
+    ) async -> (cached: Int, failed: Int) {
+        MainThreadGuard.assertOffMain()
+        guard pinnedDir != nil else { return (0, urls.count) }
+        var unique: [URL] = []
+        var seen = Set<URL>()
+        unique.reserveCapacity(urls.count)
+        for url in urls where seen.insert(url).inserted {
+            unique.append(url)
+        }
+        let totalCount = unique.count
+        guard totalCount > 0 else { return (0, 0) }
+
+        var missing: [URL] = []
+        var cachedCount = 0
+        for url in unique {
+            if hasPinned(url) {
+                cachedCount += 1
+            } else if let existing = memoryData(for: url) ?? readDisk(url), writePinnedDisk(existing, url) {
+                cachedCount += 1
+            } else {
+                missing.append(url)
+            }
+        }
+        if let onProgress {
+            await onProgress(cachedCount, totalCount)
+        }
+        guard !missing.isEmpty else { return (cachedCount, 0) }
+
+        let width = max(1, min(concurrency, missing.count))
+        var failedCount = 0
+        var nextIndex = 0
+        var lastReported = cachedCount
+
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<width {
+                guard nextIndex < missing.count, !Task.isCancelled else { break }
+                let url = missing[nextIndex]
+                nextIndex += 1
+                group.addTask { [self] in
+                    await self.pin(url)
+                }
+            }
+
+            while let ok = await group.next() {
+                if ok {
+                    cachedCount += 1
+                } else {
+                    failedCount += 1
+                }
+                if let onProgress, (cachedCount - lastReported >= 4 || cachedCount + failedCount == totalCount) {
+                    lastReported = cachedCount
+                    await onProgress(cachedCount, totalCount)
+                }
+                if !Task.isCancelled, nextIndex < missing.count {
+                    let url = missing[nextIndex]
+                    nextIndex += 1
+                    group.addTask { [self] in
+                        await self.pin(url)
+                    }
+                }
+            }
+        }
+        if let onProgress, lastReported != cachedCount {
+            await onProgress(cachedCount, totalCount)
+        }
+        return (cachedCount, failedCount)
+    }
+
+    /// Pre-loads already-cached emote bytes from disk into the synchronous `NSCache` memory layer (up to `maxBytes`),
+    /// so animated emotes in an open stream start playing with zero disk or actor latency.
+    public func warmMemory(_ urls: [URL], maxBytes: Int = 12 * 1024 * 1024) {
+        MainThreadGuard.assertOffMain()
+        guard maxBytes > 0 else { return }
+        var loaded = 0
+        for url in urls {
+            guard !Task.isCancelled, loaded < maxBytes else { break }
+            if memoryData(for: url) != nil { continue }
+            guard let data = readPinnedDisk(url) ?? readDisk(url) else { continue }
+            remember(data, url)
+            loaded += data.count
+        }
+    }
+
+    /// Total bytes stored in `pinnedDir` for the given emote URLs.
+    public func pinnedDiskBytes(for urls: [URL]) -> Int64 {
+        MainThreadGuard.assertOffMain()
+        guard pinnedDir != nil else { return 0 }
+        var seen = Set<String>()
+        var bytes: Int64 = 0
+        for url in urls {
+            let name = fileName(url)
+            guard seen.insert(name).inserted, let file = pinnedPath(url) else { continue }
+            if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                bytes += Int64(size)
+            }
+        }
+        return bytes
+    }
+
+    /// Total bytes stored across all files in `pinnedDir`.
+    public func totalPinnedDiskBytes() -> Int64 {
+        MainThreadGuard.assertOffMain()
+        guard let pinnedDir else { return 0 }
+        let keys: Set<URLResourceKey> = [.fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: pinnedDir, includingPropertiesForKeys: Array(keys))) ?? []
+        var bytes: Int64 = 0
+        for file in files where file.pathExtension == "emote" {
+            if let size = (try? file.resourceValues(forKeys: keys))?.fileSize {
+                bytes += Int64(size)
+            }
+        }
+        return bytes
+    }
+
+    /// Removes pinned files in `pinnedDir` that are no longer referenced by `keeping`, returning remaining bytes.
+    @discardableResult
+    public func prunePinned(keeping urls: Set<URL>) -> Int64 {
+        MainThreadGuard.assertOffMain()
+        guard let pinnedDir else { return 0 }
+        let keepNames = Set(urls.map { fileName($0) })
+        let keys: Set<URLResourceKey> = [.fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: pinnedDir, includingPropertiesForKeys: Array(keys))) ?? []
+        var remaining: Int64 = 0
+        for file in files where file.pathExtension == "emote" {
+            if !keepNames.contains(file.lastPathComponent) {
+                try? FileManager.default.removeItem(at: file)
+            } else if let size = (try? file.resourceValues(forKeys: keys))?.fileSize {
+                remaining += Int64(size)
+            }
+        }
+        return remaining
     }
 
     // MARK: prefetch
@@ -170,9 +353,35 @@ public actor EmoteCache {
 
     // MARK: disk
 
-    func path(_ url: URL) -> URL {
+    private func fileName(_ url: URL) -> String {
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
-        return dir.appendingPathComponent(digest + ".emote")
+        return digest + ".emote"
+    }
+
+    func path(_ url: URL) -> URL {
+        dir.appendingPathComponent(fileName(url))
+    }
+
+    func pinnedPath(_ url: URL) -> URL? {
+        pinnedDir?.appendingPathComponent(fileName(url))
+    }
+
+    private func readPinnedDisk(_ url: URL) -> Data? {
+        guard let file = pinnedPath(url), let data = try? Data(contentsOf: file), !data.isEmpty else { return nil }
+        return data
+    }
+
+    @discardableResult
+    private func writePinnedDisk(_ data: Data, _ url: URL) -> Bool {
+        guard var pinnedDir, let file = pinnedPath(url) else { return false }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: pinnedDir.path) {
+            try? fm.createDirectory(at: pinnedDir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? pinnedDir.setResourceValues(values)
+        }
+        return (try? data.write(to: file, options: .atomic)) != nil
     }
 
     private func readDisk(_ url: URL) -> Data? {

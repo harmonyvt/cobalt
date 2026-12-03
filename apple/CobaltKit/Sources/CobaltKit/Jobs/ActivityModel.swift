@@ -74,6 +74,7 @@ public final class ActivityModel {
                 pipelines,
                 ClipRenderActivitySource(unified: unified),
                 DownloadActivitySource(offline: offline, photos: photos),
+                EmoteSyncActivitySource(unified: unified),
                 ServerActivitySource(context: context, unified: unified),
                 RecentActivitySource(context: context, queue: queue, unified: unified),
             ])

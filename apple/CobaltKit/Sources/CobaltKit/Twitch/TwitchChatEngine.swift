@@ -41,6 +41,8 @@ public actor TwitchChatEngine {
     private let session: URLSession
     private let assetCache: TwitchChatAssetCache
     private let sendLimiter: TwitchChatSendLimiter
+    private let offlineEmotes: OfflineEmoteSetEngine?
+    private let emoteCache: EmoteCache
     private var testSendOverride: (@Sendable (String) async -> Bool)?
 
     private var snapshot: TwitchChatSnapshot
@@ -67,6 +69,7 @@ public actor TwitchChatEngine {
 
     private var roomID: String?
     private var sevenTvSetID: String?
+    private var sevenTvSetName: String?
     private var twitchBadges: [String: ChatBadge] = [:]
     private var channelBadges: [String: ChatBadge] = [:]
     private var globalEmotes: [String: ChatEmote] = [:]
@@ -109,7 +112,9 @@ public actor TwitchChatEngine {
         credentials: TwitchCredentials?,
         session: URLSession = .shared,
         assetCache: TwitchChatAssetCache? = nil,
-        sendLimiter: TwitchChatSendLimiter? = nil
+        sendLimiter: TwitchChatSendLimiter? = nil,
+        offlineEmotes: OfflineEmoteSetEngine? = nil,
+        emoteCache: EmoteCache = .shared
     ) {
         let lower = channel.lowercased()
         self.channel = lower
@@ -118,6 +123,8 @@ public actor TwitchChatEngine {
         self.session = session
         self.assetCache = assetCache ?? (session === URLSession.shared ? .shared : TwitchChatAssetCache())
         self.sendLimiter = sendLimiter ?? (session === URLSession.shared ? .shared : TwitchChatSendLimiter())
+        self.offlineEmotes = offlineEmotes ?? ((session === URLSession.shared && !RunningTests.now) ? .shared : nil)
+        self.emoteCache = emoteCache
         self.snapshot = TwitchChatSnapshot(channel: lower)
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
@@ -128,6 +135,7 @@ public actor TwitchChatEngine {
         guard !stopped, irc == nil else { return }
         set(status: .connecting)
         connectIRC()
+        Task { await self.loadCachedOfflineEmotes() }
         Task { await self.loadGlobals() }
         Task { await self.loadHistory() }
         if let credentials {
@@ -539,6 +547,30 @@ public actor TwitchChatEngine {
         _ = await (seven, badges, mine, theirs)
     }
 
+    /// Loads cached offline 7TV emotes (global + this channel) from disk before IRC finishes connecting, and warms
+    /// animated emotes into `EmoteCache`'s synchronous RAM layer so they animate immediately.
+    private func loadCachedOfflineEmotes() async {
+        guard let offlineEmotes, !stopped else { return }
+        async let cachedGlobal = offlineEmotes.cachedGlobalEmotes()
+        async let cachedChannel = offlineEmotes.cachedChannelEmotes(for: channel)
+        let (g, c) = await (cachedGlobal, cachedChannel)
+        guard !stopped else { return }
+        var changed = false
+        if globalEmotes.isEmpty, let g, !g.isEmpty {
+            globalEmotes = g
+            changed = true
+        }
+        if channelEmotes.isEmpty, let c, !c.emotes.isEmpty {
+            channelEmotes = c.emotes
+            if sevenTvSetID == nil { sevenTvSetID = c.setID }
+            changed = true
+        }
+        if changed {
+            rebuildEmotes()
+        }
+        await offlineEmotes.warmChannelEmotesInMemory(for: channel)
+    }
+
     private func loadSevenTvGlobal() async {
         let map = await assetCache.sevenTvGlobalEmotes { [weak self] in
             guard let self else { return [:] }
@@ -547,6 +579,11 @@ public actor TwitchChatEngine {
         guard !map.isEmpty, !stopped else { return }
         globalEmotes = map
         rebuildEmotes()
+        if let offlineEmotes {
+            Task(priority: .utility) {
+                await offlineEmotes.applyLiveGlobalEmotes(map)
+            }
+        }
     }
 
     private func fetchSevenTvGlobalEmotes() async -> [String: ChatEmote] {
@@ -566,8 +603,33 @@ public actor TwitchChatEngine {
         for e in user.emoteSet?.emotes ?? [] { if let emote = e.emote(global: false) { map[emote.name] = emote } }
         channelEmotes = map
         sevenTvSetID = user.emoteSet?.id
+        sevenTvSetName = user.emoteSet?.name
         rebuildEmotes()
         await subscribeEmoteSetIfReady()
+
+        let ch = channel
+        let setID = sevenTvSetID
+        let setName = sevenTvSetName
+        let offline = offlineEmotes
+        let cache = emoteCache
+        Task(priority: .utility) {
+            if let offline, await offline.isFavorite(ch) {
+                await offline.applyLiveChannelEmotes(
+                    channel: ch,
+                    platformUserID: twitchID,
+                    emoteSetID: setID,
+                    emoteSetName: setName,
+                    emotes: map
+                )
+                await offline.warmChannelEmotesInMemory(for: ch)
+            } else {
+                // Even for non-favourited streams, prefetch animated 7TV emotes into the LRU cache right away.
+                let animatedURLs = Array(map.values.filter(\.animated).prefix(250).map(\.url))
+                if !animatedURLs.isEmpty {
+                    await cache.prefetch(animatedURLs)
+                }
+            }
+        }
     }
 
     private func loadGlobalTwitchBadges() async {
@@ -910,18 +972,50 @@ public actor TwitchChatEngine {
             applyCosmetics()
         case "emote_set.update":
             var changed = false
+            var addedURLs: [URL] = []
             for c in body.pushed ?? [] where c.key == "emotes" {
-                if let e = c.value?.emote(global: false) { channelEmotes[e.name] = e; changed = true }
+                if let e = c.value?.emote(global: false) {
+                    channelEmotes[e.name] = e
+                    addedURLs.append(e.url)
+                    changed = true
+                }
             }
             for c in body.pulled ?? [] where c.key == "emotes" {
                 if let name = c.oldValue?.name { channelEmotes[name] = nil; changed = true }
             }
             for c in body.updated ?? [] where c.key == "emotes" {
                 if let old = c.oldValue?.name { channelEmotes[old] = nil }
-                if let e = c.value?.emote(global: false) { channelEmotes[e.name] = e }
+                if let e = c.value?.emote(global: false) {
+                    channelEmotes[e.name] = e
+                    addedURLs.append(e.url)
+                }
                 changed = true
             }
-            if changed { rebuildEmotes() }
+            if changed {
+                rebuildEmotes()
+                let currentMap = channelEmotes
+                let ch = channel
+                let uid = roomID
+                let setID = sevenTvSetID
+                let setName = sevenTvSetName
+                let offline = offlineEmotes
+                let cache = emoteCache
+                let prefetchURLs = addedURLs
+                Task(priority: .utility) {
+                    if !prefetchURLs.isEmpty {
+                        await cache.prefetch(prefetchURLs)
+                    }
+                    if let offline {
+                        await offline.applyLiveChannelEmotes(
+                            channel: ch,
+                            platformUserID: uid,
+                            emoteSetID: setID,
+                            emoteSetName: setName,
+                            emotes: currentMap
+                        )
+                    }
+                }
+            }
         default:
             break
         }
@@ -1013,6 +1107,10 @@ public actor TwitchChatEngine {
 
     func loadGlobalsForTesting() async {
         await loadGlobals()
+    }
+
+    func loadCachedOfflineEmotesForTesting() async {
+        await loadCachedOfflineEmotes()
     }
 
     func publishNowForTesting() {

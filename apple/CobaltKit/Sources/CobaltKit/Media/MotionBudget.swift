@@ -153,6 +153,14 @@ public final class MotionBudget: LifecycleAware {
 /// pictures whose answer changed.
 @MainActor @Observable
 public final class MotionTicket {
-    public internal(set) var granted = false
+    public internal(set) var granted = false {
+        didSet {
+            if granted != oldValue {
+                onChange?(granted)
+            }
+        }
+    }
+    /// Optional callback invoked on `@MainActor` whenever `granted` transitions (used by `SharedEmoteAnimationHub`).
+    @ObservationIgnored public var onChange: ((Bool) -> Void)?
     public init() {}
 }

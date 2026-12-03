@@ -24,7 +24,7 @@ import Foundation
 
 public struct JobStatus: Sendable, Equatable, Identifiable {
     public enum Kind: Sendable, Equatable, CaseIterable {
-        case save, gallery, upload, webpRender, editorRender, clipRender, audioLevel, deviceDownload, photosExport, swarm
+        case save, gallery, upload, webpRender, editorRender, clipRender, audioLevel, deviceDownload, photosExport, emoteSync, swarm
     }
 
     public enum Stage: Sendable, Equatable {
@@ -86,6 +86,8 @@ public struct JobStatus: Sendable, Equatable, Identifiable {
         case finished(UUID)
         /// The photos album adding saves.
         case photosAlbum
+        /// An offline 7TV emote set sync for one favourited channel.
+        case emoteSync(channel: String)
     }
 
     /// Work the server runs for someone else: another device of this key, or the share sheet.
@@ -281,7 +283,7 @@ public struct JobStep: Sendable, Equatable, Identifiable {
         case .webpRender: return [.queued, .wake, .store, .device]
         case .editorRender, .audioLevel, .swarm: return [.queued, .wake, .store]
         case .clipRender: return [.queued, .store]
-        case .deviceDownload, .photosExport: return [.queued, .device]
+        case .deviceDownload, .photosExport, .emoteSync: return [.queued, .device]
         }
     }
 
@@ -290,7 +292,7 @@ public struct JobStep: Sendable, Equatable, Identifiable {
         switch kind {
         case .save, .upload, .gallery: return .source
         case .webpRender, .editorRender, .audioLevel, .clipRender, .swarm: return .store
-        case .deviceDownload, .photosExport: return .device
+        case .deviceDownload, .photosExport, .emoteSync: return .device
         }
     }
 
@@ -374,6 +376,8 @@ public struct JobStep: Sendable, Equatable, Identifiable {
             }
         case .device:
             switch s.stage {
+            case .galleryProgress(let d, let t, let b, let tot):
+                return .items(done: d, total: t, currentBytes: b, currentTotal: tot)
             case .readingFrames(let d, let t): return .frames(done: d, total: t)
             case .deviceCopy(let b, let t): return .bytes(b, of: t)
             case .completed(_, let receipt): return .receipt(receipt)

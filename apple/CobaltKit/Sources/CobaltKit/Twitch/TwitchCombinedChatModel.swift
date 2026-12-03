@@ -427,6 +427,7 @@ public final class TwitchCombinedChatModel {
 
     @ObservationIgnored private let assetCache: TwitchChatAssetCache
     @ObservationIgnored private let sendLimiter: TwitchChatSendLimiter
+    @ObservationIgnored private let offlineEmotes: OfflineEmoteSetEngine?
     @ObservationIgnored private var engines: [String: any LiveChatEngine] = [:]
     @ObservationIgnored private var listeners: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var emotesVersions: [String: Int] = [:]
@@ -442,10 +443,12 @@ public final class TwitchCombinedChatModel {
 
     public init(
         assetCache: TwitchChatAssetCache = .shared,
-        sendLimiter: TwitchChatSendLimiter = .shared
+        sendLimiter: TwitchChatSendLimiter = .shared,
+        offlineEmotes: OfflineEmoteSetEngine? = nil
     ) {
         self.assetCache = assetCache
         self.sendLimiter = sendLimiter
+        self.offlineEmotes = offlineEmotes
     }
 
     // MARK: - channel & engine lifecycle
@@ -482,7 +485,8 @@ public final class TwitchCombinedChatModel {
                 credentials: credentials,
                 session: session,
                 assetCache: assetCache,
-                sendLimiter: sendLimiter)
+                sendLimiter: sendLimiter,
+                offlineEmotes: offlineEmotes)
             engines[ch] = engine
             startListening(to: engine, channel: ch)
             Task {

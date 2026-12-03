@@ -333,6 +333,10 @@ public final class AppModel {
         unifiedQueue.cancelClipRender = { [weak self] id in self?.twitchClips.cancelRender(id: id) }
         unifiedQueue.retryClipRender = { [weak self] id in self?.twitchClips.retryRender(id: id) }
         unifiedQueue.dismissClipRender = { [weak self] id in self?.twitchClips.dismissRender(id: id) }
+        unifiedQueue.emoteSyncJobs = { [weak self] in self?.twitch.offlineEmotes.syncJobs ?? [] }
+        unifiedQueue.cancelEmoteSync = { [weak self] channel in self?.twitch.cancelEmoteSync(channel: channel) }
+        unifiedQueue.retryEmoteSync = { [weak self] channel in self?.twitch.syncFavoriteEmotes(channel: channel, force: true) }
+        unifiedQueue.dismissEmoteSync = { [weak self] channel in self?.twitch.dismissEmoteSync(channel: channel) }
         twitchClips.onRenderCompleted = { [weak self] _ in
             guard let self, self.capabilities.library else { return }
             Task { await self.library.refresh() }

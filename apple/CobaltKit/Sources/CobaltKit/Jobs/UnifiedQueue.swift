@@ -58,6 +58,8 @@ public enum QueueDestination: Sendable, Equatable {
     case settings
     /// The video editor with this project open (`AppModel.open(_:)` opens it; a finished render opens its video instead).
     case edit(projectID: String)
+    /// The twitch tab (for offline 7TV emote sync rows).
+    case twitch
 }
 
 /// What the server runs or holds for someone else (a share sheet, another device), or for this key when this app does
@@ -141,10 +143,12 @@ public struct QueueItem: Identifiable {
         case audioLevel(QueueSnapshot.AudioLevelJob)
         /// An on-device Twitch clip composite render & upload (`TwitchClipDraftStore.renderJobs`).
         case clipRender(TwitchClipRenderJob)
+        /// An offline 7TV emote set sync for one favourited stream (`OfflineEmoteSetsSnapshot.syncJobs`).
+        case emoteSync(EmoteSyncJob)
     }
 
     /// Stable across refreshes: "job:<uuid>", "server:…", "download:<key>", "photos", "indexing", "posters",
-    /// "finished:<uuid>", "edit:<id>", "audio:<itemID>", "clip-render:<id>".
+    /// "finished:<uuid>", "edit:<id>", "audio:<itemID>", "clip-render:<id>", "emote-sync:<channel>".
     public let id: String
     public let section: QueueSection
     public let kind: Kind
@@ -177,6 +181,8 @@ public struct QueueItem: Identifiable {
             return .media("post:\(job.itemID)")
         case .clipRender(let job):
             return job.itemID.map { .media("post:\($0)") }
+        case .emoteSync:
+            return .twitch
         case .server, .download: return nil
         }
     }
@@ -250,6 +256,14 @@ public final class UnifiedQueue {
     @ObservationIgnored var retryClipRender: (@MainActor (String) -> Void)?
     /// Dismisses a finished or failed Twitch clip render by job ID, wired by `AppModel`.
     @ObservationIgnored var dismissClipRender: (@MainActor (String) -> Void)?
+    /// Offline 7TV emote set sync jobs (`TwitchStore.offlineEmotes.syncJobs`), wired by `AppModel`.
+    @ObservationIgnored var emoteSyncJobs: (@MainActor () -> [EmoteSyncJob])?
+    /// Cancels an active 7TV emote sync by canonical channel key, wired by `AppModel`.
+    @ObservationIgnored var cancelEmoteSync: (@MainActor (String) -> Void)?
+    /// Retries a failed 7TV emote sync by canonical channel key, wired by `AppModel`.
+    @ObservationIgnored var retryEmoteSync: (@MainActor (String) -> Void)?
+    /// Dismisses a finished or failed 7TV emote sync by canonical channel key, wired by `AppModel`.
+    @ObservationIgnored var dismissEmoteSync: (@MainActor (String) -> Void)?
     /// The renders of each fresh snapshot (the Live Activities of renders); wired by `AppModel`.
     @ObservationIgnored var onEdits: (@MainActor ([EditRender]) -> Void)? {
         get { activityStore.onEdits }
@@ -299,7 +313,8 @@ public final class UnifiedQueue {
             downloads: offline.rows, photos: photos.status, finished: finishedHistory, now: ctx.clock.now(),
             edits: mergedEdits, dismissedEdits: dismissedEdits,
             audioLevels: mergedAudioLevels, dismissedAudioLevels: dismissedAudioLevels,
-            clipRenders: clipRenders?() ?? [])
+            clipRenders: clipRenders?() ?? [],
+            emoteSyncs: emoteSyncJobs?() ?? [])
     }
 
     /// The server's renders (`GET /queue`) and this device's, one per render id, the freshest copy of each.
@@ -333,6 +348,7 @@ public final class UnifiedQueue {
             + mergedEdits.filter { $0.isActive && !dismissedEdits.contains($0.id) }.count
             + mergedAudioLevels.filter { $0.isActive && !dismissedAudioLevels.contains($0.itemID) }.count
             + (clipRenders?().filter(\.isActive).count ?? 0)
+            + (emoteSyncJobs?().filter(\.isActive).count ?? 0)
     }
 
     /// Nothing to show at all: the empty state.
@@ -414,6 +430,12 @@ public final class UnifiedQueue {
             retryClipRender?(job.id)
         case (.clipRender(let job), .dismiss):
             dismissClipRender?(job.id)
+        case (.emoteSync(let job), .cancel):
+            cancelEmoteSync?(job.channel)
+        case (.emoteSync(let job), .retry):
+            retryEmoteSync?(job.channel)
+        case (.emoteSync(let job), .dismiss):
+            dismissEmoteSync?(job.channel)
         default:
             break
         }
@@ -432,7 +454,8 @@ public final class UnifiedQueue {
         jobs: [Job], snapshot: QueueSnapshot?, downloads: [OfflineDownloadRow],
         photos: PhotosSync.Status, finished: [FinishedWork], now: Date, edits: [EditRender] = [],
         dismissedEdits: Set<String> = [], audioLevels: [QueueSnapshot.AudioLevelJob] = [],
-        dismissedAudioLevels: Set<String> = [], clipRenders: [TwitchClipRenderJob] = []
+        dismissedAudioLevels: Set<String> = [], clipRenders: [TwitchClipRenderJob] = [],
+        emoteSyncs: [EmoteSyncJob] = []
     ) -> [QueueItem] {
         var now_: [QueueItem] = []
         var waiting: [(item: QueueItem, place: Int, order: Int)] = []
@@ -594,6 +617,23 @@ public final class UnifiedQueue {
             case .failed(_, let failedAt):
                 if now.timeIntervalSince(failedAt) < finishedLinger {
                     failed.append(QueueItem(id: id, section: .failed, kind: .clipRender(job), actions: [.retry, .dismiss]))
+                }
+            }
+        }
+
+        // (i) offline 7TV emote set syncs: active sits in downloads, finished/failed linger for 30 minutes
+        for job in emoteSyncs {
+            let id = "emote-sync:\(job.channel)"
+            switch job.state {
+            case .syncing:
+                downloadRows.append(QueueItem(id: id, section: .downloads, kind: .emoteSync(job), actions: [.cancel]))
+            case .done(_, _, let finishedAt):
+                if now.timeIntervalSince(finishedAt) < finishedLinger {
+                    finishedRows.append((QueueItem(id: id, section: .finished, kind: .emoteSync(job), actions: [.open, .dismiss]), finishedAt))
+                }
+            case .failed(_, let failedAt):
+                if now.timeIntervalSince(failedAt) < finishedLinger {
+                    failed.append(QueueItem(id: id, section: .failed, kind: .emoteSync(job), actions: [.retry, .dismiss]))
                 }
             }
         }

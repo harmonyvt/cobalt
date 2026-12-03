@@ -42,94 +42,58 @@ private struct AnimatedEmotePicture: View {
     let maxPixel: Int
     var fill: Bool = false
 
-    @State private var ticket = MotionTicket()
+    @State private var lease = EmoteAnimationLease()
     @State private var onScreen = false
-    @State private var playing = false
 
-    private var moves: Bool { ticket.granted }
+    private var active: SharedEmoteAnimation? { lease.active }
+    private var liveFrame: ImageBox? {
+        guard let active, active.isGranted, active.hasFrame else { return nil }
+        return active.image
+    }
 
     var body: some View {
         ZStack {
-            // The still leaves once a frame is playing. An emote's frames are transparent, so a first frame left
-            // underneath shows as a second, frozen copy.
-            if !moves || !playing {
+            // The still leaves once a live animation frame is ready. An emote's frames are transparent, so a first
+            // frame left underneath shows as a second, frozen copy.
+            if let frame = liveFrame {
+                if fill {
+                    Color.clear
+                        .overlay {
+                            Image(decorative: frame.image, scale: 1)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        }
+                        .clipped()
+                } else {
+                    Image(decorative: frame.image, scale: 1)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                }
+            } else {
                 EmoteStill(url: url, maxPixel: maxPixel, fill: fill)
-            }
-            if moves {
-                // a new emote is a new player: the old one's last frame never sits under the new animation
-                EmoteMotion(url: url, maxPixel: maxPixel, fill: fill, started: $playing).id(url)
             }
         }
         .frame(width: fill ? nil : side, height: fill ? nil : side)
-        .onChange(of: url) { _, _ in playing = false }
-        .onChange(of: moves) { _, now in if !now { playing = false } }
-        .onAppear { onScreen = true; askBudget() }
-        .onDisappear { onScreen = false; askBudget() }
+        .onChange(of: url) { _, _ in syncLease() }
+        .onChange(of: maxPixel) { _, _ in syncLease() }
+        .onAppear {
+            onScreen = true
+            syncLease()
+        }
+        .onDisappear {
+            onScreen = false
+            lease.release()
+        }
         // a lazy grid keeps a few rows past the edge alive: those give their slot back too
         .onScrollVisibilityChange(threshold: 0.1) { visible in
             guard visible != onScreen else { return }
             onScreen = visible
-            askBudget()
+            syncLease()
         }
     }
 
-    private func askBudget() {
-        MotionBudget.shared.want(ticket, onScreen)
-    }
-}
-
-@MainActor @Observable
-private final class EmoteMotionModel {
-    var image: ImageBox?
-    var hasFrame = false
-    /// A slot, not a plain property: freeing the model (e.g. a chat row evicted without `onDisappear`)
-    /// stops the animation immediately instead of leaking background decodes forever.
-    private let slot = MediaAnimationSlot()
-
-    func play(data: Data, maxPixel: Int) {
-        stop()
-        // frames arrive here already decoded at `maxPixel` off the main thread; this only assigns them
-        slot.set(MediaAnimation.play(data: data, maxPixel: maxPixel) { [weak self] frame in
-            guard let self else { return }
-            self.image = frame
-            if !self.hasFrame { self.hasFrame = true }
-        })
-    }
-
-    func stop() {
-        slot.stop()
-    }
-}
-
-private struct EmoteMotion: View {
-    let url: URL
-    let maxPixel: Int
-    var fill: Bool = false
-    var started: Binding<Bool>
-    @State private var model = EmoteMotionModel()
-
-    // Session replay (APP-API-CONTRACT 58): media is always masked.
-    var body: some View { mediaBody.mediaMask() }
-
-    @ViewBuilder private var mediaBody: some View {
-        Color.clear
-            .overlay {
-                if let image = model.image {
-                    Image(decorative: image.image, scale: 1)
-                        .resizable()
-                        .aspectRatio(contentMode: fill ? .fill : .fit)
-                }
-            }
-            .clipped()
-            .onChange(of: model.hasFrame) { _, up in
-                if up, started.wrappedValue != true { started.wrappedValue = true }
-            }
-            .task(id: url) {
-                // the same bytes as the still, from the device's emote cache (57.13), read off the main actor
-                guard let data = await EmoteCache.shared.data(for: url), !Task.isCancelled else { return }
-                model.play(data: data, maxPixel: maxPixel)
-            }
-            .onDisappear { model.stop() }
+    private func syncLease() {
+        lease.update(url: url, maxPixel: maxPixel, want: onScreen)
     }
 }
 
