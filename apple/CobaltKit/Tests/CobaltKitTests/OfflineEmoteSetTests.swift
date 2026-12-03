@@ -347,10 +347,11 @@ struct OfflineEmoteSetEngineTests {
     }
 
     @Test func syncJobTracksCompletionFailureAndDismiss() async throws {
+        defer { OfflineEmoteStubProtocol.setHandler(nil) }
         let root = makeTempDir("offline-sync-job-lifecycle")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        OfflineEmoteStubProtocol.handler = { req in
+        OfflineEmoteStubProtocol.setHandler { req, _ in
             let url = req.url?.absoluteString ?? ""
             if url == "https://7tv.io/v3/emote-sets/global" {
                 return (200, Data(#"{"id":"global","name":"Global","emotes":[]}"#.utf8))
