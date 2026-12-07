@@ -123,6 +123,8 @@ export interface WorkerEnv {
     SWARMS?: DurableObjectNamespace;
     // Section 62.5: the SevenTvGate Durable Object namespace (one object, "gate"), the pace of every 7TV API call.
     SEVENTV_GATE?: DurableObjectNamespace;
+    // Alarm-driven large-file stream ingest (src/stream-ingest-do.ts): one object per studio session.
+    STREAM_INGEST?: DurableObjectNamespace;
     // Section 62.1: the hosts an https media ref may name (comma separated); default cdn.7tv.app and the house hosts.
     MEDIA_HOSTS?: string;
     // The most one swarm's dollar cap may be (default 10), and the dollars all swarms may spend per UTC day (default 5).
@@ -152,6 +154,25 @@ export async function handleRequest(
     container: ContainerStub,
     deps: Partial<EdgeDeps> & StageEdge & RegistryEdge = {},
 ): Promise<Response> {
+    const stream =
+        deps.stream ??
+        (env.STREAM_INGEST
+            ? {
+                  status: (sid: string, waitSeconds: number) =>
+                      env.STREAM_INGEST!.get(env.STREAM_INGEST!.idFromName(sid)).fetch(
+                          new Request(`https://do.internal/status?sid=${encodeURIComponent(sid)}&wait=${waitSeconds}`, {
+                              headers: { "x-internal-key": env.COBALT_API_KEY },
+                          }),
+                      ),
+                  cancel: (sid: string, keyId: string) =>
+                      env.STREAM_INGEST!.get(env.STREAM_INGEST!.idFromName(sid)).fetch(
+                          new Request(`https://do.internal/cancel?sid=${encodeURIComponent(sid)}&keyId=${encodeURIComponent(keyId)}`, {
+                              method: "DELETE",
+                              headers: { "x-internal-key": env.COBALT_API_KEY },
+                          }),
+                      ),
+              }
+            : undefined);
     const edge: EdgeDeps = {
         now: deps.now ?? (() => Date.now()),
         sleep: deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
@@ -162,6 +183,8 @@ export async function handleRequest(
         waitUntil: deps.waitUntil,
         // the Anthropic relay (src/model-fetch.ts): without it, chat and captions call from the local colo
         modelFetch: deps.modelFetch,
+        stream,
+        streamFetch: deps.streamFetch,
     };
     const registry = deps.registry ?? REGISTRY;
     // The share, stage and other studio.* hosts are ops of their own (src/registry/ops/hosts.ts): their pages need no

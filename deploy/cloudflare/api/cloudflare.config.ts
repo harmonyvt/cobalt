@@ -303,6 +303,13 @@ export default defineConfig({
 				worker: "cobalt-api",
 				exportName: "SevenTvGate",
 			}),
+			// Alarm-driven large-file stream ingest (src/stream-ingest-do.ts): one object per studio session copies
+			// Range-capable videos up to 50 GiB directly into R2 `cobalt-originals` via multipart upload without waking
+			// any container. Needs D1 migration 0048.
+			STREAM_INGEST: bindings.durableObject({
+				worker: "cobalt-api",
+				exportName: "StreamIngest",
+			}),
 		},
 		exports: {
 			CobaltContainer: exports.durableObject({
@@ -327,6 +334,7 @@ export default defineConfig({
 			ChatAgent: exports.durableObject({ storage: "sqlite" }),
 			Swarm: exports.durableObject({ storage: "sqlite" }),
 			SevenTvGate: exports.durableObject({ storage: "sqlite" }),
+			StreamIngest: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 	containers: [cobaltContainer, editContainer, workbenchContainer, ytdlpContainer],

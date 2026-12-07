@@ -203,7 +203,7 @@ Response (streams, uploads, file bytes, forwarding). Chat: the op is also a chat
 | GET | `/studio/:sid` | `studio.status` | capability |  |  | Worker | yes |  |
 | POST | `/studio/:sid/gallery-image` | `studio.gallery_image` | key |  |  | DO |  |  |
 | POST | `/studio/:sid/items/retry` | `studio.items.retry` | key |  |  | DO |  |  |
-| DELETE | `/studio/:sid/line` | `studio.cancel` | key |  |  | DO |  |  |
+| DELETE | `/studio/:sid/line` | `studio.cancel` | key |  |  | Worker | yes |  |
 | DELETE | `/studio/:sid/notify` | `studio.notify.delete` | key |  |  | DO |  |  |
 | PUT | `/studio/:sid/notify` | `studio.notify.put` | key |  |  | DO |  |  |
 | POST | `/studio/:sid/publish` | `studio.publish` | key_or_service | yes |  | Worker |  |  |

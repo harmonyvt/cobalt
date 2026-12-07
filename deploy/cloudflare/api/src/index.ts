@@ -7,7 +7,7 @@ import { EMOTE_FIT_PATH } from "./seventv";
 import { handleRmbgRoute, RmbgService } from "./rmbg";
 import { handleWebpRoute, isWebpRoute, WebpService, type WebpDeps } from "./webp";
 import { ApnsClient, apnsConfigFrom, fetchTransport, helperTransport } from "./apns";
-import { handleLiveRoute, isLiveRoute, LiveService } from "./live";
+import { handleInternalLiveRoute, handleLiveRoute, isInternalLiveRoute, isLiveRoute, LiveService } from "./live";
 import { EditLiveService, handleEditLiveRoute, isEditLiveRoute } from "./edit-live";
 import { SwarmLiveService, handleSwarmLiveRoute, isSwarmLiveRoute } from "./swarm-live";
 import { ChatLiveService, handleChatLiveRoute, isChatLiveRoute } from "./chat-live";
@@ -56,6 +56,7 @@ export { ChatAgent } from "./chat-agents-do";
 // Agent swarms (APP-API-CONTRACT.md section 59): one object per swarm runs its tasks in its alarm.
 export { Swarm } from "./swarm-do";
 export { SevenTvGate } from "./seventv-gate-do";
+export { StreamIngest } from "./stream-ingest-do";
 export { ContainerProxy } from "@cloudflare/containers";
 
 export interface Env extends WorkerEnv {
@@ -430,6 +431,9 @@ export class CobaltContainer extends Container<Env> {
         }
         if (isChatLiveRoute(new URL(request.url).pathname)) {
             return handleChatLiveRoute(this.chatLive, request, this.env.COBALT_API_KEY);
+        }
+        if (isInternalLiveRoute(new URL(request.url).pathname)) {
+            return handleInternalLiveRoute(this.live, request, this.env.COBALT_API_KEY);
         }
         if (isLiveRoute(new URL(request.url).pathname)) {
             return handleLiveRoute(this.live, request);

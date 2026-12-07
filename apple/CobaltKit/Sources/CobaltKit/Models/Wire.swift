@@ -68,7 +68,7 @@ public enum SaveStep: String, Sendable, Codable { case fetching, reading, storin
 /// Which downloader runs a save (`engine`, `waking_engine`, `fallback_from` on `GET /studio/<sid>`; apple 05-API-WIRE-SCHEMAS
 /// section 2). cobalt is the default; `ytdlp` is the second downloader (APP-API-CONTRACT 49). An engine this build does not
 /// know decodes as "not said" (nil) in `StudioSession`, never as a failed session.
-public enum SaveEngine: String, Sendable, Codable, Equatable { case cobalt, ytdlp }
+public enum SaveEngine: String, Sendable, Codable, Equatable { case cobalt, ytdlp, stream }
 
 public struct StudioRender: Sendable, Codable, Equatable, Identifiable {
     public var id: String

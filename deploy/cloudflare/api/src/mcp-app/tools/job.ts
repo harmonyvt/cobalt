@@ -2,6 +2,7 @@
 // convert_to_webp or save_link answered: a registry job (studio:..., edit:..., open:...) or `save:<id>` for a save. The id
 // in the answer is the one to use next: an `open:` job (a file still opening) becomes a `studio:` job once its render starts.
 import * as z from "zod";
+import { bytesText } from "../../job-live";
 import { studioStatus } from "../../studio-edge";
 import { JobOut } from "../shapes";
 import type { AppTool } from "../types";
@@ -134,7 +135,16 @@ async function saveStatus(ctx: Parameters<AppTool["run"]>[0], job: string, sid: 
         return { text, structured: { job, state: "done", progress: 1, error: null, post: made.post, share_url: made.share_url, ...NO_EXTRAS } satisfies Out };
     }
     if (status === "saving") {
-        return { text: `Still saving. Call job_status again with job ${job}.`, structured: { job, state: "running", progress: saveProgress(body), error: null, post: null, share_url: null, ...NO_EXTRAS } satisfies Out };
+        const progress = saveProgress(body);
+        const done = num(body.step_bytes);
+        const total = num(body.step_total);
+        const partsDone = num(body.parts_done);
+        const partsTotal = num(body.parts_total);
+        const detail =
+            done !== null && total !== null && total > 0
+                ? ` (${bytesText(done)} of ${bytesText(total)}, ${Math.round(Math.min(1, done / total) * 100)}%${partsDone !== null && partsTotal !== null ? `, part ${partsDone}/${partsTotal}` : ""})`
+                : "";
+        return { text: `Still saving${detail}. Call job_status again with job ${job}.`, structured: { job, state: "running", progress, error: null, post: null, share_url: null, ...NO_EXTRAS } satisfies Out };
     }
     const error = code ?? "error.api.generic";
     return { text: `The save failed (${error}).`, structured: { job, state: "error", progress: null, error, post: null, share_url: null, ...NO_EXTRAS } satisfies Out };

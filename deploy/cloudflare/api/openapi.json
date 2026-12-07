@@ -10963,7 +10963,7 @@
         ],
         "responses": {
           "default": {
-            "description": "JSON, as the contract describes"
+            "description": "the handler's own response (see the contract)"
           }
         },
         "security": [
@@ -10973,8 +10973,10 @@
         ],
         "x-cobalt": {
           "auth": "key",
-          "runs": "durable_object",
+          "runs": "worker",
           "cors": false,
+          "raw": true,
+          "input": "read by the handler",
           "ai": "hidden"
         }
       }

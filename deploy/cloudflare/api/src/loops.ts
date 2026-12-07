@@ -16,6 +16,7 @@
 import { hiddenFileIds } from "./hidden-store";
 import { randomBase62 } from "./ids";
 import { publicUrlOf } from "./share-sets";
+import { MAX_FETCH_BYTES } from "./stream-resolve";
 import { ITEM_COLUMNS, type MediaRow } from "./visibility";
 import type { KV, Reply, WebpParams } from "./webp";
 
@@ -275,6 +276,7 @@ export class LoopService {
         const url = row ? publicUrlOf(row, this.d.mediaBaseUrl) : null;
         // gone, private now, or not a video: nothing to make
         if (!row || !url || !isVideo(row.content_type)) return this.drop(itemId);
+        if ((row.bytes ?? 0) > MAX_FETCH_BYTES) return this.giveUp(itemId, "too large");
         if (row.duration !== null && row.duration < LOOP_MIN_SECONDS) return this.giveUp(itemId, "too short");
         const source = row.bucket === "originals" ? this.d.originals : row.bucket === "media" ? this.d.mediaRead : undefined;
         if (!source) return this.giveUp(itemId, `no bucket for ${row.bucket}`);

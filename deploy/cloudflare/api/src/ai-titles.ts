@@ -178,10 +178,14 @@ type FileRow = LeadFields & {
     r2_key: string;
     public_key: string | null;
     visibility: string | null;
+    bytes: number | null;
     duration: number | null;
     created_at: number;
     post_key: string;
 };
+
+const AI_TITLE_MAX_BYTES = 500 * 1024 * 1024;
+const AI_TITLE_MAX_SECONDS = 1800;
 
 type StateRow = { post_key: string; item_id: string; state: string; style: string | null; model: string | null; attempts: number; updated_at: number };
 
@@ -196,7 +200,7 @@ export async function dueTitles(db: D1Database, mediaBaseUrl: string, model: str
     const { results: files } = await db
         .prepare(
             `SELECT * FROM (SELECT m.id, m.bucket, m.r2_key, m.public_key, m.visibility, m.content_type, m.source, m.role, m.item_index,
-                                   m.duration, m.created_at, ${POST_KEY_SQL} AS post_key
+                                   m.bytes, m.duration, m.created_at, ${POST_KEY_SQL} AS post_key
                             FROM media_items m WHERE m.deleted_at IS NULL)
              ORDER BY created_at DESC, id DESC`,
         )
@@ -224,6 +228,7 @@ export async function dueTitles(db: D1Database, mediaBaseUrl: string, model: str
         if (list.some((f) => f.role === "item")) continue; // a gallery
         const lead = pickLead(list) ?? list[0]!;
         if (!(lead.content_type ?? "").toLowerCase().startsWith("video/")) continue;
+        if ((lead.bytes ?? 0) > AI_TITLE_MAX_BYTES || (lead.duration ?? 0) > AI_TITLE_MAX_SECONDS) continue;
         if (effectiveVisibility(lead) !== "public") continue;
         const key = lead.bucket === "media" ? lead.r2_key : lead.public_key;
         if (!key || !PUBLIC_NAME.test(key)) continue;

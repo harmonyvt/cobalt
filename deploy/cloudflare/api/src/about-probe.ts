@@ -21,6 +21,7 @@ import {
     syncAboutRows,
 } from "./about-store";
 import { raceCeiling } from "./ceiling";
+import { MAX_FETCH_BYTES } from "./stream-resolve";
 import { SAFETY_MAX_ATTEMPTS, SAFETY_PREP_REV, SAFETY_RETRY_MS, safetyKind, sanitizePrepError } from "./safety";
 import { markSafetyPrepFailed, markSafetyReady, syncSafetyRows } from "./safety-store";
 import { pilotPrepRetryIds, readPilotLabels, readPilotReport } from "./safety-pilot";
@@ -341,14 +342,15 @@ export class AboutProbeService {
         try {
             const row = await this.d.db
                 .prepare(
-                    `SELECT a.post_key, a.item_id, a.probe_state, a.probe_attempts, m.bucket, m.r2_key, m.content_type, m.deleted_at
+                    `SELECT a.post_key, a.item_id, a.probe_state, a.probe_attempts, m.bucket, m.r2_key, m.content_type, m.deleted_at, m.bytes
                        FROM media_about a LEFT JOIN media_items m ON m.id = a.item_id WHERE a.item_id = ?1 LIMIT 1`,
                 )
                 .bind(itemId)
-                .first<JobRow>();
+                .first<JobRow & { bytes?: number | null }>();
             // gone, done meanwhile, or nothing to cut
             if (!row || row.deleted_at !== null || !row.r2_key || row.probe_state === "done" || row.probe_state === "none") return await this.drop(itemId);
             if (!probeable(row.content_type)) return await this.mark(itemId, "none", "not a video");
+            if ((row.bytes ?? 0) > MAX_FETCH_BYTES) return await this.mark(itemId, "none", "too large");
             // counted now: a job that takes the Durable Object down still ends after ABOUT_MAX_ATTEMPTS
             const attempts = row.probe_attempts + 1;
             await this.d.db
@@ -514,11 +516,12 @@ export class AboutProbeService {
     private async runSafetyJob(itemId: string, rec: AboutJob): Promise<void> {
         try {
             const row = await this.d.db
-                .prepare(`SELECT id, bucket, r2_key, content_type, deleted_at FROM media_items WHERE id = ?1`)
+                .prepare(`SELECT id, bucket, r2_key, content_type, deleted_at, bytes FROM media_items WHERE id = ?1`)
                 .bind(itemId)
-                .first<{ id: string; bucket: string | null; r2_key: string | null; content_type: string | null; deleted_at: number | null }>();
+                .first<{ id: string; bucket: string | null; r2_key: string | null; content_type: string | null; deleted_at: number | null; bytes?: number | null }>();
             const kind = safetyKind(row?.content_type ?? null);
             if (!row || row.deleted_at !== null || !row.r2_key || !kind) return await this.dropSafety(itemId);
+            if ((row.bytes ?? 0) > MAX_FETCH_BYTES) return await this.dropSafety(itemId);
             // The about probe may have stored the clip while this job waited (a pilot id whose probe was still
             // pending). Cutting it again would clear a rating that had already landed.
             const prep = await this.d.db.prepare(`SELECT prep FROM media_safety WHERE item_id = ?1`).bind(itemId).first<{ prep: string }>();

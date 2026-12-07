@@ -25,6 +25,7 @@ import { MEDIA_NAME_LENGTH } from "./webp";
 import { liveLinksFor, privateUrl, revokeLinkQuietly } from "./private-links";
 import { shareGate } from "./hidden-store";
 import { findAudioAlt } from "./audio-loudness";
+import { MAX_PUBLIC_MIRROR_BYTES } from "./stream-resolve";
 
 // ---- deps ---------------------------------------------------------------------------------------
 
@@ -95,10 +96,11 @@ export const isWebpSource = (source: string) => source === "webp" || source === 
 // A saved link or an upload: the rows old clients know as "private file" + "public copy".
 export const isOriginalSource = (source: string) => source === "saved" || source === "upload";
 
-// May the owner flip this row? Originals (including a webp already switched private once), and a
-// webp still living in the public bucket. Never a legacy host copy, never a poster.
-export const toggleable = (r: Pick<MediaRow, "bucket" | "source" | "r2_key">): boolean =>
-    r.bucket === "originals" || (r.bucket === "media" && isWebpSource(r.source) && MEDIA_NAME_REGEX.test(r.r2_key));
+// May the owner flip this row? Originals (including a webp already switched private once, up to R2's 5 GiB single-put
+// mirror limit), and a webp still living in the public bucket. Never a legacy host copy, never a poster.
+export const toggleable = (r: Pick<MediaRow, "bucket" | "source" | "r2_key"> & { bytes?: number | null }): boolean =>
+    (r.bucket === "originals" && (r.bytes ?? 0) <= MAX_PUBLIC_MIRROR_BYTES) ||
+    (r.bucket === "media" && isWebpSource(r.source) && MEDIA_NAME_REGEX.test(r.r2_key));
 
 export const extOf = (key: string): string => /\.([0-9A-Za-z]{1,8})$/.exec(key)?.[1]?.toLowerCase() ?? "bin";
 

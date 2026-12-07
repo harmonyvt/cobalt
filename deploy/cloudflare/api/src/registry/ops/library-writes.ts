@@ -30,6 +30,7 @@ import { background } from "../../background";
 import { bodyLink, describeBody, logRequest, normalizeUrlField } from "../../request-log";
 import { studioErr } from "../../studio";
 import { studioStatus } from "../../studio-edge";
+import { tryCancelStreamSave, tryStartStreamSave } from "../../stream-create";
 import { effectiveVisibility, isWebpSource, purgeFrom } from "../../visibility";
 import { closeWrite, openWrite } from "../../sync";
 import { defineOp, ok, OpError, type OpContext, type OpReply } from "../op";
@@ -76,10 +77,18 @@ export const studioCreateOp = defineOp({
             await background(ctx.edge.waitUntil, () => logRequest(ctx.db, "POST /studio", keyOf(ctx), request, logEntry, res));
             return res;
         }
-        const headers = new Headers(request.headers);
-        headers.delete("Authorization");
-        headers.set(KEY_ID_HEADER, keyOf(ctx));
-        const res = await ctx.container.fetch(new Request(request, { headers }));
+        const stream = ctx.env.STREAM_INGEST
+            ? await tryStartStreamSave(ctx, keyOf(ctx), await request.clone().text())
+            : ({ handled: false } as const);
+        let res: Response;
+        if (stream.handled) {
+            res = stream.response;
+        } else {
+            const headers = new Headers(request.headers);
+            headers.delete("Authorization");
+            headers.set(KEY_ID_HEADER, keyOf(ctx));
+            res = await ctx.container.fetch(new Request(request, { headers }));
+        }
         await background(ctx.edge.waitUntil, () => logRequest(ctx.db, "POST /studio", keyOf(ctx), request, logEntry, res));
         return res;
     },
@@ -299,7 +308,26 @@ const doRoute = (name: string, method: "GET" | "POST" | "DELETE", path: string, 
 // GET /studio/recent (14.2), GET /studio/line (17.4), the cancels (17.7) and the retry of failed gallery items (18.2).
 export const studioRecentOp = doRoute("studio.recent", "GET", "/studio/recent", "A share sheet's recent saves.");
 export const studioLineOp = doRoute("studio.line", "GET", "/studio/line", "The server's line.");
-export const studioCancelOp = doRoute("studio.cancel", "DELETE", "/studio/:sid/line", "Cancel a waiting save.", { sid: STUDIO_SID_REGEX });
+export const studioCancelOp = defineOp({
+    name: "studio.cancel",
+    route: { method: "DELETE", path: "/studio/:sid/line", params: { sid: STUDIO_SID_REGEX } },
+    auth: "key",
+    runs: "worker",
+    cors: false,
+    raw: true,
+    input: NoInput,
+    http: none,
+    ai: { tier: "hidden", summary: "Cancel a waiting save." },
+    handler: async (ctx) => {
+        const sid = ctx.params.sid!;
+        const cancelled = await tryCancelStreamSave(ctx, sid, keyOf(ctx));
+        if (cancelled) return cancelled;
+        const headers = new Headers(ctx.request!.headers);
+        headers.delete("Authorization");
+        headers.set(KEY_ID_HEADER, keyOf(ctx));
+        return ctx.container.fetch(new Request(ctx.request!, { headers }));
+    },
+});
 export const studioRenderCancelOp = doRoute("studio.render.cancel", "DELETE", "/studio/:sid/render/:job", "Cancel a waiting render.", {
     sid: STUDIO_SID_REGEX,
     job: STUDIO_JOB_REGEX,
@@ -418,7 +446,7 @@ export type ChatSaveInput = {
     public?: boolean;
     title?: string;
     wait?: number;
-    engine?: "cobalt" | "ytdlp";
+    engine?: "cobalt" | "ytdlp" | "stream";
 };
 export async function chatSave(ctx: OpContext, input: ChatSaveInput): Promise<OpReply> {
     chatOnly(ctx);
@@ -438,14 +466,19 @@ export async function chatSave(ctx: OpContext, input: ChatSaveInput): Promise<Op
     if (input.public !== undefined) body.public = input.public;
     if (input.title !== undefined) body.title = input.title;
     if (input.engine !== undefined) body.engine = input.engine;
-    const res = await ctx.durableObject("/studio", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const created = (await res.json().catch(() => null)) as { id?: unknown; queued?: unknown; error?: { code?: unknown } } | null;
+    const rawBody = JSON.stringify(body);
+    const stream = ctx.env.STREAM_INGEST ? await tryStartStreamSave(ctx, keyId, rawBody) : ({ handled: false } as const);
+    const res = stream.handled
+        ? stream.response
+        : await ctx.durableObject("/studio", { method: "POST", headers: { "content-type": "application/json" }, body: rawBody });
+    const created = (await res.json().catch(() => null)) as { id?: unknown; queued?: unknown; engine?: unknown; error?: { code?: unknown } } | null;
     if (res.status !== 201 || typeof created?.id !== "string") throw refused({ status: res.status, body: created }, "cobalt.library.save");
     const sid = created.id;
 
-    // the save's own long-poll (GET /studio/<sid>?wait=N), as the app polls it
+    // the save's own long-poll (GET /studio/<sid>?wait=N), as the app polls it. Large stream saves run in their own
+    // alarm loop over minutes, so return immediately on the first status peek instead of blocking up to 60 s.
     let session: SessionPeek | null = null;
-    const waitS = input.wait ?? SAVE_WAIT_MAX_S;
+    const waitS = created.engine === "stream" ? 0 : (input.wait ?? SAVE_WAIT_MAX_S);
     const deadline = ctx.now() + waitS * 1000;
     for (let left = waitS; ; ) {
         const step = Math.min(SAVE_POLL_S, Math.max(0, left));
@@ -504,9 +537,9 @@ export const librarySaveOp = defineOp({
         title: z.string().max(80).optional().describe("a custom title"),
         wait: z.number().min(0).max(SAVE_WAIT_MAX_S).optional().describe(`seconds to wait for it, default and max ${SAVE_WAIT_MAX_S}`),
         engine: z
-            .enum(["cobalt", "ytdlp"])
+            .enum(["cobalt", "ytdlp", "stream"])
             .optional()
-            .describe('which downloader goes first: "ytdlp" (yt-dlp) for a site cobalt cannot save; default: cobalt, then yt-dlp when cobalt fails. Not with items'),
+            .describe('which downloader goes first: "ytdlp" (yt-dlp) for a site cobalt cannot save, "stream" for large direct/VOD Range streams (up to 50 GiB); default auto-routes large VODs to stream, otherwise cobalt then yt-dlp. Not with items'),
     }),
     output: SaveResult,
     ai: {
