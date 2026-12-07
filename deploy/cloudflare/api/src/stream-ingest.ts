@@ -28,6 +28,7 @@ import { publishOriginal, sessionItem, type PurgeFn } from "./visibility";
 import { MEDIA_NAME_LENGTH, type KV } from "./webp";
 
 export const STREAM_PART_BYTES = 50_000_000; // 50 MB per part (455 parts for 21.18 GiB; R2 max 10,000 parts)
+export const STREAM_CONCURRENCY = 3; // parallel Range parts per alarm tick (3x faster against per-connection throttles)
 export const STREAM_MAX_PARTS = 10_000;
 export const STREAM_MAX_PART_ATTEMPTS = 5;
 export const STREAM_ALARM_GAP_MS = 200;
@@ -103,6 +104,7 @@ export type StreamIngestDeps = {
     fixedLength?: (stream: ReadableStream, length: number) => ReadableStream;
     live?: StreamLiveHooks;
     partBytes?: number;
+    concurrency?: number;
     maxPartAttempts?: number;
     livePushMs?: number;
     alarmGapMs?: number;
@@ -223,6 +225,55 @@ export class StreamIngestCore {
         return { status: 201, body: { status: "success", id: input.sid, engine: "stream", total_parts: totalParts } };
     }
 
+    private async copyOnePart(state: StreamJobState, partNumber: number): Promise<{ partNumber: number; etag: string; resEtag: string | null }> {
+        const start = (partNumber - 1) * state.partSize;
+        const end = Math.min(state.totalBytes - 1, start + state.partSize - 1);
+        const chunkLen = end - start + 1;
+
+        const fetched = await safeFetch(
+            state.directUrl,
+            {
+                method: "GET",
+                headers: { range: `bytes=${start}-${end}` },
+                signal: AbortSignal.timeout(STREAM_FETCH_TIMEOUT_MS),
+            },
+            this.fetchImpl(),
+        );
+        if (!fetched) throw new Error("fetch_blocked");
+        const { res } = fetched;
+        const okSingle = res.status === 200 && state.totalParts === 1 && start === 0;
+        if (res.status !== 206 && !okSingle) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`http_${res.status}`);
+        }
+        const resEtag = res.headers.get("etag");
+        if (state.etag && resEtag && state.etag !== resEtag) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error("etag_changed");
+        }
+        const clRaw = res.headers.get("content-length");
+        if (clRaw !== null && Number(clRaw) !== chunkLen) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`short_header_${clRaw}_${chunkLen}`);
+        }
+        if (!res.body) throw new Error("empty_body");
+
+        const body = this.d.fixedLength ? this.d.fixedLength(res.body, chunkLen) : res.body;
+        const mp = this.d.originals.resumeMultipartUpload!(state.r2Key, state.uploadId);
+        const uploaded = await mp.uploadPart(partNumber, body);
+        return { partNumber: uploaded.partNumber, etag: uploaded.etag, resEtag };
+    }
+
+    private bytesOfParts(state: StreamJobState): number {
+        let total = 0;
+        for (const p of state.parts) {
+            const start = (p.partNumber - 1) * state.partSize;
+            const end = Math.min(state.totalBytes - 1, start + state.partSize - 1);
+            if (end >= start) total += end - start + 1;
+        }
+        return Math.min(state.totalBytes, total);
+    }
+
     async tick(): Promise<void> {
         const state = await this.load();
         if (!state || state.phase === "done" || state.phase === "error" || state.phase === "cancelled") return;
@@ -234,59 +285,51 @@ export class StreamIngestCore {
             return;
         }
 
-        if (state.nextPart > state.totalParts) {
+        const have = new Set(state.parts.map((p) => p.partNumber));
+        const concurrency = Math.max(1, this.d.concurrency ?? STREAM_CONCURRENCY);
+        const batch: number[] = [];
+        for (let n = Math.max(1, state.nextPart); n <= state.totalParts && batch.length < concurrency; n++) {
+            if (!have.has(n)) batch.push(n);
+        }
+        if (batch.length === 0) {
+            state.parts.sort((a, b) => a.partNumber - b.partNumber);
             await this.finalize(state);
             return;
         }
 
-        const partNumber = state.nextPart;
-        const start = (partNumber - 1) * state.partSize;
-        const end = Math.min(state.totalBytes - 1, start + state.partSize - 1);
-        const chunkLen = end - start + 1;
-
-        try {
-            const fetched = await safeFetch(
-                state.directUrl,
-                {
-                    method: "GET",
-                    headers: { range: `bytes=${start}-${end}` },
-                    signal: AbortSignal.timeout(STREAM_FETCH_TIMEOUT_MS),
-                },
-                this.fetchImpl(),
-            );
-            if (!fetched) throw new Error("fetch_blocked");
-            const { res } = fetched;
-            const okSingle = res.status === 200 && state.totalParts === 1 && start === 0;
-            if (res.status !== 206 && !okSingle) {
-                await res.body?.cancel().catch(() => {});
-                throw new Error(`http_${res.status}`);
+        const settled = await Promise.allSettled(batch.map((n) => this.copyOnePart(state, n)));
+        let succeeded = 0;
+        let fatal = false;
+        let firstErr = "";
+        for (let i = 0; i < settled.length; i++) {
+            const r = settled[i]!;
+            const partNumber = batch[i]!;
+            if (r.status === "fulfilled") {
+                if (!have.has(r.value.partNumber)) {
+                    state.parts.push({ partNumber: r.value.partNumber, etag: r.value.etag });
+                    have.add(r.value.partNumber);
+                }
+                if (!state.etag && r.value.resEtag) state.etag = r.value.resEtag;
+                succeeded += 1;
+            } else {
+                const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+                console.error("[stream-ingest] part failed", state.sid, partNumber, msg);
+                if (!firstErr) firstErr = msg;
+                if (msg === "etag_changed" || msg === "fetch_blocked") fatal = true;
             }
-            const resEtag = res.headers.get("etag");
-            if (state.etag && resEtag && state.etag !== resEtag) {
-                await res.body?.cancel().catch(() => {});
-                throw new Error("etag_changed");
+        }
+
+        const now = this.d.now();
+        state.updatedAt = now;
+        if (succeeded > 0) {
+            state.parts.sort((a, b) => a.partNumber - b.partNumber);
+            while (state.nextPart <= state.totalParts && have.has(state.nextPart)) {
+                state.nextPart += 1;
             }
-            if (!state.etag && resEtag) state.etag = resEtag;
-
-            const clRaw = res.headers.get("content-length");
-            if (clRaw !== null && Number(clRaw) !== chunkLen) {
-                await res.body?.cancel().catch(() => {});
-                throw new Error(`short_header_${clRaw}_${chunkLen}`);
-            }
-            if (!res.body) throw new Error("empty_body");
-
-            const body = this.d.fixedLength ? this.d.fixedLength(res.body, chunkLen) : res.body;
-            const mp = this.d.originals.resumeMultipartUpload!(state.r2Key, state.uploadId);
-            const uploaded = await mp.uploadPart(partNumber, body);
-
-            const now = this.d.now();
-            state.parts.push({ partNumber: uploaded.partNumber, etag: uploaded.etag });
-            state.nextPart = partNumber + 1;
-            state.bytesDone = end + 1;
+            state.bytesDone = this.bytesOfParts(state);
             state.partAttempts = 0;
-            state.updatedAt = now;
 
-            const isLast = state.nextPart > state.totalParts;
+            const isLast = state.parts.length >= state.totalParts && state.nextPart > state.totalParts;
             if (isLast) state.phase = "storing";
             await this.save(state);
 
@@ -307,26 +350,23 @@ export class StreamIngestCore {
             } else {
                 await this.d.setAlarm(this.d.alarmGapMs ?? STREAM_ALARM_GAP_MS);
             }
-        } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            console.error("[stream-ingest] part failed", state.sid, partNumber, msg);
-            state.partAttempts += 1;
-            state.updatedAt = this.d.now();
-            const maxAttempts = this.d.maxPartAttempts ?? STREAM_MAX_PART_ATTEMPTS;
-            const fatal = msg === "etag_changed" || msg === "fetch_blocked";
-            if (fatal || state.partAttempts >= maxAttempts) {
-                await this.abortMultipart(state);
-                state.phase = "error";
-                state.errorCode = "error.studio.fetch_failed";
-                await this.save(state);
-                await this.failSession(state.sid, "error.studio.fetch_failed", state);
-                await this.d.storage.delete(STATE_KEY).catch(() => {});
-                return;
-            }
-            await this.save(state);
-            const retryMs = (this.d.retryBaseMs ?? STREAM_RETRY_BASE_MS) * Math.min(16, 2 ** (state.partAttempts - 1));
-            await this.d.setAlarm(retryMs);
+            return;
         }
+
+        state.partAttempts += 1;
+        const maxAttempts = this.d.maxPartAttempts ?? STREAM_MAX_PART_ATTEMPTS;
+        if (fatal || state.partAttempts >= maxAttempts) {
+            await this.abortMultipart(state);
+            state.phase = "error";
+            state.errorCode = "error.studio.fetch_failed";
+            await this.save(state);
+            await this.failSession(state.sid, "error.studio.fetch_failed", state);
+            await this.d.storage.delete(STATE_KEY).catch(() => {});
+            return;
+        }
+        await this.save(state);
+        const retryMs = (this.d.retryBaseMs ?? STREAM_RETRY_BASE_MS) * Math.min(16, 2 ** (state.partAttempts - 1));
+        await this.d.setAlarm(retryMs);
     }
 
     private async finalize(state: StreamJobState): Promise<void> {

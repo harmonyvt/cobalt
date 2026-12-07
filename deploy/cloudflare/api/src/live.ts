@@ -232,7 +232,7 @@ export type LiveHooks = {
 
 // What the merge consumes: the events reduced to the state they describe.
 export type StateEvent = (
-    | { t: "fetching"; waking: boolean }
+    | { t: "fetching"; waking: boolean; bytes?: number | null; total?: number | null; title?: string | null; duration?: number | null }
     | { t: "saving"; bytes: number | null; total: number | null; title?: string | null; duration?: number | null }
     | { t: "rendering"; framesDone: number | null; framesTotal: number | null; packing: boolean; title?: string | null; duration?: number | null }
     | { t: "done"; url: string; bytes: number | null; width: number | null; height: number | null; seconds: number | null }
@@ -244,7 +244,14 @@ export function stateEventOfSave(e: LiveSaveEvent): StateEvent {
     if (e.kind === "failed") return { t: "failed", code: e.code, phase: "saving" };
     if (e.kind === "saved") return { t: "saved", bytes: e.bytes, width: e.width, height: e.height, seconds: e.seconds };
     const p = e.progress;
-    if (p.step === "fetching") return { t: "fetching", waking: p.waking };
+    if (p.step === "fetching") {
+        // Large alarm-driven stream saves report byte progress while fetching: carry bytes/total so the Live Activity
+        // shows GB progress & percent and updates `changedAt` (preventing watchQuiet from ending multi-hour VOD saves).
+        if (p.engine === "stream") {
+            return { t: "fetching", waking: p.waking, bytes: p.bytes, total: p.total, title: e.title, duration: e.duration };
+        }
+        return { t: "fetching", waking: p.waking };
+    }
     return { t: "saving", bytes: p.bytes, total: p.total, title: e.title, duration: e.duration };
 }
 
@@ -310,6 +317,8 @@ export function nextState(prev: LiveState | null, ev: StateEvent, now: number): 
     switch (ev.t) {
         case "fetching":
             out.waking = ev.waking;
+            setNum(out, "bytes", ev.bytes);
+            setNum(out, "total", ev.total);
             break;
         case "saving":
             setNum(out, "bytes", ev.bytes);
