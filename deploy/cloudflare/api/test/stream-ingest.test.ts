@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import { createFakeD1 } from "../../test-support/d1-sqlite";
 import { dueTitles } from "../src/ai-titles";
 import { hashKey } from "../src/keys";
-import { handleInternalLiveRoute, LiveService, type LiveSaveEvent } from "../src/live";
+import { jobOfSave } from "../src/job-live";
+import {
+    handleInternalLiveRoute,
+    LIVE_QUIET_END_MS,
+    LiveService,
+    nextState,
+    stateEventOfSave,
+    type LiveSaveEvent,
+} from "../src/live";
 import { posterBacklog, POSTER_NEVER } from "../src/poster";
 import {
     extractNympheliaCatalog,
@@ -220,6 +228,7 @@ describe("StreamIngestCore alarm loop + Live Activities", () => {
                 },
             },
             partBytes: 1000, // 3 parts: 0..999, 1000..1999, 2000..2499
+            concurrency: 1,
             livePushMs: 1000,
             retryBaseMs: 500,
         });
@@ -349,6 +358,130 @@ describe("StreamIngestCore alarm loop + Live Activities", () => {
         const row = await db.prepare("SELECT status, error_code FROM studio_sessions WHERE id = ?1").bind(sid).first<any>();
         expect(row).toEqual({ status: "error", error_code: "error.studio.cancelled" });
         expect(liveEvents[liveEvents.length - 1]).toEqual({ kind: "failed", code: "error.studio.cancelled" });
+    });
+
+    it("copies 3 parts in parallel per tick, preserves succeeded parts when one fails, and keeps Live Activity alive past 10 minutes", async () => {
+        const db = createFakeD1();
+        const storage = new MemoryKV();
+        const originals = new MemoryOriginals();
+        const payload = fakeMp4Bytes(4500); // 5 parts at 1000 B
+        const sid = "ParallelSid1234567890A";
+        let clock = NOW;
+
+        await db
+            .prepare(
+                `INSERT INTO studio_sessions (id, key_id, link, service, title, status, bytes, created_at, expires_at, engine)
+                 VALUES (?1, 'k1', 'https://vods.nymphelia.co/vod/par', 'nymphelia', 'Long VOD', 'saving', ?2, ?3, ?4, 'stream')`,
+            )
+            .bind(sid, payload.length, clock, clock + 86_400_000)
+            .run();
+
+        let failPart2 = true;
+        const fakeFetch: typeof fetch = async (_input, init) => {
+            const range = new Headers(init?.headers).get("range") ?? "";
+            const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+            const start = Number(m[1]);
+            const end = Number(m[2]);
+            if (start === 1000 && failPart2) {
+                failPart2 = false;
+                return new Response("throttled", { status: 503 });
+            }
+            const slice = payload.subarray(start, end + 1);
+            return new Response(slice, {
+                status: 206,
+                headers: {
+                    "content-type": "video/mp4",
+                    "content-length": String(slice.byteLength),
+                    "content-range": `bytes ${start}-${end}/${payload.length}`,
+                },
+            });
+        };
+
+        const core = new StreamIngestCore({
+            storage,
+            db,
+            originals,
+            now: () => clock,
+            fetch: fakeFetch,
+            setAlarm: async () => {},
+            partBytes: 1000,
+            concurrency: 3,
+        });
+        await core.start({
+            sid,
+            keyId: "k1",
+            service: "nymphelia",
+            pageUrl: "https://vods.nymphelia.co/vod/par",
+            directUrl: "https://archive.org/download/par.mp4",
+            contentType: "video/mp4",
+            ext: "mp4",
+            bytes: payload.length,
+            etag: null,
+            title: "Long VOD",
+            thumbnailUrl: null,
+            durationSeconds: 120,
+            wantsPublic: false,
+        });
+
+        // Tick 1: parts 1 & 3 succeed, part 2 fails -> nextPart stays 2, bytesDone = 2000
+        await core.tick();
+        const mid = (await core.status(sid, 0)).body as Record<string, unknown>;
+        expect(mid.parts_done).toBe(2);
+        expect(mid.step_bytes).toBe(2000);
+
+        // Tick 2: parts 2, 4, 5 all succeed in one parallel batch -> finalized cleanly
+        await core.tick();
+        expect(originals.objects.get(`originals/${sid}.mp4`)?.bytes).toEqual(payload);
+
+        // Verify live.ts carries stream bytes/total on fetching -> jobOfSave shows GB/% & watchQuiet stays alive past 10 min
+        const ev = stateEventOfSave({
+            kind: "progress",
+            progress: { step: "fetching", bytes: 1_400_000_000, total: 22_744_562_186, waking: false, engine: "stream" },
+            title: "Long VOD",
+            duration: 23978,
+        });
+        const s1 = nextState(null, ev, clock);
+        expect(s1.bytes).toBe(1_400_000_000);
+        expect(s1.total).toBe(22_744_562_186);
+        const job = jobOfSave({ run: "r1", input: "link", service: "nymphelia", ref: "vod", origin: "share" }, s1);
+        expect(job.state.detail).toBe("1.4 GB of 22.7 GB");
+        expect(job.state.compact).toBe("6%");
+
+        // LiveService watchQuiet stays alive across >10 min when bytes advance every 5 min
+        const liveKv = new MemoryKV();
+        const delivered: string[] = [];
+        const fakeApns = {
+            via: "worker" as const,
+            deliver: async (_tok: string, _env: unknown, push: { event: string }) => {
+                delivered.push(push.event);
+                return { kind: "sent" as const, env: "production" as const };
+            },
+        };
+        const live = new LiveService({ storage: liveKv, db, now: () => clock, apns: fakeApns as any });
+        const runId = "0b5f2c3e-6c1a-4f5e-9a57-1d0e6c9f2a11";
+        await live.putRun(
+            "k1",
+            runId,
+            JSON.stringify({
+                environment: "production",
+                session: sid,
+                updateToken: "a".repeat(64),
+                attributes: { run: runId, input: "link", service: "nymphelia", ref: "vod", origin: "share" },
+                state: { stage: "fetching", rail: 0, since: Math.floor(clock / 1000), waking: false, packing: false },
+            }),
+            { trusted: true },
+        );
+        // Advance 6 min, report progress -> resets changedAt
+        clock += 6 * 60 * 1000;
+        await live.onSave(sid, {
+            kind: "progress",
+            progress: { step: "fetching", bytes: 500_000_000, total: 22_744_562_186, waking: false, engine: "stream" },
+        });
+        // Advance another 6 min (12 min total > LIVE_QUIET_END_MS) -> must NOT end as lost!
+        clock += 6 * 60 * 1000;
+        await live.watchQuiet(clock);
+        expect(delivered).not.toContain("end");
+        expect(LIVE_QUIET_END_MS).toBe(10 * 60 * 1000);
     });
 });
 
