@@ -17,6 +17,7 @@
 
 import { raceCeiling } from "./ceiling";
 import { randomBase62 } from "./ids";
+import { MAX_FETCH_BYTES } from "./stream-resolve";
 import { MEDIA_NAME_LENGTH, type KV, type MediaBucket } from "./webp";
 import type { PublishBucket } from "./publish";
 import type { OriginalsBucket } from "./studio";
@@ -62,7 +63,8 @@ const ELIGIBLE_SQL =
     "(content_type LIKE 'video/%' OR content_type = 'image/gif' OR content_type IN ('image/jpeg', 'image/png') OR (content_type = 'image/webp' AND source NOT IN ('webp', 'studio')))";
 
 // Originals still without a poster and not tried since ?1 (the cooldown): what a kick queues.
-const BACKLOG_WHERE = `deleted_at IS NULL AND bucket = 'originals' AND poster IS NULL AND (poster_at IS NULL OR poster_at < ?1) AND ${ELIGIBLE_SQL}`;
+// Files above MAX_FETCH_BYTES (200 MB) exceed the helper container's cap and are skipped permanently.
+const BACKLOG_WHERE = `deleted_at IS NULL AND bucket = 'originals' AND poster IS NULL AND (poster_at IS NULL OR poster_at < ?1) AND COALESCE(bytes, 0) <= ${MAX_FETCH_BYTES} AND ${ELIGIBLE_SQL}`;
 
 // How many posters are still to be made (GET /queue).
 export async function posterBacklog(db: D1Database, now: number): Promise<number> {
@@ -263,12 +265,15 @@ export class PosterService {
         const attempts = rec.attempts + 1;
         try {
             const row = await this.d.db
-                .prepare("SELECT id, bucket, r2_key, source, content_type, poster, deleted_at FROM media_items WHERE id = ?1")
+                .prepare("SELECT id, bucket, r2_key, source, content_type, poster, deleted_at, bytes FROM media_items WHERE id = ?1")
                 .bind(itemId)
-                .first<ItemRow>();
+                .first<ItemRow & { bytes?: number | null }>();
             // deleted, done meanwhile, or not something with a frame: nothing to do
             if (!row || row.deleted_at !== null || row.poster || row.bucket !== "originals" || !posterEligible(row)) {
                 return await this.drop(itemId);
+            }
+            if ((row.bytes ?? 0) > MAX_FETCH_BYTES) {
+                return await this.giveUp(itemId, "too large for helper", true);
             }
             // counted now: a job that takes the Durable Object down still ends after MAX attempts
             await this.d.storage.put(POSTER_PREFIX + itemId, { ...rec, attempts, at: this.d.now() } satisfies PosterJob);

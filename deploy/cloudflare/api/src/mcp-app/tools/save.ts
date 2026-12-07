@@ -11,7 +11,7 @@ const Input = z.object({
         .min(1)
         .max(4096)
         .refine((u) => /^https?:\/\/\S+$/i.test(u.trim()), "must be one http(s) link"),
-    engine: z.enum(["auto", "cobalt", "ytdlp"]).default("auto"),
+    engine: z.enum(["auto", "cobalt", "ytdlp", "stream"]).default("auto"),
     // a gallery: "all", "first-video", or picker indices (default: its first video). Not with engine ytdlp
     items: z.union([z.literal("all"), z.literal("first-video"), z.array(z.number().int().min(0)).min(1).max(20)]).optional(),
     // also give it a public link (default: private)
@@ -28,7 +28,7 @@ export const saveLink: AppTool<z.infer<typeof Input>> = {
     name: "save_link",
     title: "Save a link",
     description:
-        "Save a video, picture or gallery from a web link (TikTok, X, YouTube, Instagram, a direct file...) into the capystore library. engine auto tries cobalt first and yt-dlp when that fails. items picks files of a gallery, public also gives it a public link, title sets a custom title, wait is how many seconds to wait (up to 60).",
+        "Save a video, picture or gallery from a web link (TikTok, X, YouTube, Instagram, VOD archives like vods.nymphelia.co, a direct file...) into the capystore library. engine auto routes large VOD/Range links to the stream engine (up to 50 GiB) and otherwise tries cobalt then yt-dlp. items picks files of a gallery, public also gives it a public link (<=5 GiB), title sets a custom title, wait is how many seconds to wait (up to 60).",
     input: Input,
     output: SaveOut,
     readOnly: false,

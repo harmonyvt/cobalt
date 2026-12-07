@@ -25,6 +25,11 @@ import {
 } from "./studio";
 import { sessionItem } from "./visibility";
 
+export type StreamRouter = {
+    status(sid: string, waitSeconds: number): Promise<Response>;
+    cancel(sid: string, keyId: string): Promise<Response>;
+};
+
 export type EdgeDeps = {
     now: () => number;
     sleep: (ms: number) => Promise<void>;
@@ -42,6 +47,10 @@ export type EdgeDeps = {
     // How Anthropic requests leave (src/model-fetch.ts: the ModelRelay); undefined = the global fetch.
     modelFetch?: import("./model-fetch").ModelFetch;
     waitUntil?: (p: Promise<unknown>) => void;
+    // Large-file alarm-driven StreamIngest DO router (never wakes CobaltContainer).
+    stream?: StreamRouter;
+    // Outbound fetch override for stream resolver tests.
+    streamFetch?: typeof fetch;
 };
 
 // The one "main" Container Durable Object (a stub in production).
@@ -104,6 +113,16 @@ export async function studioStatus(
     }
 
     if (row.status === "saving") {
+        // Large-file stream saves live in their own StreamIngest DO: poll it directly without waking CobaltContainer.
+        if (row.engine === "stream" && deps.stream) {
+            try {
+                const res = await deps.stream.status(sid, waitSeconds);
+                if (res.status < 500) return res;
+            } catch {
+                // fall back to the D1 row below
+            }
+            return jsonResponse({ status: 200, body: sessionBody(row, [], { step: "fetching", bytes: null, total: row.bytes ?? null, waking: false, engine: "stream" }, await sessionItem(db, row.r2_key)) });
+        }
         // The DO advances the save (start the helper fetch, poll it, copy the
         // video into R2) for up to `wait` seconds and answers with the session,
         // shaped exactly like the answer below. This is the only thing that
@@ -196,11 +215,15 @@ export async function studioSource(
                 if (remaining <= 0) break;
                 const started = deps.now();
                 try {
-                    await wait.container.fetch(
-                        new Request(
-                            `https://do.internal/studio/${sid}/advance?wait=${Math.min(25, Math.ceil(remaining / 1000))}`,
-                        ),
-                    );
+                    if (found.row.engine === "stream" && deps.stream) {
+                        await deps.stream.status(sid, Math.min(25, Math.ceil(remaining / 1000)));
+                    } else {
+                        await wait.container.fetch(
+                            new Request(
+                                `https://do.internal/studio/${sid}/advance?wait=${Math.min(25, Math.ceil(remaining / 1000))}`,
+                            ),
+                        );
+                    }
                 } catch {
                     // the row decides below; a DO that is down just costs the pause
                 }

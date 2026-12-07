@@ -1330,6 +1330,66 @@ export class LiveService implements LiveHooks {
 // ---- routing (inside the Durable Object) ------------------------------------------
 
 export const isLiveRoute = (pathname: string) => pathname === "/live" || pathname.startsWith("/live/");
+export const isInternalLiveRoute = (pathname: string) => pathname.startsWith("/live/internal/");
+
+// Internal hooks called by the Worker (stream save start) and StreamIngest DO (progress/done/fail).
+// Guarded by the internal COBALT_API_KEY and handled before waking the container.
+export async function handleInternalLiveRoute(
+    service: LiveService,
+    request: Request,
+    internalKey: string,
+): Promise<Response> {
+    if (!internalKey || request.headers.get("x-internal-key") !== internalKey) {
+        return new Response(null, { status: 403 });
+    }
+    if (request.method !== "POST") return new Response(null, { status: 405 });
+    let body: Record<string, unknown>;
+    try {
+        const parsed: unknown = await request.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return toResponse(badRequest());
+        body = parsed as Record<string, unknown>;
+    } catch {
+        return toResponse(badRequest());
+    }
+    const p = new URL(request.url).pathname;
+    if (p === "/live/internal/save") {
+        const sid = typeof body.sid === "string" ? body.sid : "";
+        const ev = body.event as LiveSaveEvent | undefined;
+        if (!STUDIO_SID_REGEX.test(sid) || !ev || typeof ev !== "object") return toResponse(badRequest());
+        await service.onSave(sid, ev);
+        return toResponse({ status: 200, body: { status: "success" } });
+    }
+    if (p === "/live/internal/start-share") {
+        const keyId = typeof body.keyId === "string" ? body.keyId : "";
+        const sid = typeof body.sid === "string" ? body.sid : "";
+        if (!keyId || !STUDIO_SID_REGEX.test(sid)) return toResponse(badRequest());
+        await service.startShare(keyId, sid, body.live, body.awaitsMake === true);
+        return toResponse({ status: 200, body: { status: "success" } });
+    }
+    if (p === "/live/internal/start-agent") {
+        const sid = typeof body.sid === "string" ? body.sid : "";
+        const opts = body.opts as { kind?: unknown; job?: string | null; service?: unknown; ref?: unknown; title?: string | null; browser?: boolean } | undefined;
+        if (
+            !STUDIO_SID_REGEX.test(sid) ||
+            !opts ||
+            (opts.kind !== "save" && opts.kind !== "make") ||
+            typeof opts.service !== "string" ||
+            typeof opts.ref !== "string"
+        ) {
+            return toResponse(badRequest());
+        }
+        await service.startAgent(sid, {
+            kind: opts.kind,
+            job: opts.job ?? null,
+            service: opts.service,
+            ref: opts.ref,
+            title: opts.title ?? null,
+            ...(opts.browser ? { browser: true } : {}),
+        });
+        return toResponse({ status: 200, body: { status: "success" } });
+    }
+    return new Response(null, { status: 404 });
+}
 
 const toResponse = (r: LiveReply) =>
     r.body === null

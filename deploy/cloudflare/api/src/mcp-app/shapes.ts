@@ -269,7 +269,7 @@ export const SaveOut = z.looseObject({
     job: z.string().nullable(),
     url: z.string(),
     // the engine the caller picked, so a retry keeps it
-    engine: z.enum(["auto", "cobalt", "ytdlp"]).nullable(),
+    engine: z.enum(["auto", "cobalt", "ytdlp", "stream"]).nullable(),
     error: z.string().nullable(),
     post: PostSummary.nullable(),
     // the share page of the saved post, when it is public

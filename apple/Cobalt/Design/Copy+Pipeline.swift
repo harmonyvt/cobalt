@@ -10,11 +10,12 @@ extension Copy {
     enum Save {
         // MARK: the downloaders
 
-        /// "cobalt" / "yt-dlp".
+        /// "cobalt" / "yt-dlp" / "stream".
         static func engine(_ engine: SaveEngine) -> String {
             switch engine {
             case .cobalt: return "cobalt"
             case .ytdlp: return "yt-dlp"
+            case .stream: return "stream"
             }
         }
 

@@ -162,6 +162,8 @@ export type SessionRow = {
     // the JSON [{i, type, status: "ready" | "error", code}]; absent on rows seeded without them
     item_count?: number | null;
     items?: string | null;
+    // migration 0048: 'stream' when owned by the StreamIngest Durable Object instead of CobaltContainer
+    engine?: string | null;
 };
 
 export type PublicState = "pending" | "ready" | "failed";
@@ -239,7 +241,7 @@ export type SaveProgress = {
     itemsTotal?: number | null;
     // section 49 / 2.1 of the transparency spec: which downloader runs this save, which one it is waiting to start
     // (only while `waking`), and the engine and code of the failure that made the save switch (both null = no switch)
-    engine?: SaveEngine;
+    engine?: SaveEngine | "stream";
     wakingEngine?: SaveEngine | null;
     fallbackFrom?: SaveEngine | null;
     fallbackCode?: string | null;
