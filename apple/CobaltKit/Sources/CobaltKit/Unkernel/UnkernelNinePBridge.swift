@@ -499,9 +499,9 @@ public actor UnkernelNinePBridge {
         guard !isDir.boolValue else {
             throw UnkernelNinePError.isDirectory(virtualPath)
         }
-        let handle = try FileHandle(forUpdating: url)
-        defer { try? handle.close() }
-        try handle.truncate(atOffset: size)
+        let handle = try openForUpdatingAllowingOwnerReadOnly(at: url)
+        defer { handle.closeAndRestorePermissions() }
+        try handle.fileHandle.truncate(atOffset: size)
         return try statFile(at: url, virtualPath: virtualPath)
     }
 
@@ -522,9 +522,9 @@ public actor UnkernelNinePBridge {
         }
         if let size {
             guard !isDir.boolValue else { throw UnkernelNinePError.isDirectory(virtualPath) }
-            let handle = try FileHandle(forUpdating: url)
-            defer { try? handle.close() }
-            try handle.truncate(atOffset: size)
+            let handle = try openForUpdatingAllowingOwnerReadOnly(at: url)
+            defer { handle.closeAndRestorePermissions() }
+            try handle.fileHandle.truncate(atOffset: size)
         }
         var attrs: [FileAttributeKey: Any] = [:]
         if let mode {
@@ -576,6 +576,33 @@ public actor UnkernelNinePBridge {
             try fm.removeItem(at: toURL)
         }
         try fm.moveItem(at: fromURL, to: toURL)
+    }
+
+    public func link(mount: UnkernelMount = .io, from existingVirtualPath: String, to newVirtualPath: String) throws {
+        MainThreadGuard.assertOffMain()
+        try requireWritable(mount, virtualPath: newVirtualPath)
+        let fromURL = try resolveJailedURL(mount: mount, for: existingVirtualPath)
+        let toURL = try resolveJailedURL(mount: mount, for: newVirtualPath)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: fromURL.path, isDirectory: &isDir) else {
+            throw UnkernelNinePError.notFound(existingVirtualPath)
+        }
+        guard !isDir.boolValue else {
+            throw UnkernelNinePError.isDirectory(existingVirtualPath)
+        }
+        if fm.fileExists(atPath: toURL.path) {
+            throw UnkernelNinePError.exists(newVirtualPath)
+        }
+        let parent = toURL.deletingLastPathComponent()
+        var parentIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: parent.path, isDirectory: &parentIsDir) else {
+            throw UnkernelNinePError.notFound(newVirtualPath)
+        }
+        guard parentIsDir.boolValue else {
+            throw UnkernelNinePError.notDirectory(newVirtualPath)
+        }
+        try fm.linkItem(at: fromURL, to: toURL)
     }
 
     /// Streams a byte range from a file using FileHandle seek + read (zero whole-file load).
@@ -647,17 +674,63 @@ public actor UnkernelNinePBridge {
             }
         }
 
-        let handle = try FileHandle(forUpdating: url)
-        defer { try? handle.close() }
+        let handle = try openForUpdatingAllowingOwnerReadOnly(at: url)
+        defer { handle.closeAndRestorePermissions() }
         if truncate {
-            try handle.truncate(atOffset: 0)
+            try handle.fileHandle.truncate(atOffset: 0)
         }
-        try handle.seek(toOffset: offset)
+        try handle.fileHandle.seek(toOffset: offset)
         if !data.isEmpty {
-            try handle.write(contentsOf: data)
+            try handle.fileHandle.write(contentsOf: data)
         }
-        let endOffset = try handle.seekToEnd()
+        let endOffset = try handle.fileHandle.seekToEnd()
         return UnkernelNinePWriteResponse(written: data.count, size: Int64(endOffset))
+    }
+
+    private struct ScopedWritableHandle {
+        let fileHandle: FileHandle
+        let url: URL
+        let restorePermissions: Int?
+
+        func closeAndRestorePermissions() {
+            try? fileHandle.close()
+            if let restorePermissions {
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: restorePermissions)],
+                    ofItemAtPath: url.path
+                )
+            }
+        }
+    }
+
+    /// Opens `url` for updating even when a guest created it with read-only permissions (e.g. POSIX
+    /// `open(path, O_CREAT | O_WRONLY, 0o400)` used by `fx`'s content-addressed `BlobStore`), restoring
+    /// the original mode bits once the write/truncate finishes.
+    private func openForUpdatingAllowingOwnerReadOnly(at url: URL) throws -> ScopedWritableHandle {
+        var st = Darwin.stat()
+        var restorePerms: Int?
+        if Darwin.lstat(url.path, &st) == 0 {
+            let perms = Int(st.st_mode & 0o777)
+            if (perms & 0o200) == 0 {
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: perms | 0o200)],
+                    ofItemAtPath: url.path
+                )
+                restorePerms = perms
+            }
+        }
+        do {
+            let fh = try FileHandle(forUpdating: url)
+            return ScopedWritableHandle(fileHandle: fh, url: url, restorePermissions: restorePerms)
+        } catch {
+            if let restorePerms {
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: restorePerms)],
+                    ofItemAtPath: url.path
+                )
+            }
+            throw error
+        }
     }
 
     /// Streams file in 256 KiB chunks through CryptoKit SHA-256 directly on the host FileHandle.

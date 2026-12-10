@@ -103,6 +103,61 @@ public enum OpenAIJSONSchemaConverter {
         }
     }
 
+    /// Converts OpenAI tool definitions into compact `Transcript.ToolDefinition` values with verbose
+    /// property descriptions stripped and top-level descriptions shortened, preserving exact parameter
+    /// names, types, enums, and required constraints for tight on-device context budgets (e.g. 4,096 tokens).
+    public static func makeCompactToolDefinitions(from tools: [OpenAITool]) throws -> [Transcript.ToolDefinition] {
+        try tools.map { tool in
+            let strippedParams = tool.function.parameters.map(stripDescriptions)
+            let shortDesc = compactToolDescription(tool.function.description)
+            let schema = try makeGenerationSchema(
+                name: tool.function.name,
+                description: nil,
+                parameters: strippedParams
+            )
+            return Transcript.ToolDefinition(
+                name: tool.function.name,
+                description: shortDesc,
+                parameters: schema
+            )
+        }
+    }
+
+    private static func compactToolDescription(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let singleLine = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        if singleLine.count <= 80 {
+            return singleLine
+        }
+        return String(singleLine.prefix(77)) + "..."
+    }
+
+    private static func stripDescriptions(from dict: [String: OpenAIJSONValue]) -> [String: OpenAIJSONValue] {
+        var out: [String: OpenAIJSONValue] = [:]
+        out.reserveCapacity(dict.count)
+        for (key, value) in dict {
+            if key == "description" || key == "title" || key == "examples" || key == "$comment" {
+                continue
+            }
+            out[key] = stripDescriptionsValue(value)
+        }
+        return out
+    }
+
+    private static func stripDescriptionsValue(_ value: OpenAIJSONValue) -> OpenAIJSONValue {
+        switch value {
+        case let .object(obj):
+            return .object(stripDescriptions(from: obj))
+        case let .array(arr):
+            return .array(arr.map(stripDescriptionsValue))
+        default:
+            return value
+        }
+    }
+
     // MARK: Internal Schema Translation
 
     private struct UniqueNameAllocator {
@@ -389,6 +444,7 @@ public enum OpenAITranscriptBuilder {
     /// Result of translating OpenAI messages into a budget-guarded `FoundationModels.Transcript`.
     public struct BuildResult: Sendable {
         public let transcript: Transcript
+        public let toolDefinitions: [Transcript.ToolDefinition]
         public let estimatedInputTokens: Int
         public let trimmedEntryCount: Int
     }
@@ -505,12 +561,15 @@ public enum OpenAITranscriptBuilder {
     }
 
     /// Builds a `Transcript` guaranteed to fit within `contextSize - reserveResponseTokens`.
-    /// Trims oldest middle tool outputs first, then oldest middle conversation turns, while preserving
-    /// instructions and the most recent user prompt / active tool turn. Throws
-    /// `UnkernelLLMError.contextLengthExceeded` if the minimal transcript still exceeds the budget.
+    /// Trims oldest middle tool outputs first, then oldest middle conversation turns, then compacts
+    /// verbose tool schemas / lower-priority tools / oversized system instructions when needed for tight
+    /// on-device budgets (such as 4,096-token iPhones running `fx` v0.0.20), while preserving the most recent
+    /// user prompt / active tool turn. Throws `UnkernelLLMError.contextLengthExceeded` if the minimal
+    /// prompt still exceeds the budget.
     public static func buildBudgetGuardedTranscript(
         messages: [OpenAIMessage],
         toolDefinitions: [Transcript.ToolDefinition],
+        rawTools: [OpenAITool]? = nil,
         contextSize: Int,
         reserveResponseTokens: Int,
         generationOptions: GenerationOptions = GenerationOptions(),
@@ -521,9 +580,16 @@ public enum OpenAITranscriptBuilder {
             toolDefinitions: toolDefinitions,
             generationOptions: generationOptions
         )
+        var activeTools = toolDefinitions
+
         guard contextSize > 0 else {
             let count = await measureTokens(initialEntries, counter: tokenCounter)
-            return BuildResult(transcript: Transcript(entries: initialEntries), estimatedInputTokens: count, trimmedEntryCount: 0)
+            return BuildResult(
+                transcript: Transcript(entries: initialEntries),
+                toolDefinitions: activeTools,
+                estimatedInputTokens: count,
+                trimmedEntryCount: 0
+            )
         }
 
         let effectiveReserve = min(max(64, reserveResponseTokens), max(64, contextSize / 2))
@@ -533,7 +599,12 @@ public enum OpenAITranscriptBuilder {
         var trimmed = 0
         var currentTokens = await measureTokens(entries, counter: tokenCounter)
         if currentTokens <= maxInputTokens {
-            return BuildResult(transcript: Transcript(entries: entries), estimatedInputTokens: currentTokens, trimmedEntryCount: 0)
+            return BuildResult(
+                transcript: Transcript(entries: entries),
+                toolDefinitions: activeTools,
+                estimatedInputTokens: currentTokens,
+                trimmedEntryCount: 0
+            )
         }
 
         let protectedStart = hasLeadingInstructions(entries) ? 1 : 0
@@ -558,6 +629,7 @@ public enum OpenAITranscriptBuilder {
                         if currentTokens <= maxInputTokens {
                             return BuildResult(
                                 transcript: Transcript(entries: entries),
+                                toolDefinitions: activeTools,
                                 estimatedInputTokens: currentTokens,
                                 trimmedEntryCount: trimmed
                             )
@@ -580,6 +652,81 @@ public enum OpenAITranscriptBuilder {
             currentTokens = await measureTokens(entries, counter: tokenCounter)
         }
 
+        // Phase 3a: compact verbose tool schemas (preserving tool names, types, enums, and required params)
+        if currentTokens > maxInputTokens,
+           hasLeadingInstructions(entries),
+           let rawTools,
+           !rawTools.isEmpty,
+           let compacted = try? OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: rawTools)
+        {
+            activeTools = compacted
+            updateLeadingInstructions(&entries, toolDefinitions: activeTools)
+            trimmed += 1
+            currentTokens = await measureTokens(entries, counter: tokenCounter)
+        }
+
+        // Phase 3b: shed lower-priority auxiliary tools first (keeping core workspace tools longest)
+        if currentTokens > maxInputTokens, hasLeadingInstructions(entries), !activeTools.isEmpty {
+            while currentTokens > maxInputTokens, !activeTools.isEmpty {
+                let dropIdx = lowestPriorityToolIndex(in: activeTools)
+                activeTools.remove(at: dropIdx)
+                updateLeadingInstructions(&entries, toolDefinitions: activeTools)
+                trimmed += 1
+                currentTokens = await measureTokens(entries, counter: tokenCounter)
+            }
+        }
+
+        // Phase 3c: compact oversized system instructions (e.g. `fx`'s 12 KB prompt on a 4,096-token iPhone)
+        // while keeping the user prompt and trailing active turn completely untouched.
+        if currentTokens > maxInputTokens,
+           case let .instructions(inst) = entries.first
+        {
+            let fullText = extractText(from: inst.segments)
+            if !fullText.isEmpty {
+                let nonInstructionEntries = Array(entries.dropFirst())
+                let baseTokens = await measureTokens(nonInstructionEntries, counter: tokenCounter)
+                let remainingTokenBudget = maxInputTokens - baseTokens - 24
+                if remainingTokenBudget >= 48 {
+                    var targetChars = min(fullText.count, max(120, Int(Double(remainingTokenBudget) * 3.0)))
+                    var attempts = 0
+                    while currentTokens > maxInputTokens, targetChars >= 80, attempts < 6 {
+                        let shortened = compactSystemInstructions(fullText, maxChars: targetChars)
+                        entries[0] = .instructions(
+                            Transcript.Instructions(
+                                segments: [.text(Transcript.TextSegment(content: shortened))],
+                                toolDefinitions: activeTools
+                            )
+                        )
+                        trimmed += 1
+                        currentTokens = await measureTokens(entries, counter: tokenCounter)
+                        if currentTokens <= maxInputTokens {
+                            break
+                        }
+                        let ratio = Double(max(48, maxInputTokens - baseTokens - 16)) / Double(max(1, currentTokens - baseTokens))
+                        let nextChars = Int(Double(targetChars) * max(0.35, min(0.8, ratio * 0.9)))
+                        if nextChars >= targetChars {
+                            targetChars = max(0, targetChars - 160)
+                        } else {
+                            targetChars = nextChars
+                        }
+                        attempts += 1
+                    }
+                }
+
+                // Last-resort fallback: if even minimal system instructions exceed the remaining window,
+                // drop the leading instructions entry when no tools remain so the user prompt can still fit.
+                if currentTokens > maxInputTokens, activeTools.isEmpty {
+                    let withoutInstructions = Array(entries.dropFirst())
+                    let withoutTokens = await measureTokens(withoutInstructions, counter: tokenCounter)
+                    if withoutTokens <= maxInputTokens {
+                        entries = withoutInstructions
+                        trimmed += 1
+                        currentTokens = withoutTokens
+                    }
+                }
+            }
+        }
+
         if currentTokens > maxInputTokens {
             throw UnkernelLLMError.contextLengthExceeded(
                 tokenCount: currentTokens,
@@ -590,9 +737,68 @@ public enum OpenAITranscriptBuilder {
 
         return BuildResult(
             transcript: Transcript(entries: entries),
+            toolDefinitions: activeTools,
             estimatedInputTokens: currentTokens,
             trimmedEntryCount: trimmed
         )
+    }
+
+    private static func updateLeadingInstructions(
+        _ entries: inout [Transcript.Entry],
+        toolDefinitions: [Transcript.ToolDefinition]
+    ) {
+        guard case let .instructions(existing) = entries.first else { return }
+        entries[0] = .instructions(
+            Transcript.Instructions(
+                segments: existing.segments,
+                toolDefinitions: toolDefinitions
+            )
+        )
+    }
+
+    /// Selects the lowest-priority tool to drop first when compacting for tight context windows.
+    /// Auxiliary / heavy meta-tools (`subagent`, `toolbox`, `ask_user_question`, `read_tool_result`, `web_fetch`)
+    /// are dropped before core local workspace tools (`shell`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`).
+    private static func lowestPriorityToolIndex(in tools: [Transcript.ToolDefinition]) -> Int {
+        func priority(for name: String) -> Int {
+            switch name.lowercased() {
+            case "shell", "bash", "run_shell": return 100
+            case "read_file", "read": return 90
+            case "write_file", "write": return 80
+            case "edit_file", "edit": return 75
+            case "glob_files", "find", "list_files": return 70
+            case "grep_files", "grep": return 65
+            case "web_fetch", "web_search": return 25
+            case "read_tool_result": return 20
+            case "ask_user_question": return 15
+            case "toolbox": return 10
+            case "subagent": return 5
+            default: return 40
+            }
+        }
+        var bestIdx = tools.count - 1
+        var lowestScore = Int.max
+        for (idx, tool) in tools.enumerated() {
+            let score = priority(for: tool.name)
+            if score < lowestScore {
+                lowestScore = score
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private static func compactSystemInstructions(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars, maxChars > 40 else { return text }
+        let suffix = "\n[system instructions shortened for on-device context window]"
+        let keepChars = max(32, maxChars - suffix.count)
+        let prefix = String(text.prefix(keepChars))
+        if let lastNewline = prefix.lastIndex(of: "\n"),
+           prefix.distance(from: prefix.startIndex, to: lastNewline) > keepChars / 2
+        {
+            return String(prefix[..<lastNewline]) + suffix
+        }
+        return prefix + suffix
     }
 
     /// Deterministic fallback token estimator (safe off-main, no model XPC needed).
@@ -849,9 +1055,14 @@ public enum FoundationModelsChannelEventDecoder {
 @available(iOS 27.0, macOS 27.0, *)
 public actor FoundationModelsBackend: UnkernelAppleModelBackend {
     private let model: SystemLanguageModel
+    private let contextSizeOverride: Int?
 
-    public init(model: SystemLanguageModel = .default) {
+    public init(
+        model: SystemLanguageModel = .default,
+        contextSizeOverride: Int? = nil
+    ) {
         self.model = model
+        self.contextSizeOverride = contextSizeOverride
     }
 
     public func status() async -> UnkernelAppleModelStatus {
@@ -879,11 +1090,17 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
         }
 
         let caps = model.capabilities
+        let effectiveContextSize: Int
+        if let override = contextSizeOverride, override > 0 {
+            effectiveContextSize = min(override, model.contextSize > 0 ? model.contextSize : override)
+        } else {
+            effectiveContextSize = model.contextSize
+        }
         return UnkernelAppleModelStatus(
             available: available,
             reason: reason,
             variantName: model.variant.displayName,
-            contextSize: model.contextSize,
+            contextSize: effectiveContextSize,
             supportsToolCalling: caps.contains(.toolCalling),
             supportsVision: caps.contains(.vision)
         )
@@ -984,10 +1201,12 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
             // 4. Build budget-guarded Transcript using model.tokenCount(for:) with deterministic fallback
             let modelRef = self.model
             let contextSize = max(0, currentStatus.contextSize)
-            let reserveTokens = min(request.effectiveMaxTokens ?? 512, max(256, contextSize / 4))
+            let defaultReserve = contextSize >= 8192 ? 2048 : 1024
+            let reserveTokens = min(request.effectiveMaxTokens ?? defaultReserve, max(512, contextSize / 4))
             let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
                 messages: request.messages,
                 toolDefinitions: toolDefs,
+                rawTools: filteredTools,
                 contextSize: contextSize,
                 reserveResponseTokens: reserveTokens,
                 generationOptions: generationOptions,
@@ -1003,13 +1222,21 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
             }
 
             // 5. Execute via SystemLanguageModel.Executor + LanguageModelExecutorGenerationChannel
+            let effectiveToolCallingMode: GenerationOptions.ToolCallingMode? =
+                built.toolDefinitions.isEmpty ? nil : toolCallingMode
+            let effectiveGenerationOptions = GenerationOptions(
+                samplingMode: samplingMode,
+                temperature: request.temperature,
+                maximumResponseTokens: request.effectiveMaxTokens,
+                toolCallingMode: effectiveToolCallingMode
+            )
             let executor = SystemLanguageModel.Executor(configuration: model.executorConfiguration)
             let execRequest = LanguageModelExecutorGenerationRequest(
                 id: UUID(),
                 transcript: built.transcript,
-                enabledTools: toolDefs,
+                enabledTools: built.toolDefinitions,
                 schema: responseSchema,
-                generationOptions: generationOptions,
+                generationOptions: effectiveGenerationOptions,
                 contextOptions: ContextOptions(),
                 metadata: [:]
             )

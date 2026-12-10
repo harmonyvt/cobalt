@@ -652,7 +652,7 @@ public actor UnkernelEngine {
             origin: origin
         )
 
-        let buffer = UnkernelPTYBuffer()
+        let buffer = ptyBuffers[info.id] ?? UnkernelPTYBuffer()
         ptyBuffers[info.id] = buffer
         ptyOpenedAt[info.id] = ContinuousClock.now
         if let server = runtime.loopbackServer {
@@ -882,8 +882,9 @@ public actor UnkernelEngine {
     }
 
     /// Best-effort, idempotent guest relay starter (`127.0.0.1:11435` → `cobalt-llm.internal:80`).
-    /// Uses a tiny Python 3 stdlib `asyncio` TCP forwarder tracked via `/tmp/cobalt-llm-relay.pid`
-    /// with stdio redirected to `/dev/null` so `exec` returns immediately. Non-fatal if Python is absent.
+    /// `fx` v0.0.20 strictly requires plain-HTTP provider `base_url` hosts to be `localhost`, `127.0.0.1`,
+    /// or `[::1]`. Runs a minimal `python3 -S` `socket`+`select` forwarder (~9 MB RSS, ~250 ms startup,
+    /// zero `asyncio` import overhead) and waits until the listening socket is bound before returning.
     public func ensureGuestLLMRelay() async {
         MainThreadGuard.assertOffMain()
         guard let port = llmProxyPort, port > 0, snapshot.state.isReady else {
@@ -893,7 +894,7 @@ public actor UnkernelEngine {
             command: Self.guestLLMRelayBootstrapCommand,
             cwd: "/tmp",
             env: nil,
-            timeoutMs: 5_000
+            timeoutMs: 8_000
         )
     }
 
@@ -916,77 +917,147 @@ public actor UnkernelEngine {
     }
 
     private static let guestLLMRelayBootstrapCommand = """
-    if [ -f /tmp/cobalt-llm-relay.pid ] && kill -0 "$(cat /tmp/cobalt-llm-relay.pid 2>/dev/null)" 2>/dev/null; then exit 0; fi
+    if [ -f /tmp/cobalt-llm-relay.pid ] && [ -f /tmp/cobalt-llm-relay.ready ] && kill -0 "$(cat /tmp/cobalt-llm-relay.pid 2>/dev/null)" 2>/dev/null; then exit 0; fi
     command -v python3 >/dev/null 2>&1 || exit 0
+    rm -f /tmp/cobalt-llm-relay.ready
     cat <<'PY' >/tmp/cobalt-llm-relay.py
-    import asyncio, os, signal, socket, sys
+    import os, select, signal, socket, sys
 
     LISTEN_HOST = "127.0.0.1"
     LISTEN_PORT = 11435
     TARGET_HOST = "cobalt-llm.internal"
     TARGET_PORT = 80
     PID_FILE = "/tmp/cobalt-llm-relay.pid"
+    READY_FILE = "/tmp/cobalt-llm-relay.ready"
 
-    async def pipe(reader, writer):
-        try:
-            while True:
-                data = await reader.read(65536)
-                if not data:
-                    break
-                writer.write(data)
-                await writer.drain()
-        except Exception:
-            pass
-        finally:
-            try:
-                if writer.can_write_eof():
-                    writer.write_eof()
-            except Exception:
-                pass
-
-    async def handle(client_reader, client_writer):
-        upstream_writer = None
-        try:
-            csock = client_writer.get_extra_info("socket")
-            if csock is not None:
-                csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            upstream_reader, upstream_writer = await asyncio.open_connection(TARGET_HOST, TARGET_PORT)
-            usock = upstream_writer.get_extra_info("socket")
-            if usock is not None:
-                usock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            await asyncio.gather(
-                pipe(client_reader, upstream_writer),
-                pipe(upstream_reader, client_writer),
-                return_exceptions=True,
-            )
-        except Exception:
-            pass
-        finally:
-            for w in (upstream_writer, client_writer):
-                if w is not None:
-                    try:
-                        w.close()
-                        await w.wait_closed()
-                    except Exception:
-                        pass
-
-    async def main():
+    def main():
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        server = await asyncio.start_server(handle, LISTEN_HOST, LISTEN_PORT, reuse_address=True)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((LISTEN_HOST, LISTEN_PORT))
+        srv.listen(32)
+        srv.setblocking(False)
         with open(PID_FILE, "w") as f:
             f.write(str(os.getpid()))
-        async with server:
-            await server.serve_forever()
+        with open(READY_FILE, "w") as f:
+            f.write("1")
+
+        peers = {}
+        bufs = {}
+        eof_in = set()
+        shut_out = set()
+
+        def close_pair(s):
+            p = peers.pop(s, None)
+            bufs.pop(s, None)
+            eof_in.discard(s)
+            shut_out.discard(s)
+            try:
+                s.close()
+            except Exception:
+                pass
+            if p is not None:
+                peers.pop(p, None)
+                bufs.pop(p, None)
+                eof_in.discard(p)
+                shut_out.discard(p)
+                try:
+                    p.close()
+                except Exception:
+                    pass
+
+        def maybe_finish_half_close(dst):
+            src = peers.get(dst)
+            if src is None:
+                return
+            if src in eof_in and not bufs.get(dst):
+                if dst not in shut_out:
+                    shut_out.add(dst)
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
+                if dst in eof_in and not bufs.get(src):
+                    close_pair(dst)
+
+        while True:
+            rlist = [srv] + [s for s in peers if s not in eof_in]
+            wlist = [s for s, b in bufs.items() if b and s in peers]
+            try:
+                rs, ws, _ = select.select(rlist, wlist, [], 30.0)
+            except Exception:
+                continue
+            for s in rs:
+                if s is srv:
+                    c = None
+                    try:
+                        c, _ = srv.accept()
+                        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        u = socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=10)
+                        u.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        c.setblocking(False)
+                        u.setblocking(False)
+                        peers[c] = u
+                        peers[u] = c
+                        bufs[c] = bytearray()
+                        bufs[u] = bytearray()
+                    except Exception:
+                        if c is not None:
+                            try:
+                                c.close()
+                            except Exception:
+                                pass
+                elif s in peers:
+                    try:
+                        data = s.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except Exception:
+                        close_pair(s)
+                        continue
+                    p = peers.get(s)
+                    if p is None:
+                        continue
+                    if not data:
+                        eof_in.add(s)
+                        maybe_finish_half_close(p)
+                    else:
+                        bufs[p].extend(data)
+            for s in ws:
+                if s not in peers:
+                    continue
+                b = bufs.get(s)
+                if not b:
+                    maybe_finish_half_close(s)
+                    continue
+                try:
+                    n = s.send(b)
+                    if n > 0:
+                        del b[:n]
+                except BlockingIOError:
+                    pass
+                except Exception:
+                    close_pair(s)
+                    continue
+                maybe_finish_half_close(s)
 
     if __name__ == "__main__":
         try:
-            asyncio.run(main())
+            main()
         except Exception:
             sys.exit(0)
     PY
-    python3 /tmp/cobalt-llm-relay.py </dev/null >/dev/null 2>&1 &
-    echo $! >/tmp/cobalt-llm-relay.pid
+    python3 -S /tmp/cobalt-llm-relay.py </dev/null >/dev/null 2>&1 &
+    PID=$!
+    echo "$PID" >/tmp/cobalt-llm-relay.pid
+    i=0
+    while [ "$i" -lt 40 ]; do
+        [ -f /tmp/cobalt-llm-relay.ready ] && exit 0
+        kill -0 "$PID" 2>/dev/null || exit 0
+        i=$((i + 1))
+        sleep 0.05
+    done
     """
 
     // MARK: - Guest HTTP & Services
@@ -1486,9 +1557,12 @@ public actor UnkernelEngine {
             break
 
         case let .ptyData(sessionId, data):
-            if let buffer = ptyBuffers[sessionId] {
-                buffer.append(data)
-            }
+            let buffer = ptyBuffers[sessionId] ?? {
+                let created = UnkernelPTYBuffer()
+                ptyBuffers[sessionId] = created
+                return created
+            }()
+            buffer.append(data)
             if let server = runtime.loopbackServer {
                 await server.broadcastPTYOutput(sessionId: sessionId, data: data)
             }

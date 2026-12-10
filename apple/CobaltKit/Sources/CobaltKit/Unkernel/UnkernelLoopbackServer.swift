@@ -1076,6 +1076,11 @@ public actor UnkernelLoopbackServer {
                 try await nineP.rename(mount: mount, from: req.from, to: req.to)
                 return HTTPResponse.json(status: 200, body: ["ok": "true"])
 
+            case ("POST", "/link"):
+                let req = try JSONDecoder().decode(RenameBody.self, from: body)
+                try await nineP.link(mount: mount, from: req.from, to: req.to)
+                return HTTPResponse.json(status: 200, body: ["ok": "true"])
+
             case ("POST", "/sha256"):
                 let req = try JSONDecoder().decode(PathBody.self, from: body)
                 let digest = try await nineP.sha256(mount: mount, virtualPath: req.path)

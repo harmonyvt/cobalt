@@ -439,17 +439,31 @@ async function ioJson(prefix, endpoint, body) {
     parsed = { error: text };
   }
   if (!res.ok) {
+    if (res.status !== 404) {
+      logLine(`[9p:${prefix}] POST ${endpoint} ${JSON.stringify(body)} -> HTTP ${res.status} ${JSON.stringify(parsed)}`);
+    }
     throw new FsError(parsed.code || "EIO", parsed.error || `HTTP ${res.status}`);
   }
   return parsed;
 }
 
+function normalizeNinePPath(raw) {
+  let s = String(raw || "/");
+  if (!s.startsWith("/")) s = `/${s}`;
+  while (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
 class HttpNinePFile {
-  constructor(prefix, path, flags, readOnly) {
+  constructor(prefix, path, flags, readOnly, openFiles = null) {
     this.prefix = prefix;
-    this.path = path;
+    this.path = normalizeNinePPath(path);
     this.flags = flags;
     this.readOnly = readOnly;
+    this.openFiles = openFiles;
+    if (openFiles) openFiles.add(this);
   }
 
   async read(offset, length) {
@@ -522,10 +536,17 @@ class HttpNinePFile {
   }
 
   async fsync() {}
-  async close() {}
+  async close() {
+    if (this.openFiles) {
+      this.openFiles.delete(this);
+    }
+  }
 }
 
 function createHttpNinePFs(prefix, { readOnly = false } = {}) {
+  /** @type {Set<HttpNinePFile>} */
+  const openFiles = new Set();
+
   const fs = {
     async getattr(path) {
       return ioJson(prefix, "/stat", { path });
@@ -545,7 +566,7 @@ function createHttpNinePFs(prefix, { readOnly = false } = {}) {
       if (!readOnly && flags.truncate && flags.write) {
         await ioJson(prefix, "/truncate", { path, size: 0 });
       }
-      return new HttpNinePFile(prefix, path, flags, readOnly);
+      return new HttpNinePFile(prefix, path, flags, readOnly, openFiles);
     },
     async statfs() {
       return {
@@ -558,13 +579,15 @@ function createHttpNinePFs(prefix, { readOnly = false } = {}) {
         namelen: 255,
       };
     },
-    async close() {},
+    async close() {
+      openFiles.clear();
+    },
   };
 
   if (!readOnly) {
     fs.create = async (path, mode) => {
       await ioJson(prefix, "/create", { path, mode });
-      return new HttpNinePFile(prefix, path, { read: true, write: true, truncate: false, append: false }, false);
+      return new HttpNinePFile(prefix, path, { read: true, write: true, truncate: false, append: false }, false, openFiles);
     };
     fs.mkdir = async (path, mode) => {
       await ioJson(prefix, "/mkdir", { path, mode });
@@ -583,6 +606,21 @@ function createHttpNinePFs(prefix, { readOnly = false } = {}) {
     };
     fs.rename = async (from, to) => {
       await ioJson(prefix, "/rename", { from, to });
+      // Update any open HttpNinePFile handles whose path matches or sits beneath a renamed directory
+      // (e.g. `fx` holds an open `log.jsonl` handle while renaming `.tmp/<sessionId>` -> `<sessionId>`).
+      const fromNorm = normalizeNinePPath(from);
+      const toNorm = normalizeNinePPath(to);
+      const fromPrefix = fromNorm === "/" ? "/" : `${fromNorm}/`;
+      for (const file of openFiles) {
+        if (file.path === fromNorm) {
+          file.path = toNorm;
+        } else if (file.path.startsWith(fromPrefix)) {
+          file.path = `${toNorm}${file.path.slice(fromNorm.length)}`;
+        }
+      }
+    };
+    fs.link = async (from, to) => {
+      await ioJson(prefix, "/link", { from, to });
     };
     fs.setattr = async (path, attr) => {
       await ioJson(prefix, "/setattr", {
@@ -1415,14 +1453,24 @@ async function rpcAcpClose(p = {}) {
 
 async function rpcGuestFetch(p = {}) {
   const vm = requireWarmVm();
-  const url = String(p.url || "");
+  let url = typeof p.url === "string" ? p.url.trim() : "";
+  if (!url && p.port !== undefined && p.port !== null) {
+    const port = Math.floor(Number(p.port));
+    if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+      throw new RpcError("INVALID_PARAMS", `guestFetch invalid 'port': ${p.port}`);
+    }
+    const rawPath = typeof p.path === "string" && p.path.length > 0 ? p.path : "/";
+    const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    url = ["http", "://", "127.0.0.1:", String(port), normalizedPath].join("");
+  }
   if (!url) {
-    throw new RpcError("INVALID_PARAMS", "guestFetch requires 'url'");
+    throw new RpcError("INVALID_PARAMS", "guestFetch requires 'url' or 'port' + 'path'");
   }
   const method = String(p.method || "GET").toUpperCase();
   const headers = p.headers && typeof p.headers === "object" ? p.headers : {};
   const timeoutMs = Math.max(1000, Math.floor(Number(p.timeoutMs ?? 60000)));
 
+  const t0 = performance.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1452,6 +1500,7 @@ async function rpcGuestFetch(p = {}) {
       statusText: res.statusText,
       headers: respHeaders,
       bodyBase64: bytesToBase64(respBytes),
+      elapsedMs: Math.max(0, Math.round(performance.now() - t0)),
     };
   } finally {
     clearTimeout(timer);

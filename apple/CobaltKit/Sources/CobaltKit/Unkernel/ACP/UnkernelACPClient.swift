@@ -458,6 +458,24 @@ public actor UnkernelACPClient {
             setState(.streaming)
         }
         publishSnapshot()
+
+        // Guard against an unresponsive guest process leaving the Stop button stuck forever:
+        // if `session/prompt` has not settled within 3s of `session/cancel`, force-cancel the waiter.
+        if let pendingPromptID = activePromptRequestID {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                await self?.forceCancelPendingPromptIfStillActive(requestID: pendingPromptID)
+            }
+        }
+    }
+
+    private func forceCancelPendingPromptIfStillActive(requestID: String) {
+        guard activePromptRequestID == requestID,
+              let cont = pendingRequests.removeValue(forKey: requestID)
+        else {
+            return
+        }
+        cont.resume(throwing: UnkernelACPError.cancelled)
     }
 
     /// Approves the pending `session/request_permission` prompt with the selected `optionId`.

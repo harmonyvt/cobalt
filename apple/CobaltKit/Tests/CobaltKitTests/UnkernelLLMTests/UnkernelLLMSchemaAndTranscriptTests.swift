@@ -292,6 +292,63 @@ struct UnkernelLLMSchemaAndTranscriptTests {
         }
     }
 
+    @Test func transcriptBuilderCompactsFx11ToolsAndBloatedSystemPromptFor4096IPhoneBudget() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        // Simulate fx v0.0.20's real Turn 1 payload: ~12 KB system prompt + 11 tools (~7,000+ tokens)
+        let extraMetaToolNames = ["subagent", "toolbox", "ask_user_question", "read_tool_result", "web_fetch"]
+        var elevenTools = Self.fxTools
+        for name in extraMetaToolNames {
+            elevenTools.append(
+                OpenAITool(
+                    function: OpenAIFunctionDefinition(
+                        name: name,
+                        description: "Detailed multi-sentence guidance for \(name) explaining every edge case and invocation format in verbose prose.",
+                        parameters: [
+                            "type": .string("object"),
+                            "properties": .object([
+                                "input": .object([
+                                    "type": .string("string"),
+                                    "description": .string(String(repeating: "Detailed argument description for \(name). ", count: 12)),
+                                ]),
+                            ]),
+                            "required": .array([.string("input")]),
+                        ]
+                    )
+                )
+            )
+        }
+
+        let bloatedSystem = String(repeating: "# Identity and workspace guidance line for fx v0.0.20.\n", count: 220)
+        let messages: [OpenAIMessage] = [
+            .system(bloatedSystem),
+            .user("What are 7 fact about capybara"),
+        ]
+        let fullToolDefs = try OpenAIJSONSchemaConverter.makeToolDefinitions(from: elevenTools)
+
+        let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: fullToolDefs,
+            rawTools: elevenTools,
+            contextSize: 4096,
+            reserveResponseTokens: 1024
+        )
+
+        #expect(built.trimmedEntryCount > 0)
+        #expect(built.estimatedInputTokens <= 3072)
+        // Core tools survive longer than auxiliary meta-tools when shedding under tight budgets
+        let keptNames = Set(built.toolDefinitions.map(\.name))
+        if !keptNames.isEmpty {
+            #expect(keptNames.contains("shell"))
+            #expect(!keptNames.contains("subagent"))
+        }
+        if case let .prompt(lastPrompt) = built.transcript.last {
+            #expect(lastPrompt.description.contains("What are 7 fact about capybara"))
+        } else {
+            Issue.record("Expected user prompt preserved at tail of transcript")
+        }
+    }
+
     @Test func transcriptBuilderThrowsContextLengthExceededWhenMinimalPromptExceedsBudget() async throws {
         guard #available(macOS 27.0, iOS 27.0, *) else { return }
 

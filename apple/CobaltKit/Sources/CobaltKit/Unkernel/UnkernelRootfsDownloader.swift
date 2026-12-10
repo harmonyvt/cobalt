@@ -219,9 +219,20 @@ public protocol UnkernelDownloadTransport: Sendable {
 
 /// Production `URLSession`-backed streaming transport delivering raw HTTP chunks directly off-main.
 public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTransport, Sendable {
+    /// Dedicated ephemeral session with caching and cookies disabled so multi-hundred-MiB `.erofs`
+    /// streams never inflate `URLCache` memory or disk footprints.
+    public static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = URLSessionUnkernelDownloadTransport.defaultSession) {
         self.session = session
     }
 
@@ -239,10 +250,10 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
         let task = session.dataTask(with: request)
         task.delegate = delegate
 
-        bodyContinuation.onTermination = { _ in
-            task.cancel()
-            delegate.finishStreamOnly()
-            _ = delegate
+        bodyContinuation.onTermination = { [weak delegate] _ in
+            if delegate?.markTerminatedIfNeeded() == true {
+                task.cancel()
+            }
         }
 
         return try await withTaskCancellationHandler {
@@ -279,15 +290,18 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
             }
         }
 
-        func finishStreamOnly() {
-            let pendingHeader: CheckedContinuation<UnkernelDownloadStreamResponse, Error>? = state.withLock { s in
+        /// Marks the stream finished if not already completed; returns `true` when caller should cancel the task.
+        func markTerminatedIfNeeded() -> Bool {
+            let result: (wasFinished: Bool, pendingHeader: CheckedContinuation<UnkernelDownloadStreamResponse, Error>?) = state.withLock { s in
+                let already = s.finished
                 s.finished = true
                 let cont = s.headerContinuation
                 s.headerContinuation = nil
                 s.bodyStream = nil
-                return cont
+                return (already, cont)
             }
-            pendingHeader?.resume(throwing: CancellationError())
+            result.pendingHeader?.resume(throwing: CancellationError())
+            return !result.wasFinished
         }
 
         func urlSession(
@@ -345,8 +359,10 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            _ = session
-            task.delegate = nil
+            _ = (session, task)
+            // Never mutate `task.delegate` after `task.resume()` — CFNetwork throws
+            // `NSGenericException: "Cannot set task delegate after resumption"` and releases
+            // the task delegate automatically once completion finishes.
             let pendingHeader: CheckedContinuation<UnkernelDownloadStreamResponse, Error>? = state.withLock { s in
                 s.finished = true
                 let c = s.headerContinuation
@@ -404,7 +420,7 @@ public actor UnkernelRootfsDownloader {
     }
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = URLSessionUnkernelDownloadTransport.defaultSession,
         analyticsHeaders: @escaping @Sendable () -> [(String, String)] = { AnalyticsContext.headers() }
     ) {
         self.transport = URLSessionUnkernelDownloadTransport(session: session)

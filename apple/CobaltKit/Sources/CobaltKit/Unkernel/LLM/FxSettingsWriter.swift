@@ -119,9 +119,14 @@ public enum FxSettingsWriter: Sendable {
 
         let normalizedBase = normalizedBaseURL(configuration.proxyBaseURL)
         let appleModelID = configuration.appleStatus.modelID
-        let appleContextWindow = configuration.appleStatus.contextSize > 0
+        let rawAppleContext = configuration.appleStatus.contextSize > 0
             ? configuration.appleStatus.contextSize
             : 4096
+        // `fx` v0.0.20's built-in Turn 1 prompt + 11 tool definitions total ~6,300 tokens and `fx`
+        // aborts client-side with `ContextCapacityExceeded` at 80% of `context_window` before calling
+        // the proxy. Advertise at least 16,384 to `fx` so requests reach `UnkernelLLMServer`, while
+        // `FoundationModelsBackend` enforces the real on-device `model.contextSize` (4,096 or 8,192).
+        let appleContextWindow = max(16_384, rawAppleContext)
 
         let appleModelMeta: OpenAIJSONValue = .object([
             "context_window": .int(appleContextWindow),

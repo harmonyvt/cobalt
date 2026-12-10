@@ -142,4 +142,40 @@ import Testing
         #expect(digest.size == 16)
         #expect(digest.sha256 == expectedHash)
     }
+
+    @Test func supportsWriteToReadOnlyCreatedFileAndHardLink() async throws {
+        let (bridge, base, _, _) = try makeTempBridge()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        try await bridge.mkdir(mount: .io, virtualPath: "/blobs", mode: 0o755)
+        // Simulate POSIX open(O_CREAT | O_WRONLY, 0o400) used by fx's content-addressed BlobStore
+        _ = try await bridge.createFile(mount: .io, virtualPath: "/blobs/.pending.tmp", mode: 0o400)
+
+        let payload = Data("immutable-blob-content".utf8)
+        let writeRes = try await bridge.writeSlice(
+            mount: .io,
+            virtualPath: "/blobs/.pending.tmp",
+            offset: 0,
+            data: payload,
+            truncate: false
+        )
+        #expect(writeRes.written == payload.count)
+
+        let st = try await bridge.stat(mount: .io, virtualPath: "/blobs/.pending.tmp")
+        #expect(st.mode == 0o400)
+
+        // Hard-link to final content-addressed path succeeds once, then returns EEXIST on duplicate
+        try await bridge.link(mount: .io, from: "/blobs/.pending.tmp", to: "/blobs/abc123")
+        do {
+            try await bridge.link(mount: .io, from: "/blobs/.pending.tmp", to: "/blobs/abc123")
+            Issue.record("Expected EEXIST when hard-linking onto existing target")
+        } catch let error as UnkernelNinePError {
+            #expect(error.posixCode == "EEXIST")
+            #expect(error.httpStatus == 409)
+        }
+
+        try await bridge.remove(mount: .io, virtualPath: "/blobs/.pending.tmp", isDir: false)
+        let readBack = try await bridge.readFile(mount: .io, path: "/blobs/abc123")
+        #expect(readBack.data == payload)
+    }
 }

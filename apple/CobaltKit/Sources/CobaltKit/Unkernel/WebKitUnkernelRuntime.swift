@@ -103,11 +103,20 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
         let params = ExecParams(cmd: command, command: command, cwd: cwd, env: env, timeoutMs: timeoutMs, timeoutS: timeoutS)
         let timeoutSec = max(30.0, Double(timeoutMs ?? 60_000) / 1000.0 + 10.0)
         let wire: ExecResultWire = try await callRPC(method: "exec", params: params, timeoutSeconds: timeoutSec)
+        let resolvedExitCode = wire.exitCode ?? wire.code ?? 0
+        let resolvedElapsedMs: Int
+        if let elapsedMs = wire.elapsedMs {
+            resolvedElapsedMs = elapsedMs
+        } else if let ms = wire.ms, ms.isFinite {
+            resolvedElapsedMs = max(0, Int(ms.rounded()))
+        } else {
+            resolvedElapsedMs = 0
+        }
         return UnkernelExecResult(
-            exitCode: wire.exitCode ?? 0,
+            exitCode: resolvedExitCode,
             stdout: wire.stdout ?? "",
             stderr: wire.stderr ?? "",
-            elapsedMs: wire.elapsedMs ?? 0,
+            elapsedMs: resolvedElapsedMs,
             timedOut: wire.timedOut ?? false,
             truncated: wire.truncated ?? false
         )
@@ -281,6 +290,11 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
         }
 
         if harnessReady, await server.hasControlConnection() {
+            if let host {
+                await MainActor.run {
+                    host.ensureAttached()
+                }
+            }
             return
         }
 
@@ -615,9 +629,11 @@ private struct ExecParams: Encodable {
 
 private struct ExecResultWire: Decodable {
     let exitCode: Int32?
+    let code: Int32?
     let stdout: String?
     let stderr: String?
     let elapsedMs: Int?
+    let ms: Double?
     let timedOut: Bool?
     let truncated: Bool?
 }

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Synchronization
 import Testing
 @testable import CobaltKit
@@ -346,6 +347,148 @@ import Testing
         #expect(store.downloadState.phase == .completed)
         #expect(store.downloadState.availableUpdateVersion == nil)
         #expect(store.installedImageList.first?.sha256 == v2Sha)
+    }
+
+    @Test func realCFNetworkLoopbackDownloadAndRangeResumeCompleteWithoutDelegateException() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Multi-chunk binary payload (~512 KiB) served over real 127.0.0.1 TCP so CFNetwork drives
+        // `URLSessionDataDelegate.urlSession(_:task:didCompleteWithError:)` end-to-end.
+        let payload = Data((0..<(512 * 1024)).map { UInt8(($0 &* 31 &+ 7) & 0xFF) })
+        let expectedSha = sha256Hex(payload)
+
+        let server = try LoopbackRootfsTestServer(payload: payload)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let baseURL = try #require(URL(string: "http://127.0.0.1:\(port)"))
+        let image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+
+        // Verify default ephemeral session disables URLCache & cookies.
+        let defaultConfig = URLSessionUnkernelDownloadTransport.defaultSession.configuration
+        #expect(defaultConfig.urlCache == nil)
+        #expect(defaultConfig.requestCachePolicy == .reloadIgnoringLocalCacheData)
+
+        let downloader = UnkernelRootfsDownloader()
+
+        // 1. Fresh full streaming download via real CFNetwork
+        let installedURL = try await downloader.downloadImage(
+            image,
+            apiBaseURL: baseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { _ in }
+        #expect(try Data(contentsOf: installedURL) == payload)
+        #expect(UnkernelRootfsDownloader.readSidecarSHA256(forImageAt: installedURL) == expectedSha)
+
+        // 2. Range-resumed download via real CFNetwork (pre-seed first 128 KiB in `.part`)
+        try FileManager.default.removeItem(at: installedURL)
+        let partURL = dir.appendingPathComponent("alpine-cobalt.erofs.part")
+        try payload.prefix(128 * 1024).write(to: partURL)
+
+        let resumedURL = try await downloader.downloadImage(
+            image,
+            apiBaseURL: baseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { _ in }
+        #expect(try Data(contentsOf: resumedURL) == payload)
+        #expect(!FileManager.default.fileExists(atPath: partURL.path))
+    }
+}
+
+// MARK: - Real Loopback HTTP Server (CFNetwork End-to-End Test)
+
+private final class LoopbackRootfsTestServer: @unchecked Sendable {
+    private let payload: Data
+    private let queue = DispatchQueue(label: "com.capybaraharmony.cobalt.test.rootfs-loopback")
+    private var listener: NWListener?
+
+    init(payload: Data) throws {
+        self.payload = payload
+    }
+
+    func start() async throws -> UInt16 {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+
+        let nwListener = try NWListener(using: params)
+        self.listener = nwListener
+
+        return try await withCheckedThrowingContinuation { cont in
+            let resumed = Mutex<Bool>(false)
+            nwListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let already = resumed.withLock { v in let o = v; v = true; return o }
+                    guard !already else { return }
+                    if let p = nwListener.port?.rawValue, p > 0 {
+                        cont.resume(returning: p)
+                    } else {
+                        cont.resume(throwing: URLError(.cannotOpenFile))
+                    }
+                case let .failed(error):
+                    let already = resumed.withLock { v in let o = v; v = true; return o }
+                    guard !already else { return }
+                    cont.resume(throwing: error)
+                default:
+                    break
+                }
+            }
+            nwListener.newConnectionHandler = { [payload, queue] conn in
+                Self.handle(connection: conn, payload: payload, queue: queue)
+            }
+            nwListener.start(queue: queue)
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private static func handle(connection: NWConnection, payload: Data, queue: DispatchQueue) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, _, _ in
+            guard let data, let text = String(data: data, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
+            var startOffset = 0
+            var statusLine = "HTTP/1.1 200 OK"
+            var extraHeader = ""
+            for line in text.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("range:") {
+                    let val = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                    if val.lowercased().hasPrefix("bytes="),
+                       let startStr = val.dropFirst(6).split(separator: "-").first,
+                       let parsed = Int(startStr),
+                       parsed >= 0, parsed < payload.count
+                    {
+                        startOffset = parsed
+                        statusLine = "HTTP/1.1 206 Partial Content"
+                        extraHeader = "Content-Range: bytes \(startOffset)-\(payload.count - 1)/\(payload.count)\r\n"
+                    }
+                }
+            }
+            let slice = payload.subdata(in: startOffset..<payload.count)
+            let head = "\(statusLine)\r\nContent-Type: application/octet-stream\r\n\(extraHeader)Content-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
+            var out = Data(head.utf8)
+            out.append(slice)
+            connection.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
     }
 }
 

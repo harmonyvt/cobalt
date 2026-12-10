@@ -137,6 +137,32 @@ struct TerminalXtermPane: View {
 
             Divider().overlay(CobaltColor.hairline)
 
+            if let errorMessage, selectedSessionId != nil, activePTYs.contains(where: { $0.id == selectedSessionId }) {
+                HStack(spacing: 8) {
+                    Image(systemName: Symbol.error)
+                        .foregroundStyle(CobaltColor.errorText)
+                        .accessibilityHidden(true)
+                    Text(errorMessage)
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(CobaltColor.errorText)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        self.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CobaltColor.caption)
+                            .frame(minWidth: 28, minHeight: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("dismiss error")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(CobaltColor.errorText.opacity(0.12))
+            }
+
             ZStack {
                 Color.black
 
@@ -502,7 +528,10 @@ private struct TerminalWebViewRepresentable: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         controller.webView = webView
         context.coordinator.desiredCtrlArmed = ctrlArmed
-        if context.coordinator.loadedURL?.host != url.host || context.coordinator.loadedURL?.port != url.port {
+        if context.coordinator.loadedURL?.host != url.host
+            || context.coordinator.loadedURL?.port != url.port
+            || context.coordinator.loadedURL?.path != url.path
+        {
             context.coordinator.loadedURL = url
             controller.loadedSessionId = sessionId
             webView.load(URLRequest(url: url))
@@ -585,7 +614,10 @@ private struct TerminalWebViewRepresentable: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         controller.webView = webView
         context.coordinator.desiredCtrlArmed = ctrlArmed
-        if context.coordinator.loadedURL?.host != url.host || context.coordinator.loadedURL?.port != url.port {
+        if context.coordinator.loadedURL?.host != url.host
+            || context.coordinator.loadedURL?.port != url.port
+            || context.coordinator.loadedURL?.path != url.path
+        {
             context.coordinator.loadedURL = url
             controller.loadedSessionId = sessionId
             webView.load(URLRequest(url: url))

@@ -48,7 +48,7 @@ struct UnkernelLLMFxSettingsWriterTests {
         #expect(apple["auth"]?.objectValue?["type"]?.stringValue == "none")
 
         let appleMeta = try #require(apple["model_metadata"]?.objectValue?["apple-on-device-advanced"]?.objectValue)
-        #expect(appleMeta["context_window"]?.intValue == 8192)
+        #expect(appleMeta["context_window"]?.intValue == 16384)
         #expect(appleMeta["supports_tool_use"]?.boolValue == true)
         #expect(appleMeta["supports_vision"]?.boolValue == true)
 
@@ -125,7 +125,7 @@ struct UnkernelLLMFxSettingsWriterTests {
         #expect(providers["openrouter"]?.objectValue?["auth"]?.objectValue?["token"]?.stringValue == "sk-or-secret-keep-me")
 
         let apple = try #require(providers["apple-local"]?.objectValue)
-        #expect(apple["model_metadata"]?.objectValue?["apple-on-device"]?.objectValue?["context_window"]?.intValue == 4096)
+        #expect(apple["model_metadata"]?.objectValue?["apple-on-device"]?.objectValue?["context_window"]?.intValue == 16384)
 
         let lan = try #require(providers["mac-lan"]?.objectValue)
         #expect(lan["model_metadata"]?.objectValue?["mlx-community/Qwen3-Coder-30B-4bit"]?.objectValue?["context_window"]?.intValue == 32768)

@@ -1224,7 +1224,7 @@ private final class LLMHTTPResponseWriter: @unchecked Sendable {
         head += "Connection: close\r\n\r\n"
         var payload = Data(head.utf8)
         payload.append(body)
-        try? await sendRaw(payload)
+        try? await sendRaw(payload, final: true)
     }
 
     func sendChunkedHead(
@@ -1253,7 +1253,7 @@ private final class LLMHTTPResponseWriter: @unchecked Sendable {
     }
 
     func finishChunkedResponse() async throws {
-        try await sendRaw(Data("0\r\n\r\n".utf8))
+        try await sendRaw(Data("0\r\n\r\n".utf8), final: true)
     }
 
     private func markHeadSentIfNeeded() -> Bool {
@@ -1264,16 +1264,21 @@ private final class LLMHTTPResponseWriter: @unchecked Sendable {
         return true
     }
 
-    private func sendRaw(_ data: Data) async throws {
+    private func sendRaw(_ data: Data, final: Bool = false) async throws {
         try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+            connection.send(
+                content: data,
+                contentContext: final ? .finalMessage : .defaultMessage,
+                isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
                 }
-            })
+            )
         }
     }
 
