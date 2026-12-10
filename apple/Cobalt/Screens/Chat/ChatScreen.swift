@@ -21,6 +21,13 @@ struct ChatScreen: View {
     }
 
     private var store: ChatStore { model.chat }
+    private var canOpenLocalFx: Bool { model.unkernel.snapshot.isSupported || model.isPreview }
+
+    private func openLocalFxChat() {
+        Breadcrumbs.add("unkernel.entry", ["from": .string("chat_fx")])
+        model.unkernel.desiredTerminalSection = "chat"
+        model.selectedTab = .terminal
+    }
 
     private enum Phase { case loading, failed(ChatStore.ChatFailure), empty, list }
 
@@ -41,6 +48,16 @@ struct ChatScreen: View {
                 #if os(iOS)
                 QueueToolbarItem(model: model)
                 #endif
+                if canOpenLocalFx {
+                    ToolbarItem(placement: .primaryAction) {
+                        DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
+                            openLocalFxChat()
+                        }
+                        .help("open local fx chat in terminal")
+                        .accessibilityIdentifier("chat.localFx.toolbar")
+                    }
+                    .duoVisibilityPriority(.automatic)
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
                         .labelStyle(.iconOnly)
@@ -88,8 +105,15 @@ struct ChatScreen: View {
             } description: {
                 Text(Copy.Chat.failedBody(failure)).font(CobaltType.caption)
             } actions: {
-                Button(Copy.Chat.retry, systemImage: Symbol.retry) { Task { await store.refresh() } }
-                    .buttonStyle(.cobaltSecondary(fullWidth: false))
+                HStack(spacing: 10) {
+                    Button(Copy.Chat.retry, systemImage: Symbol.retry) { Task { await store.refresh() } }
+                        .buttonStyle(.cobaltSecondary(fullWidth: false))
+                    if canOpenLocalFx {
+                        Button("local fx", systemImage: Symbol.PhoneNav.terminal) { openLocalFxChat() }
+                            .buttonStyle(.cobaltSecondary(fullWidth: false))
+                            .accessibilityIdentifier("chat.localFx.failed")
+                    }
+                }
             }
         case .empty:
             ScrollView {
@@ -98,9 +122,16 @@ struct ChatScreen: View {
                 } description: {
                     Text(Copy.Chat.emptyBody).font(CobaltType.caption)
                 } actions: {
-                    Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
-                        .buttonStyle(.cobaltSecondary(fullWidth: false))
-                        .disabled(controller.making)
+                    HStack(spacing: 10) {
+                        Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
+                            .buttonStyle(.cobaltSecondary(fullWidth: false))
+                            .disabled(controller.making)
+                        if canOpenLocalFx {
+                            Button("local fx", systemImage: Symbol.PhoneNav.terminal) { openLocalFxChat() }
+                                .buttonStyle(.cobaltSecondary(fullWidth: false))
+                                .accessibilityIdentifier("chat.localFx.empty")
+                        }
+                    }
                 }
                 .padding(.top, 60)
                 .frame(maxWidth: .infinity)
@@ -113,6 +144,13 @@ struct ChatScreen: View {
 
     private var list: some View {
         List {
+            if canOpenLocalFx {
+                LocalFxChatRow(
+                    statusLine: UnkernelNavStatus.statusLine(for: model.unkernel),
+                    isActive: model.unkernel.acp.snapshot.isActive,
+                    action: openLocalFxChat
+                )
+            }
             if case .failed = store.state {
                 Text(Copy.Chat.staleLine)
                     .font(CobaltType.captionSmall)
@@ -190,5 +228,57 @@ struct ChatThreadRow: View {
             Divider()
             Button(Copy.Chat.delete, systemImage: Symbol.chatDelete, role: .destructive) { controller.deleting = thread }
         }
+    }
+}
+
+/// Pinned entry row at the top of the Chat list to jump straight into on-device `fx acp` Linux chat.
+private struct LocalFxChatRow: View {
+    let statusLine: String
+    let isActive: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: Symbol.PhoneNav.terminal)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isActive ? CobaltColor.success : CobaltColor.text)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        (isActive ? CobaltColor.success : CobaltColor.text).opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("local fx")
+                            .font(CobaltType.bodySemibold)
+                            .foregroundStyle(CobaltColor.text)
+                        Text("on-device linux")
+                            .font(CobaltType.badge)
+                            .foregroundStyle(isActive ? CobaltColor.success : CobaltColor.caption)
+                    }
+                    Text(statusLine)
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(CobaltColor.caption)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(CobaltColor.caption.opacity(0.75))
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 6)
+            .frame(minHeight: Metrics.hit)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("local fx, on-device linux, \(statusLine)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("chat.localFx.row")
     }
 }

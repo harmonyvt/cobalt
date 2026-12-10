@@ -37,6 +37,17 @@ struct ToolsScreen: View {
                     }
                 }
             }
+            if ToolsDestination.terminal.isAvailable(model) {
+                Section(Copy.PhoneNav.sectionLinux) {
+                    row(
+                        .terminal,
+                        title: Copy.PhoneNav.toolsTerminal,
+                        note: UnkernelNavStatus.statusLine(for: model.unkernel),
+                        symbol: Symbol.PhoneNav.terminal,
+                        badge: UnkernelNavStatus.badgeCount(for: model.unkernel)
+                    )
+                }
+            }
         }
         .scrollContentBackground(.hidden)
         .background(CobaltColor.bg)

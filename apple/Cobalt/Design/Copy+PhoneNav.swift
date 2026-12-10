@@ -23,7 +23,8 @@ extension Copy {
         static let toolsEditor = "video edits", toolsEditorNote = "projects you cut in the editor"
         static let toolsBooru = "booru", toolsBooruNote = "browse tags and save what you find"
         static let toolsNames = "search names", toolsNamesNote = "what the library calls things"
-        static let sectionShare = "share", sectionAssistants = "assistants", sectionMake = "make", sectionFind = "find"
+        static let toolsTerminal = "terminal", toolsTerminalNote = "on-device linux shell & mcp"
+        static let sectionShare = "share", sectionAssistants = "assistants", sectionMake = "make", sectionFind = "find", sectionLinux = "linux kernel"
 
         // chat & swarms: the toggle
         static let assistantChat = "chat", assistantSwarms = "swarms"
@@ -47,5 +48,6 @@ extension Symbol {
         static let tools = "square.grid.2x2"
         static let settings = Symbol.settings
         static let editor = "film.stack"
+        static let terminal = "terminal"
     }
 }

@@ -37,27 +37,29 @@ struct McpSettingsSection: View {
     }
 
     var body: some View {
-        if load != .hidden {
-            Section {
-                content
-            } header: {
-                Text(Copy.Mcp.group).font(CobaltType.caption).textCase(nil)
-            } footer: {
-                if let current {
-                    Text(Copy.Mcp.footer(Self.name(current.mode))).font(CobaltType.captionSmall).lineSpacing(2)
+        Group {
+            if load != .hidden {
+                Section {
+                    content
+                } header: {
+                    Text(Copy.Mcp.group).font(CobaltType.caption).textCase(nil)
+                } footer: {
+                    if let current {
+                        Text(Copy.Mcp.footer(Self.name(current.mode))).font(CobaltType.captionSmall).lineSpacing(2)
+                    }
                 }
+                .task(id: model.settings.hasAPIKey) { await reload() }
+                .confirmationDialog(dialogTitle, isPresented: dialogShown, titleVisibility: .visible) {
+                    Button(dialogAction, role: dialogDestructive ? .destructive : nil) { Task { await confirm() } }
+                    Button(Copy.Mcp.cancel, role: .cancel) { pending = nil }
+                } message: {
+                    Text(dialogBody)
+                }
+                .sheet(item: $revealed) { r in
+                    McpLinkRevealSheet(url: r.url, isNew: r.isNew) { revealed = nil }
+                }
+                .haptic(.success, trigger: revealed?.id) { $0 != nil }
             }
-            .task(id: model.settings.hasAPIKey) { await reload() }
-            .confirmationDialog(dialogTitle, isPresented: dialogShown, titleVisibility: .visible) {
-                Button(dialogAction, role: dialogDestructive ? .destructive : nil) { Task { await confirm() } }
-                Button(Copy.Mcp.cancel, role: .cancel) { pending = nil }
-            } message: {
-                Text(dialogBody)
-            }
-            .sheet(item: $revealed) { r in
-                McpLinkRevealSheet(url: r.url, isNew: r.isNew) { revealed = nil }
-            }
-            .haptic(.success, trigger: revealed?.id) { $0 != nil }
         }
     }
 
@@ -301,6 +303,255 @@ private struct McpLinkRevealSheet: View {
         .presentationDetents([.medium, .large])
         #endif
         .interactiveDismissDisabled(!copied)
+    }
+}
+
+/// Additive "on-device kernel mcp" section exposing the local Streamable HTTP MCP server (`:9417`)
+/// and outbound Cloudflare Kernel Relay controls, synced live through `UnkernelStore.applyBridgeSettings`.
+struct UnkernelMcpBridgeSection: View {
+    let model: AppModel
+
+    @State private var confirmRotateToken = false
+    @State private var rotating = false
+    @State private var copiedCLI = false
+    @State private var copiedJSON = false
+    @State private var bridgeNote: String?
+
+    private var store: UnkernelStore { model.unkernel }
+    private var localStatus: UnkernelMcpServerStatus { store.localMcpStatus }
+    private var relay: KernelRelaySnapshot { store.relaySnapshot }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { model.settings.unkernelLocalMcpEnabled },
+                set: { enabled in
+                    guard model.settings.unkernelLocalMcpEnabled != enabled else { return }
+                    model.settings.unkernelLocalMcpEnabled = enabled
+                    Analytics.event("unkernel_settings_changed", values: [
+                        "setting": .string("local_mcp_enabled"),
+                        "value": .bool(enabled),
+                    ])
+                    Task { await syncBridge() }
+                }
+            )) {
+                Label("local mcp server", systemImage: "desktopcomputer")
+            }
+            .accessibilityIdentifier("settings.unkernel.localMcp")
+
+            if model.settings.unkernelLocalMcpEnabled {
+                Toggle(isOn: Binding(
+                    get: { model.settings.unkernelLocalMcpAllowLan },
+                    set: { allowLan in
+                        guard model.settings.unkernelLocalMcpAllowLan != allowLan else { return }
+                        model.settings.unkernelLocalMcpAllowLan = allowLan
+                        Analytics.event("unkernel_settings_changed", values: [
+                            "setting": .string("local_mcp_allow_lan"),
+                            "value": .bool(allowLan),
+                        ])
+                        Task { await syncBridge() }
+                    }
+                )) {
+                    Label("allow lan + bonjour", systemImage: "wifi")
+                }
+
+                LabeledContent {
+                    Text(endpointLabel)
+                        .font(Font.cobalt(12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                } label: {
+                    Label("endpoint", systemImage: Symbol.Mcp.publicURL)
+                }
+
+                Button {
+                    Task { await copySnippet(json: false) }
+                } label: {
+                    Label(copiedCLI ? "copied claude mcp add" : "copy claude mcp add", systemImage: copiedCLI ? Symbol.checkmark : Symbol.Mcp.copy)
+                }
+
+                Button {
+                    Task { await copySnippet(json: true) }
+                } label: {
+                    Label(copiedJSON ? "copied json config" : "copy json config", systemImage: copiedJSON ? Symbol.checkmark : Symbol.Mcp.copy)
+                }
+
+                Button(role: .destructive) {
+                    confirmRotateToken = true
+                } label: {
+                    Label(rotating ? "rotating token…" : "rotate token", systemImage: Symbol.Mcp.rotate)
+                }
+                .disabled(rotating)
+            }
+
+            Toggle(isOn: Binding(
+                get: { model.settings.unkernelRelayEnabled },
+                set: { enabled in
+                    guard model.settings.unkernelRelayEnabled != enabled else { return }
+                    model.settings.unkernelRelayEnabled = enabled
+                    Analytics.event("unkernel_settings_changed", values: [
+                        "setting": .string("relay_enabled"),
+                        "value": .bool(enabled),
+                    ])
+                    Task { await syncBridge() }
+                }
+            )) {
+                Label("cloudflare kernel relay", systemImage: "bolt.horizontal.circle")
+            }
+            .accessibilityIdentifier("settings.unkernel.relay")
+
+            if model.settings.unkernelRelayEnabled {
+                Toggle(isOn: Binding(
+                    get: { model.settings.unkernelRelayAllowRemoteBox },
+                    set: { allow in
+                        guard model.settings.unkernelRelayAllowRemoteBox != allow else { return }
+                        model.settings.unkernelRelayAllowRemoteBox = allow
+                        Analytics.event("unkernel_settings_changed", values: [
+                            "setting": .string("relay_allow_remote_box"),
+                            "value": .bool(allow),
+                        ])
+                        Task { await syncBridge() }
+                    }
+                )) {
+                    Label("allow remote box_*", systemImage: "terminal")
+                }
+
+                LabeledContent {
+                    Text(relayStatusText)
+                        .font(Font.cobalt(12.5))
+                        .foregroundStyle(relayStatusColor)
+                } label: {
+                    Label("relay status", systemImage: "antenna.radiowaves.left.and.right")
+                }
+
+                LabeledContent {
+                    Text("\(relay.requestsHandled)")
+                        .font(Font.cobalt(12.5))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } label: {
+                    Label("requests handled", systemImage: Symbol.Mcp.requests)
+                }
+
+                if let relayErr = relay.lastError, !relayErr.isEmpty {
+                    SettingsRows.problem(relayErr.lowercased())
+                }
+            }
+
+            if model.settings.unkernelLocalMcpEnabled || model.settings.unkernelRelayEnabled {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(CobaltColor.collection)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text("foreground only — ios suspends local mcp & relay when the app backgrounds or locks. enable keep screen awake above for long agent runs.")
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(2)
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.unkernel.mcpForegroundNote")
+            }
+
+            if let bridgeError = store.bridgeError, !bridgeError.isEmpty {
+                SettingsRows.problem(bridgeError.lowercased())
+            }
+
+            if let bridgeNote {
+                Text(bridgeNote)
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(CobaltColor.success)
+            }
+        } header: {
+            SettingsRows.header("on-device kernel mcp")
+        } footer: {
+            SettingsRows.footer("local mcp listens on port \(UnkernelMcpServer.defaultPort) with bearer auth; cloudflare relay bridges remote mcp calls while this app is active.")
+        }
+        .confirmationDialog(
+            "rotate the local mcp bearer token?",
+            isPresented: $confirmRotateToken,
+            titleVisibility: .visible
+        ) {
+            Button("rotate token", role: .destructive) {
+                Task { await rotateToken() }
+            }
+            Button(Copy.Mcp.cancel, role: .cancel) {}
+        } message: {
+            Text("connected local clients will get 401 until you paste the new config snippet.")
+        }
+    }
+
+    private var endpointLabel: String {
+        if let url = localStatus.endpointURL {
+            return url.absoluteString
+        }
+        return "http://127.0.0.1:\(UnkernelMcpServer.defaultPort)/mcp"
+    }
+
+    private var relayStatusText: String {
+        if store.snapshot.mcpPaused { return "paused" }
+        switch relay.state {
+        case .connected: return "connected"
+        case .connecting: return "connecting…"
+        case .disconnected: return model.settings.hasAPIKey ? "disconnected" : "sign in required"
+        case .paused: return "paused"
+        case .failed: return "failed"
+        }
+    }
+
+    private var relayStatusColor: Color {
+        if store.snapshot.mcpPaused { return CobaltColor.collection }
+        switch relay.state {
+        case .connected: return CobaltColor.success
+        case .connecting, .paused: return CobaltColor.collection
+        case .failed: return CobaltColor.errorText
+        case .disconnected: return .secondary
+        }
+    }
+
+    private func syncBridge() async {
+        bridgeNote = nil
+        await store.applyBridgeSettings(
+            localMcpEnabled: model.settings.unkernelLocalMcpEnabled,
+            localMcpAllowLan: model.settings.unkernelLocalMcpAllowLan,
+            relayEnabled: model.settings.unkernelRelayEnabled,
+            relayAllowRemoteBox: model.settings.unkernelRelayAllowRemoteBox,
+            apiBaseURL: model.settings.serverURL,
+            apiKey: model.settings.apiKey()
+        )
+    }
+
+    private func copySnippet(json: Bool) async {
+        do {
+            let snippets = try await store.localMcpSnippets()
+            Pasteboard.copy(json ? snippets.mcpServersJSON : snippets.claudeCodeCLI)
+            if json {
+                copiedJSON = true
+                copiedCLI = false
+            } else {
+                copiedCLI = true
+                copiedJSON = false
+            }
+        } catch {
+            bridgeNote = nil
+        }
+    }
+
+    private func rotateToken() async {
+        rotating = true
+        defer { rotating = false }
+        do {
+            _ = try await store.rotateLocalMcpToken()
+            copiedCLI = false
+            copiedJSON = false
+            bridgeNote = "token rotated — copy a fresh config snippet."
+        } catch {
+            bridgeNote = nil
+        }
     }
 }
 

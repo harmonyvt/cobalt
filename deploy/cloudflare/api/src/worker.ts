@@ -125,6 +125,9 @@ export interface WorkerEnv {
     SEVENTV_GATE?: DurableObjectNamespace;
     // Alarm-driven large-file stream ingest (src/stream-ingest-do.ts): one object per studio session.
     STREAM_INGEST?: DurableObjectNamespace;
+    // Phase 3A: the DeviceKernelRelay Durable Object namespace (one object, "main"), bridging attached iPhone/Mac
+    // Unkernel Linux VMs for kernel.* MCP tools and device-first box.* routing.
+    KERNEL_RELAY?: DurableObjectNamespace;
     // Section 62.1: the hosts an https media ref may name (comma separated); default cdn.7tv.app and the house hosts.
     MEDIA_HOSTS?: string;
     // The most one swarm's dollar cap may be (default 10), and the dollars all swarms may spend per UTC day (default 5).

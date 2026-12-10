@@ -106,7 +106,7 @@ export type OpCall = {
 // The PostHog session id the app sent: a UUID (the SDK's are UUIDv7). Anything else is dropped.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const cleanId = (v: string | null | undefined): string | null => (v && UUID.test(v.trim()) ? v.trim().toLowerCase() : null);
-const cleanClient = (v: string | null | undefined): string | null => (v && /^(ios|ipados|macos|web)$/i.test(v.trim()) ? v.trim().toLowerCase() : null);
+export const cleanClient = (v: string | null | undefined): string | null => (v && /^(ios|ipados|macos|web)$/i.test(v.trim()) ? v.trim().toLowerCase() : null);
 
 // Who an HTTP call came from, from its caller and the app's headers.
 export function httpSurface(caller: "key" | "service" | "chat" | "open", request: Request | undefined): OpSurface {
@@ -237,4 +237,46 @@ export function swarmEvent(stage: SwarmStage, swarm: string, ts: number, detail:
         else if (Array.isArray(v) && v.every((x) => typeof x === "string")) flat[k] = v.slice(0, 30);
     }
     return makeEvent("swarm", ts, { ...flat, stage, swarm, thread: `swarm:${swarm}` });
+}
+
+// ---- unkernel / device kernel relay / box routing -------------------------------------------------------------------
+
+export type KernelRelayStage = "connected" | "disconnected" | "rpc" | "rpc_timeout" | "rpc_cancelled" | "offline";
+
+// Strip accidental credential substrings (`Api-Key ...`, `Bearer ...`) before clipping.
+const SECRET_VALUE_RE = /(?:api[-_]?key|bearer)(?:\s*[:=]\s*|\s+)\S+/gi;
+const SECRET_LABEL_RE = /(?:api[-_]?key|bearer)/gi;
+const MAX_DETAIL_CHARS = 200;
+
+function sanitizeDetailString(s: string): string {
+    return s.replace(SECRET_VALUE_RE, "[redacted]").replace(SECRET_LABEL_RE, "[redacted]").slice(0, MAX_DETAIL_CHARS);
+}
+
+function sanitizeDetail(detail: Record<string, unknown>): Record<string, unknown> {
+    const flat: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(detail)) {
+        if (v === null || v === undefined) continue;
+        if (typeof v === "boolean") flat[k] = v;
+        else if (typeof v === "number" && Number.isFinite(v)) flat[k] = v;
+        else if (typeof v === "string") flat[k] = sanitizeDetailString(v);
+        else if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
+            flat[k] = v.slice(0, 30).map((x) => sanitizeDetailString(x));
+        }
+    }
+    return flat;
+}
+
+// DeviceKernelRelay lifecycle & RPC telemetry. Flat primitives only; never raw device names, commands, or secrets.
+export function kernelRelayEvent(stage: KernelRelayStage, ts: number, detail: Record<string, unknown> = {}): PostHogEvent {
+    return makeEvent("kernel_relay", ts, { ...sanitizeDetail(detail), stage });
+}
+
+// Unified box.* routing telemetry (device vs cloud, transfer mode, latency). Never commands, paths, or file bytes.
+export function boxRouteEvent(ts: number, detail: Record<string, unknown> = {}): PostHogEvent {
+    return makeEvent("box_route", ts, sanitizeDetail(detail));
+}
+
+// Unkernel R2 manifest / rootfs asset hosting telemetry. Never arbitrary user-supplied paths or secrets.
+export function unkernelAssetEvent(ts: number, detail: Record<string, unknown> = {}): PostHogEvent {
+    return makeEvent("unkernel_asset", ts, sanitizeDetail(detail));
 }

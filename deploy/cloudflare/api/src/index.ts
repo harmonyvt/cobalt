@@ -57,6 +57,8 @@ export { ChatAgent } from "./chat-agents-do";
 export { Swarm } from "./swarm-do";
 export { SevenTvGate } from "./seventv-gate-do";
 export { StreamIngest } from "./stream-ingest-do";
+// On-device Unkernel Linux VM WebSocket relay (Phase 3A): one object, "main".
+export { DeviceKernelRelay } from "./kernel-relay";
 export { ContainerProxy } from "@cloudflare/containers";
 
 export interface Env extends WorkerEnv {

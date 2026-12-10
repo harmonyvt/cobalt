@@ -1,0 +1,27 @@
+# BuildKit per-Dockerfile ignore for deploy/unkernel/Dockerfile.rootfs
+# (keeps the build context minimal and allows deploy/unkernel/{bin,shims} + deploy/cloudflare/ytdlp).
+*
+
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!web/package.json
+!packages/api-client/package.json
+!packages/version-info
+!packages/version-info/**
+!api
+!api/**
+!deploy/cloudflare/api/helper
+!deploy/cloudflare/api/helper/**
+!deploy/cloudflare/ytdlp/server.mjs
+!deploy/unkernel/shims
+!deploy/unkernel/shims/**
+!deploy/unkernel/bin
+!deploy/unkernel/bin/**
+!deploy/unkernel/fx-config
+!deploy/unkernel/fx-config/**
+
+**/node_modules
+**/.DS_Store
+**/.env
+**/.env.*

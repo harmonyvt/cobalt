@@ -1,0 +1,10 @@
+{
+  "name": "isolated-vm",
+  "version": "6.0.2-unkernel-shim.1",
+  "description": "Pure-JS node:vm drop-in shim for isolated-vm inside Unkernel (WASM Linux)",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}

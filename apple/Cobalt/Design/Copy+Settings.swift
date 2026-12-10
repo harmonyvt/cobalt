@@ -13,7 +13,7 @@ extension Copy {
         static let accountDetail = "your server, and how this device signs in"
         static let downloadsDetail = "saving, offline copies, photos and library sync"
         static let mediaDetail = "webp quality, post frames, private links and hidden posts"
-        static let liveDetail = "live activity, claude and chatgpt, diagnostics and feel"
+        static let liveDetail = "linux, mcp, live activity, diagnostics and feel"
 
         /// The group the hub row belongs to, for voiceover: "account & server, your server, and how …".
         static func rowLabel(_ title: String, _ detail: String) -> String { "\(title), \(detail)" }

@@ -1,0 +1,13 @@
+{
+  "unkernel": "0.3.0-261208-e33fa0c",
+  "xterm": "5.5.0",
+  "xtermAddonFit": "0.10.0",
+  "files": {
+    "web.mjs": "6444d3a40ed733c51743ba54b4561840845aad6574b2abadb7e1864cfca196d7",
+    "_chunks/core.mjs": "0bc429d2c4170ed77f3eacac3e0dd378ad47b23b6ab28973e69426e4a079ef75",
+    "unkernel.wasm": "d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e",
+    "xterm.mjs": "970e106e7a12460682ffbf108e6fc8f6211e8833c8c08f9f00ecf36e0f660df1",
+    "xterm-addon-fit.mjs": "3afb109ec5f6453ea7cbe3d75b8a116a1e5cc594c88cef48e799e0ab9d0e3bb5",
+    "xterm.css": "4e48e2b10632569325d0f0b5134bf3bf184cba3a7f288eff20d50a8a7ca45956"
+  }
+}

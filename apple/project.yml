@@ -42,6 +42,18 @@ targets:
     supportedDestinations: [iOS, macOS]
     sources:
       - path: Cobalt
+        excludes:
+          - "Resources/Unkernel/**"
+          - "Resources/Unkernel"
+    postCompileScripts:
+      - name: Copy Unkernel Web Assets
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SRC="${SRCROOT}/Cobalt/Resources/Unkernel"
+          DEST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/UnkernelWebAssets"
+          mkdir -p "${DEST}"
+          rsync -a --delete --exclude '.DS_Store' --exclude '.gitignore' "${SRC}/" "${DEST}/"
     dependencies:
       - package: CobaltKit
       - package: PostHog
@@ -78,6 +90,9 @@ targets:
         # cookie through if WebKit blocks it (the app's web views only ever show Twitch's player).
         NSCrossWebsiteTrackingUsageDescription: lets you stay signed in to twitch in the stream player, so your subscriptions work there.
         NSFaceIDUsageDescription: capystore asks for face id before showing hidden posts.
+        NSLocalNetworkUsageDescription: capystore can expose an optional local mcp server on your wi-fi so tools like claude code or t3 code can run commands in your on-device linux kernel.
+        NSBonjourServices:
+          - _capystore-mcp._tcp
         NSPhotoLibraryAddUsageDescription: capystore saves videos you choose to your photos.
         # The photos album (CONTRACT-SYNC.md decision 7): putting an asset in an album needs full
         # read-write access. The app target only; the share extension stays add-only.
@@ -141,6 +156,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: YES
+        # Required by Copy Unkernel Web Assets postCompileScript writing UnkernelWebAssets into the bundle.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         "CODE_SIGN_ENTITLEMENTS[sdk=iphone*]": Config/Cobalt-iOS.entitlements
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Config/Cobalt-macOS.entitlements
 

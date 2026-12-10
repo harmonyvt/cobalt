@@ -1,0 +1,395 @@
+import Foundation
+import Testing
+@testable import CobaltKit
+
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+
+@Suite("UnkernelLLM Schema, Transcript & FoundationModels Tests")
+struct UnkernelLLMSchemaAndTranscriptTests {
+    // MARK: - fx's Real 6-Tool OpenAI JSON Schemas
+
+    private static let fxTools: [OpenAITool] = [
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "shell",
+                description: "Execute a shell command inside the workspace.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "command": .object([
+                            "type": .string("string"),
+                            "description": .string("The shell command to run."),
+                        ]),
+                        "cwd": .object([
+                            "type": .string("string"),
+                            "description": .string("Optional working directory."),
+                        ]),
+                        "timeout_ms": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum command timeout in milliseconds."),
+                            "minimum": .int(100),
+                            "maximum": .int(300_000),
+                        ]),
+                    ]),
+                    "required": .array([.string("command")]),
+                ]
+            )
+        ),
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "read",
+                description: "Read file contents from disk with optional line range.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "path": .object([
+                            "type": .string("string"),
+                            "description": .string("Path to the file to read."),
+                        ]),
+                        "offset": .object([
+                            "type": .string("integer"),
+                            "description": .string("1-based starting line number."),
+                            "minimum": .int(1),
+                        ]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of lines to return."),
+                            "minimum": .int(1),
+                        ]),
+                    ]),
+                    "required": .array([.string("path")]),
+                ]
+            )
+        ),
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "write",
+                description: "Create or overwrite a file with UTF-8 content.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "path": .object([
+                            "type": .string("string"),
+                            "description": .string("Destination file path."),
+                        ]),
+                        "content": .object([
+                            "type": .string("string"),
+                            "description": .string("Full content to write to the file."),
+                        ]),
+                    ]),
+                    "required": .array([.string("path"), .string("content")]),
+                ]
+            )
+        ),
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "edit",
+                description: "Perform an exact text replacement inside an existing file.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "path": .object([
+                            "type": .string("string"),
+                            "description": .string("Target file path."),
+                        ]),
+                        "old_string": .object([
+                            "type": .string("string"),
+                            "description": .string("Exact substring to replace."),
+                        ]),
+                        "new_string": .object([
+                            "type": .string("string"),
+                            "description": .string("Replacement text."),
+                        ]),
+                        "replace_all": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Replace every occurrence when true."),
+                        ]),
+                    ]),
+                    "required": .array([.string("path"), .string("old_string"), .string("new_string")]),
+                ]
+            )
+        ),
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "grep",
+                description: "Search file contents with a regular expression.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "pattern": .object([
+                            "type": .string("string"),
+                            "description": .string("Regex pattern to match."),
+                        ]),
+                        "path": .object([
+                            "type": .string("string"),
+                            "description": .string("Directory or file to search."),
+                        ]),
+                        "glob": .object([
+                            "type": .string("string"),
+                            "description": .string("Optional file glob filter."),
+                        ]),
+                        "case_sensitive": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Whether matching is case sensitive."),
+                        ]),
+                        "output_mode": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("content"), .string("files_with_matches"), .string("count")]),
+                        ]),
+                    ]),
+                    "required": .array([.string("pattern")]),
+                ]
+            )
+        ),
+        OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "find",
+                description: "Find files matching glob patterns.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object([
+                        "pattern": .object([
+                            "type": .string("string"),
+                            "description": .string("Glob pattern such as **/*.swift."),
+                        ]),
+                        "path": .object([
+                            "type": .string("string"),
+                            "description": .string("Root directory to search."),
+                        ]),
+                        "exclude": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Optional glob patterns to exclude."),
+                        ]),
+                        "max_results": .object([
+                            "type": .string("integer"),
+                            "minimum": .int(1),
+                            "maximum": .int(1000),
+                        ]),
+                    ]),
+                    "required": .array([.string("pattern")]),
+                ]
+            )
+        ),
+    ]
+
+    #if canImport(FoundationModels)
+    @Test func convertsAllSixFxToolSchemasToGenerationSchema() throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let definitions = try OpenAIJSONSchemaConverter.makeToolDefinitions(from: Self.fxTools)
+        #expect(definitions.count == 6)
+        #expect(definitions.map(\.name) == ["shell", "read", "write", "edit", "grep", "find"])
+
+        // Ensure every compiled GenerationSchema round-trips via Codable cleanly
+        let encoder = JSONEncoder()
+        for def in definitions {
+            let encoded = try encoder.encode(def.parameters)
+            #expect(!encoded.isEmpty)
+        }
+    }
+
+    @Test func convertsNestedObjectsArraysEnumsRefsAndNullables() throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+
+        let complexParameters: [String: OpenAIJSONValue] = [
+            "type": .string("object"),
+            "$defs": .object([
+                "Filter": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "field": .object(["type": .string("string")]),
+                        "op": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("eq"), .string("ne"), .string("contains")]),
+                        ]),
+                    ]),
+                    "required": .array([.string("field"), .string("op")]),
+                ]),
+            ]),
+            "properties": .object([
+                "query": .object(["type": .string("string")]),
+                "score": .object([
+                    "type": .string("number"),
+                    "minimum": .double(0.0),
+                    "maximum": .double(1.0),
+                ]),
+                "nullable_tag": .object([
+                    "type": .array([.string("string"), .string("null")]),
+                ]),
+                "filters": .object([
+                    "type": .string("array"),
+                    "minItems": .int(0),
+                    "maxItems": .int(10),
+                    "items": .object(["$ref": .string("#/$defs/Filter")]),
+                ]),
+                "nested": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "enabled": .object(["type": .string("boolean")]),
+                    ]),
+                    "required": .array([.string("enabled")]),
+                ]),
+            ]),
+            "required": .array([.string("query")]),
+        ]
+
+        let schema = try OpenAIJSONSchemaConverter.makeGenerationSchema(
+            name: "search-complex.v2",
+            description: "Complex search schema",
+            parameters: complexParameters
+        )
+        let data = try JSONEncoder().encode(schema)
+        #expect(!data.isEmpty)
+    }
+
+    @Test func transcriptBuilderTranslatesConversationAndTrimsOldMiddleTurns() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let toolDefs = try OpenAIJSONSchemaConverter.makeToolDefinitions(from: [Self.fxTools[0]])
+        let bigOutput = String(repeating: "log line output 0123456789\n", count: 80)
+
+        let messages: [OpenAIMessage] = [
+            .system("You are a concise coding assistant."),
+            .user("First turn question"),
+            .assistant(nil, toolCalls: [
+                OpenAIToolCall(
+                    id: "call_old",
+                    type: "function",
+                    function: OpenAIFunctionCall(name: "shell", arguments: "{\"command\":\"ls -la\"}")
+                ),
+            ]),
+            .tool(callId: "call_old", content: bigOutput),
+            .assistant("First turn summary."),
+            .user("Latest question that must be preserved!"),
+        ]
+
+        // Full build without tight budget preserves all 6 entries
+        let entries = OpenAITranscriptBuilder.buildEntries(messages: messages, toolDefinitions: toolDefs)
+        #expect(entries.count == 6)
+
+        // Tight budget forces trimming of large middle tool output / old middle turn while preserving system + latest user prompt
+        let guarded = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: toolDefs,
+            contextSize: 512,
+            reserveResponseTokens: 128
+        )
+        #expect(guarded.trimmedEntryCount > 0)
+        #expect(guarded.estimatedInputTokens <= 384)
+        #expect(guarded.transcript.count >= 2)
+        if case .instructions = guarded.transcript.first {
+            // Instructions preserved
+        } else {
+            Issue.record("Expected leading instructions entry to be preserved")
+        }
+        if case let .prompt(lastPrompt) = guarded.transcript.last {
+            #expect(lastPrompt.description.contains("Latest question that must be preserved!"))
+        } else {
+            Issue.record("Expected latest user prompt to be preserved")
+        }
+    }
+
+    @Test func transcriptBuilderThrowsContextLengthExceededWhenMinimalPromptExceedsBudget() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let hugePrompt = String(repeating: "token ", count: 1500)
+        let messages: [OpenAIMessage] = [
+            .system("System instructions."),
+            .user(hugePrompt),
+        ]
+
+        await #expect(throws: UnkernelLLMError.self) {
+            _ = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+                messages: messages,
+                toolDefinitions: [],
+                contextSize: 512,
+                reserveResponseTokens: 128
+            )
+        }
+    }
+
+    @Test func channelEventDecoderExtractsResponseToolCallsReasoningAndUsage() {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let appendEv = LanguageModelExecutorGenerationChannel.Event.response(
+            entryID: "e1",
+            action: .appendText("Hello ", segmentID: "s1", tokenCount: 2)
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(appendEv)
+                == .responseAppendText(entryID: "e1", segmentID: "s1", text: "Hello ")
+        )
+
+        let replaceEv = LanguageModelExecutorGenerationChannel.Event.response(
+            entryID: "e1",
+            action: .replaceTextSegment("Hello world", segmentID: "s1", tokenCount: 3)
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(replaceEv)
+                == .responseReplaceText(entryID: "e1", segmentID: "s1", text: "Hello world")
+        )
+
+        let toolEv = LanguageModelExecutorGenerationChannel.Event.toolCalls(
+            entryID: "e2",
+            action: .toolCall(
+                id: "fm_call_1",
+                name: "read",
+                action: .appendArguments("{\"path\":\"README.md\"}", tokenCount: 6)
+            )
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(toolEv)
+                == .toolCallArguments(entryID: "e2", id: "fm_call_1", name: "read", argumentsDelta: "{\"path\":\"README.md\"}")
+        )
+
+        let removeEv = LanguageModelExecutorGenerationChannel.Event.toolCalls(
+            entryID: "e2",
+            action: .removeToolCall(id: "fm_call_1")
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(removeEv)
+                == .toolCallRemoved(entryID: "e2", id: "fm_call_1")
+        )
+
+        let usageEv = LanguageModelExecutorGenerationChannel.Event.response(
+            entryID: "e1",
+            action: .updateUsage(
+                input: .init(totalTokenCount: 120, cachedTokenCount: 10),
+                output: .init(totalTokenCount: 45, reasoningTokenCount: 0)
+            )
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(usageEv)
+                == .usage(inputTokens: 120, outputTokens: 45)
+        )
+
+        let reasoningEv = LanguageModelExecutorGenerationChannel.Event.reasoning(
+            entryID: "e3",
+            action: .appendText("checking files", segmentID: "r1", tokenCount: 2)
+        )
+        #expect(
+            FoundationModelsChannelEventDecoder.decode(reasoningEv)
+                == .reasoningAppendText(entryID: "e3", segmentID: "r1", text: "checking files")
+        )
+    }
+
+    @Test func liveFoundationModelsBackendStatusCheck() async {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let backend = FoundationModelsBackend()
+        let status = await backend.status()
+
+        #expect(!status.variantName.isEmpty)
+        if status.available {
+            #expect(status.contextSize > 0)
+            #expect(status.reason == nil)
+        } else {
+            #expect(status.reason != nil)
+            #expect(!(status.reason ?? "").isEmpty)
+        }
+    }
+    #endif
+}

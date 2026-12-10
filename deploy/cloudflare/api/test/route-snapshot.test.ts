@@ -241,6 +241,13 @@ export const PATHS: string[] = [
     `/live/swarms/${ID16}`,
     `/live/swarms/${ID16}/push`,
     "/live/swarms/bad",
+    // added with Phase 3A (device kernel relay): bridge WebSocket upgrade and status
+    "/kernel/bridge",
+    "/kernel/status",
+    // added with Unkernel R2 rootfs hosting: manifest and resumable binary assets
+    "/unkernel/manifest",
+    "/unkernel/assets/alpine-cobalt.erofs",
+    "/unkernel/assets/bad.txt",
     "/nope",
 ];
 

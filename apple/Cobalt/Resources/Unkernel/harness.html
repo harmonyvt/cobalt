@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Capystore Unkernel Compute Bridge</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #000000;
+      color: #e8e8ec;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    #status {
+      padding: 8px 10px;
+      border-bottom: 1px solid #222222;
+      color: #34d399;
+    }
+    #log {
+      margin: 0;
+      padding: 8px 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #8f8f8f;
+    }
+  </style>
+</head>
+<body>
+  <div id="status">Unkernel compute bridge loading…</div>
+  <pre id="log"></pre>
+  <script type="module" src="./harness.mjs"></script>
+</body>
+</html>

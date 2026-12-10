@@ -1,0 +1,220 @@
+import Foundation
+
+/// Off-main helper that safely creates or merges `/mnt/io/.fx/settings.json` inside the Unkernel
+/// workspace with `apple-local` and `mac-lan` provider definitions while preserving all existing
+/// user cloud API keys, custom providers, and unrelated settings.
+public enum FxSettingsWriter: Sendable {
+    public static let defaultProxyBaseURL = "http://127.0.0.1:11435"
+    public static let appleLocalProviderKey = "apple-local"
+    public static let macLanProviderKey = "mac-lan"
+
+    public struct Configuration: Sendable, Equatable {
+        /// Guest-side loopback URL forwarded via Wisp to `UnkernelLLMServer` (default: `http://127.0.0.1:11435`).
+        public var proxyBaseURL: String
+        /// Live on-device Apple `FoundationModels` capability snapshot.
+        public var appleStatus: UnkernelAppleModelStatus
+        /// Active model identifier for the Mac / LAN server (e.g. `qwen3-coder:30b`).
+        public var lanModelName: String
+        /// Context window advertised in `fx` metadata for `mac-lan`.
+        public var lanContextWindow: Int
+        /// Whether the configured LAN model supports OpenAI tool calling.
+        public var lanSupportsToolUse: Bool
+        /// Whether the configured LAN model supports vision inputs.
+        public var lanSupportsVision: Bool
+        /// Optional active preset to select as `fx`'s default `provider` / `models[...]` entry.
+        /// When `nil`, existing active `provider` and `models` selections are preserved verbatim.
+        public var activePreset: UnkernelLLMProviderPreset?
+
+        public init(
+            proxyBaseURL: String = FxSettingsWriter.defaultProxyBaseURL,
+            appleStatus: UnkernelAppleModelStatus,
+            lanModelName: String = "qwen3-coder:30b",
+            lanContextWindow: Int = 32768,
+            lanSupportsToolUse: Bool = true,
+            lanSupportsVision: Bool = false,
+            activePreset: UnkernelLLMProviderPreset? = nil
+        ) {
+            self.proxyBaseURL = proxyBaseURL
+            self.appleStatus = appleStatus
+            self.lanModelName = lanModelName
+            self.lanContextWindow = lanContextWindow
+            self.lanSupportsToolUse = lanSupportsToolUse
+            self.lanSupportsVision = lanSupportsVision
+            self.activePreset = activePreset
+        }
+    }
+
+    public enum WriterError: Error, LocalizedError, Sendable, Equatable {
+        case rootNotJSONObject
+
+        public var errorDescription: String? {
+            switch self {
+            case .rootNotJSONObject:
+                return "Existing .fx/settings.json root must be a JSON object."
+            }
+        }
+    }
+
+    /// Resolves `<workspaceRoot>/.fx/settings.json` (mounted at `/mnt/io/.fx/settings.json` inside Linux).
+    public static func settingsFileURL(workspaceRoot: URL) -> URL {
+        workspaceRoot
+            .appendingPathComponent(".fx", isDirectory: true)
+            .appendingPathComponent("settings.json", isDirectory: false)
+    }
+
+    /// Reads `<workspaceRoot>/.fx/settings.json` off-main if it exists.
+    public static func readSettings(workspaceRoot: URL) throws -> [String: OpenAIJSONValue]? {
+        MainThreadGuard.assertOffMain()
+        let fileURL = settingsFileURL(workspaceRoot: workspaceRoot)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try parseObject(from: data)
+    }
+
+    /// Reads (if present), safely merges, and atomically writes `<workspaceRoot>/.fx/settings.json`.
+    @discardableResult
+    public static func writeSettings(
+        workspaceRoot: URL,
+        configuration: Configuration
+    ) throws -> URL {
+        MainThreadGuard.assertOffMain()
+        let fileURL = settingsFileURL(workspaceRoot: workspaceRoot)
+        let dirURL = fileURL.deletingLastPathComponent()
+
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
+
+        let existingData: Data?
+        if fm.fileExists(atPath: fileURL.path) {
+            existingData = try Data(contentsOf: fileURL)
+        } else {
+            existingData = nil
+        }
+
+        let mergedData = try mergeSettingsData(existingData, configuration: configuration)
+        try mergedData.write(to: fileURL, options: [.atomic])
+        return fileURL
+    }
+
+    /// Pure JSON merge function: preserves all existing top-level fields, user providers, API keys,
+    /// and custom models while upserting `apple-local` and `mac-lan` provider entries.
+    public static func mergeSettingsData(
+        _ existingData: Data?,
+        configuration: Configuration
+    ) throws -> Data {
+        MainThreadGuard.assertOffMain()
+
+        var root: [String: OpenAIJSONValue]
+        if let existingData, !existingData.isEmpty {
+            root = try parseObject(from: existingData)
+        } else {
+            root = [:]
+        }
+
+        var providers = root["providers"]?.objectValue ?? [:]
+
+        let normalizedBase = normalizedBaseURL(configuration.proxyBaseURL)
+        let appleModelID = configuration.appleStatus.modelID
+        let appleContextWindow = configuration.appleStatus.contextSize > 0
+            ? configuration.appleStatus.contextSize
+            : 4096
+
+        let appleModelMeta: OpenAIJSONValue = .object([
+            "context_window": .int(appleContextWindow),
+            "supports_tool_use": .bool(configuration.appleStatus.supportsToolCalling),
+            "supports_vision": .bool(configuration.appleStatus.supportsVision),
+        ])
+
+        var appleMetadataDict: [String: OpenAIJSONValue] = [
+            appleModelID: appleModelMeta,
+        ]
+        if appleModelID != "apple-on-device" {
+            appleMetadataDict["apple-on-device"] = appleModelMeta
+        }
+
+        providers[appleLocalProviderKey] = .object([
+            "protocol": .string("openai-chat-completions"),
+            "base_url": .string("\(normalizedBase)/apple/v1"),
+            "auth": .object(["type": .string("none")]),
+            "model_metadata": .object(appleMetadataDict),
+        ])
+
+        let trimmedLanModel = configuration.lanModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lanModelKey = trimmedLanModel.isEmpty ? "qwen3-coder:30b" : trimmedLanModel
+
+        // Preserve any extra user-defined model_metadata entries inside `mac-lan`
+        var lanMetadataDict = providers[macLanProviderKey]?.objectValue?["model_metadata"]?.objectValue ?? [:]
+        lanMetadataDict[lanModelKey] = .object([
+            "context_window": .int(max(1024, configuration.lanContextWindow)),
+            "supports_tool_use": .bool(configuration.lanSupportsToolUse),
+            "supports_vision": .bool(configuration.lanSupportsVision),
+        ])
+
+        providers[macLanProviderKey] = .object([
+            "protocol": .string("openai-chat-completions"),
+            "base_url": .string("\(normalizedBase)/lan/v1"),
+            "auth": .object(["type": .string("none")]),
+            "model_metadata": .object(lanMetadataDict),
+        ])
+
+        root["providers"] = .object(providers)
+
+        if let preset = configuration.activePreset {
+            var models = root["models"]?.objectValue ?? [:]
+            switch preset {
+            case .appleLocal:
+                root["provider"] = .string(appleLocalProviderKey)
+                models[appleLocalProviderKey] = .string(appleModelID)
+                root["models"] = .object(models)
+
+            case .macLan:
+                root["provider"] = .string(macLanProviderKey)
+                models[macLanProviderKey] = .string(lanModelKey)
+                root["models"] = .object(models)
+
+            case .cloud:
+                // Only switch away if currently pointing at a local preset; never clobber an active cloud provider.
+                let current = root["provider"]?.stringValue
+                if current == appleLocalProviderKey || current == macLanProviderKey {
+                    let cloudCandidates = providers.keys
+                        .filter { $0 != appleLocalProviderKey && $0 != macLanProviderKey }
+                        .sorted()
+                    if let restored = cloudCandidates.first {
+                        root["provider"] = .string(restored)
+                    } else {
+                        root.removeValue(forKey: "provider")
+                    }
+                }
+            }
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var encoded = try encoder.encode(OpenAIJSONValue.object(root))
+        encoded.append(0x0A) // trailing newline
+        return encoded
+    }
+
+    private static func parseObject(from data: Data) throws -> [String: OpenAIJSONValue] {
+        let decoded = try JSONDecoder().decode(OpenAIJSONValue.self, from: data)
+        guard case let .object(dict) = decoded else {
+            throw WriterError.rootNotJSONObject
+        }
+        return dict
+    }
+
+    private static func normalizedBaseURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed.isEmpty ? defaultProxyBaseURL : trimmed
+    }
+}
+
+/// Alias matching design doc references to `FxSettingsManager`.
+public typealias FxSettingsManager = FxSettingsWriter

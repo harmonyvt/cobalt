@@ -257,7 +257,12 @@ struct HomeScreen: View {
     ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                storageHeader
+                HStack(alignment: .center, spacing: 8) {
+                    storageHeader
+                    Spacer(minLength: 6)
+                    computeRoutePill
+                }
+                computeReceiptChip
                 surface(sample: sample)
                 strataCore(column: column)
             }
@@ -282,8 +287,20 @@ struct HomeScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     #if os(iOS)
-                    storageHeader
+                    HStack(alignment: .center, spacing: 8) {
+                        storageHeader
+                        Spacer(minLength: 6)
+                        computeRoutePill
+                    }
+                    #else
+                    if showsComputeRoute {
+                        HStack(alignment: .center, spacing: 8) {
+                            computeRoutePill
+                            Spacer(minLength: 6)
+                        }
+                    }
                     #endif
+                    computeReceiptChip
                     strataCore(column: column)
                 }
                 .padding(.horizontal, 20)
@@ -323,6 +340,44 @@ struct HomeScreen: View {
             .foregroundStyle(CobaltColor.caption)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
+    }
+
+    private var showsComputeRoute: Bool {
+        model.settings.computeEngineMode != .cloud && model.unkernel.snapshot.isSupported
+    }
+
+    @ViewBuilder
+    private var computeRoutePill: some View {
+        if showsComputeRoute {
+            HomeComputeRoutePill(
+                mode: model.settings.computeEngineMode,
+                isBooting: model.unkernel.isBootingForCapture,
+                onOpenFxChat: {
+                    Breadcrumbs.add("unkernel.entry", ["from": .string("home_pill")])
+                    model.unkernel.desiredTerminalSection = "chat"
+                    model.selectedTab = .terminal
+                },
+                onOpenTerminal: {
+                    Breadcrumbs.add("unkernel.entry", ["from": .string("home_pill")])
+                    model.unkernel.desiredTerminalSection = "shell"
+                    model.selectedTab = .terminal
+                },
+                onSwitchToCloud: {
+                    model.settings.computeEngineMode = .cloud
+                    Analytics.event("unkernel_settings_changed", values: [
+                        "setting": .string("compute_mode"),
+                        "value": .string(ComputeEngineMode.cloud.rawValue),
+                    ])
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var computeReceiptChip: some View {
+        if showsComputeRoute, let receipt = model.unkernel.lastRouteReceipt {
+            HomeComputeReceiptChip(receipt: receipt)
+        }
     }
 
     private func surface(sample: (media: StoredMedia, layerTitle: String?, isDefault: Bool)?) -> some View {
@@ -543,3 +598,122 @@ private struct HomeSavePane: ViewModifier {
 #if os(macOS)
 private struct MediaSheetID: Identifiable { let id: String }
 #endif
+
+/// Compact Liquid Glass compute-route indicator shown near the Capture header when on-device Unkernel
+/// routing (`hybrid` or `unkernel`) is active. Uses narrow value inputs (ARCHITECTURE.md Rule 3) and
+/// Clear Liquid Glass without opaque backing (Rule 18).
+private struct HomeComputeRoutePill: View {
+    let mode: ComputeEngineMode
+    let isBooting: Bool
+    let onOpenFxChat: () -> Void
+    let onOpenTerminal: () -> Void
+    let onSwitchToCloud: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var tint: Color {
+        if isBooting { return CobaltColor.collection }
+        return mode == .unkernel ? CobaltColor.success : CobaltColor.linkBlue
+    }
+
+    private var title: String {
+        if isBooting { return "booting local linux…" }
+        return mode == .unkernel ? "local · res. ip" : "hybrid · local + cloud"
+    }
+
+    private var symbol: String {
+        if isBooting { return "circle.dotted.circle" }
+        return mode == .unkernel ? "terminal" : "arrow.triangle.branch"
+    }
+
+    var body: some View {
+        Menu {
+            Button("open local fx chat", systemImage: "sparkles", action: onOpenFxChat)
+            Button("open terminal", systemImage: Symbol.PhoneNav.terminal, action: onOpenTerminal)
+            Divider()
+            Button("switch to cloud", systemImage: "cloud", action: onSwitchToCloud)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .symbolEffect(.pulse, options: .repeating, isActive: isBooting && !reduceMotion)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(CobaltType.pill)
+                    .foregroundStyle(CobaltColor.text)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .glassEffect(.regular.tint(tint.opacity(0.14)).interactive(), in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(tint.opacity(0.32), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+        } primaryAction: {
+            onOpenFxChat()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityHint("opens local fx chat, or hold for route options")
+        .accessibilityIdentifier("home.computeRoutePill")
+    }
+}
+
+/// Unobtrusive 1-line execution receipt shown for 60 seconds after a routed Capture request settles.
+private struct HomeComputeReceiptChip: View {
+    let receipt: ComputeRouteReceipt
+
+    private static let displayWindow: TimeInterval = 60
+
+    var body: some View {
+        let expiresAt = receipt.timestamp.addingTimeInterval(Self.displayWindow)
+        TimelineView(.explicit([receipt.timestamp, expiresAt])) { context in
+            let age = context.date.timeIntervalSince(receipt.timestamp)
+            if age >= -5, age < Self.displayWindow, let summary = receiptSummary {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(summary.ink)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(summary.text)
+                        .font(CobaltType.badge)
+                        .foregroundStyle(summary.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if receipt.elapsedMs > 0 {
+                        Text("\(receipt.elapsedMs) ms")
+                            .font(CobaltType.badge)
+                            .monospacedDigit()
+                            .foregroundStyle(CobaltColor.caption)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .glassEffect(.regular.tint(summary.ink.opacity(0.10)), in: .capsule)
+                .overlay {
+                    Capsule()
+                        .strokeBorder(summary.ink.opacity(0.24), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("home.computeReceiptChip")
+            }
+        }
+    }
+
+    private var receiptSummary: (text: String, ink: Color)? {
+        switch receipt.origin {
+        case .localResidential:
+            return ("ran locally · 0 cf", CobaltColor.success)
+        case .cloudFallback:
+            let cleaned = receipt.fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let text = cleaned.isEmpty ? "fell back to cloud" : "fell back to cloud (\(cleaned))"
+            return (text, CobaltColor.collection)
+        case .cloudDirect:
+            return nil
+        }
+    }
+}

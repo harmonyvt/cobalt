@@ -5072,6 +5072,159 @@
         }
       }
     },
+    "/kernel/bridge": {
+      "get": {
+        "operationId": "kernel.bridge",
+        "summary": "Device kernel bridge WebSocket upgrade (GET /kernel/bridge).",
+        "tags": [
+          "kernel"
+        ],
+        "responses": {
+          "default": {
+            "description": "the handler's own response (see the contract)"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "worker",
+          "cors": false,
+          "no_store": true,
+          "raw": true,
+          "input": "read by the handler",
+          "ai": "hidden"
+        }
+      }
+    },
+    "/kernel/status": {
+      "get": {
+        "operationId": "kernel.status",
+        "summary": "Check whether Harmony's on-device Unkernel Linux VM (iPhone/Mac) is attached and list connected or recently seen devices.",
+        "tags": [
+          "kernel"
+        ],
+        "responses": {
+          "200": {
+            "description": "success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "connected": {
+                      "type": "boolean",
+                      "description": "true when at least one device kernel bridge socket is online"
+                    },
+                    "devices": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "device_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "platform": {
+                            "type": "string"
+                          },
+                          "vm_state": {
+                            "type": "string"
+                          },
+                          "rootfs_profile": {
+                            "type": "string"
+                          },
+                          "rootfs_ver": {
+                            "type": "string"
+                          },
+                          "ram_mb": {
+                            "type": "number"
+                          },
+                          "memory_cap_mb": {
+                            "type": "number"
+                          },
+                          "capabilities": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "allow_remote_box": {
+                            "type": "boolean"
+                          },
+                          "active_ptys": {
+                            "type": "integer"
+                          },
+                          "services": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "connected": {
+                            "type": "boolean"
+                          },
+                          "connected_at": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "last_seen_at": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "device_id",
+                          "name",
+                          "platform",
+                          "vm_state",
+                          "rootfs_profile",
+                          "rootfs_ver",
+                          "ram_mb",
+                          "memory_cap_mb",
+                          "capabilities",
+                          "allow_remote_box",
+                          "active_ptys",
+                          "services",
+                          "connected",
+                          "connected_at",
+                          "last_seen_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "connected",
+                    "devices"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "worker",
+          "cors": false,
+          "no_store": true,
+          "input": "read by the handler",
+          "ai": "free"
+        }
+      }
+    },
     "/library": {
       "get": {
         "operationId": "library.index",
@@ -12934,6 +13087,105 @@
         "security": [],
         "x-cobalt": {
           "auth": "open",
+          "runs": "worker",
+          "cors": false,
+          "raw": true,
+          "input": "read by the handler",
+          "ai": "hidden"
+        }
+      }
+    },
+    "/unkernel/assets/{name}": {
+      "get": {
+        "operationId": "unkernel.asset",
+        "summary": "Stream a published Unkernel rootfs asset from R2 with Range and ETag support (GET /unkernel/assets/:name).",
+        "tags": [
+          "unkernel"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": "the handler's own response (see the contract)"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "worker",
+          "cors": false,
+          "raw": true,
+          "input": "read by the handler",
+          "ai": "hidden"
+        }
+      },
+      "head": {
+        "operationId": "unkernel.asset.head",
+        "summary": "Probe metadata for a published Unkernel rootfs asset in R2 (HEAD /unkernel/assets/:name).",
+        "tags": [
+          "unkernel"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": "the handler's own response (see the contract)"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "worker",
+          "cors": false,
+          "raw": true,
+          "input": "read by the handler",
+          "ai": "hidden"
+        }
+      }
+    },
+    "/unkernel/manifest": {
+      "get": {
+        "operationId": "unkernel.manifest",
+        "summary": "Fetch the published Unkernel rootfs manifest (GET /unkernel/manifest).",
+        "tags": [
+          "unkernel"
+        ],
+        "responses": {
+          "default": {
+            "description": "the handler's own response (see the contract)"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
           "runs": "worker",
           "cors": false,
           "raw": true,

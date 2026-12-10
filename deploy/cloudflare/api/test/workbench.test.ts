@@ -451,7 +451,9 @@ describe("cobalt.box in a chat reply", () => {
         expect(toolTypes(true)).not.toContain("box: {");
         const on = toolTypes(true, REGISTRY, true);
         expect(on).toContain("  box: {\n");
-        expect(on).toContain("run(cmd: string, opts?: {\n      timeoutS?: number; // default 60, max 120\n    }): Promise<{ code: number; stdout: string; stderr: string; timed_out: boolean; ms: number }>;");
+        expect(on).toContain(
+            'run(cmd: string, opts?: {\n      timeoutS?: number; // default 60, max 120\n      target?: "auto" | "device" | "cloud"; // where to run: "auto" (attached device when online, else cloud), "device", or "cloud"\n    }): Promise<{ code: number; stdout: string; stderr: string; timed_out: boolean; ms: number }>;',
+        );
         expect(on).toMatch(/save\(path: string, opts\?: \{/);
         expect(systemPrompt(0, true, on)).toContain("cobalt.box is a real Linux box");
         expect(systemPrompt(0, true, toolTypes(true))).not.toContain("cobalt.box");

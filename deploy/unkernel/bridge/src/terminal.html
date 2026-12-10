@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Capystore Terminal</title>
+  <link rel="stylesheet" href="./vendor/xterm.css" />
+  <style>
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("./fonts/IBMPlexMono-Regular.ttf") format("truetype");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("./fonts/IBMPlexMono-Medium.ttf") format("truetype");
+      font-weight: 500;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("./fonts/IBMPlexMono-SemiBold.ttf") format("truetype");
+      font-weight: 600 700;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      color-scheme: dark;
+      --bg: #000000;
+      --fg: #e8e8ec;
+      --muted: #8f8f8f;
+      --surface: #141416;
+      --border: rgba(255, 255, 255, 0.10);
+      --green: #34d399;
+      --amber: #f0b44c;
+      --red: #ff5c6c;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--fg);
+      overscroll-behavior: none;
+      -webkit-text-size-adjust: 100%;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+    }
+
+    #terminal-root {
+      position: fixed;
+      inset: 0;
+      padding:
+        max(4px, env(safe-area-inset-top))
+        max(6px, env(safe-area-inset-right))
+        max(4px, env(safe-area-inset-bottom))
+        max(6px, env(safe-area-inset-left));
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    #terminal-host {
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+    }
+
+    .xterm {
+      height: 100%;
+      padding: 0;
+      background: var(--bg);
+    }
+
+    .xterm-viewport {
+      background-color: var(--bg) !important;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .xterm-viewport::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .xterm-viewport::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .xterm-viewport::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+    }
+
+    .xterm-viewport::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.28);
+    }
+
+    /* Hide scrollbar on coarse-pointer touch screens (iPhone/iPad) */
+    @media (pointer: coarse) {
+      .xterm-viewport::-webkit-scrollbar {
+        display: none;
+        width: 0;
+      }
+    }
+
+    /* Unobtrusive OLED status pill: completely hidden when connected */
+    #status-pill {
+      position: fixed;
+      right: max(10px, env(safe-area-inset-right));
+      bottom: max(10px, env(safe-area-inset-bottom));
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(16, 16, 18, 0.88);
+      color: var(--muted);
+      font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      letter-spacing: 0.01em;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+
+    #status-pill.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    #status-pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--amber);
+      flex: none;
+    }
+
+    #status-pill[data-state="connected"] .dot {
+      background: var(--green);
+    }
+
+    #status-pill[data-state="exited"] .dot,
+    #status-pill[data-state="error"] .dot {
+      background: var(--red);
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal-root">
+    <div id="terminal-host"></div>
+  </div>
+  <div id="status-pill" data-state="connecting" aria-live="polite">
+    <span class="dot"></span>
+    <span id="status-label">connecting</span>
+  </div>
+  <script type="module" src="./terminal.mjs"></script>
+</body>
+</html>

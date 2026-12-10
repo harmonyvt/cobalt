@@ -1,0 +1,9 @@
+# Large pinned Unkernel WebAssembly kernel binary (13.3 MiB).
+# Populated reproducibly with SHA-256 verification via:
+#   deploy/unkernel/bridge/fetch-unkernel-wasm.sh
+vendor/unkernel.wasm
+
+# Rootfs images (served externally / downloaded on-demand)
+*.erofs
+*.tgz
+.DS_Store

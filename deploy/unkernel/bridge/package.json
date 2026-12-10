@@ -1,0 +1,16 @@
+{
+  "name": "cobalt-unkernel-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Production offline web assets and bridge tests for Capystore's on-device Unkernel Linux runtime and xterm.js terminal.",
+  "scripts": {
+    "vendor": "bash ./vendor.sh",
+    "fetch-wasm": "bash ./fetch-unkernel-wasm.sh",
+    "test": "node ./test-bridge.mjs"
+  },
+  "dependencies": {
+    "@xterm/xterm": "^5.5.0",
+    "@xterm/addon-fit": "^0.10.0"
+  }
+}

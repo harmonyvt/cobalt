@@ -1,0 +1,6 @@
+#!/bin/sh
+_fx_home="${HOME:-/root}/.fx"
+if [ ! -f /run/fx-home-bound ] || [ ! -e "$_fx_home/skills/cobalt-media/SKILL.md" ]; then
+    /usr/local/bin/fx-init-home 2>/dev/null || true
+fi
+exec /usr/local/libexec/fx "$@"

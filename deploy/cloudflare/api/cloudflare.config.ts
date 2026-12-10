@@ -310,6 +310,12 @@ export default defineConfig({
 				worker: "cobalt-api",
 				exportName: "StreamIngest",
 			}),
+			// Device kernel relay (Phase 3A, src/kernel-relay.ts): one hibernating WebSocket DO ("main") bridging the
+			// owner's iPhone/Mac Unkernel Linux VM for remote kernel.* MCP tools and device-first box.* routing.
+			KERNEL_RELAY: bindings.durableObject({
+				worker: "cobalt-api",
+				exportName: "DeviceKernelRelay",
+			}),
 		},
 		exports: {
 			CobaltContainer: exports.durableObject({
@@ -335,6 +341,7 @@ export default defineConfig({
 			Swarm: exports.durableObject({ storage: "sqlite" }),
 			SevenTvGate: exports.durableObject({ storage: "sqlite" }),
 			StreamIngest: exports.durableObject({ storage: "sqlite" }),
+			DeviceKernelRelay: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 	containers: [cobaltContainer, editContainer, workbenchContainer, ytdlpContainer],

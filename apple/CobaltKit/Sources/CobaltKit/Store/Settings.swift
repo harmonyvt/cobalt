@@ -195,6 +195,16 @@ public enum KeyInputError: Error, Sendable {
 }
 public enum ServerInputError: Error, Sendable { case notAURL }
 
+/// Where downloads, media probing, and audio leveling execute.
+/// - `cloud`: 100% Cloudflare remote server (default; zero Unkernel overhead).
+/// - `hybrid`: Local Unkernel fast paths where available, with seamless Cloudflare cloud fallback and sync.
+/// - `unkernel`: On-device Unkernel Linux VM primary mode (works offline for local downloads/studio/probing).
+public enum ComputeEngineMode: String, Sendable, CaseIterable, Codable {
+    case cloud
+    case hybrid
+    case unkernel
+}
+
 @MainActor @Observable
 public final class Settings {
     nonisolated public static let defaultServer = URL(string: "https://api.capybaraharmony.com")!
@@ -222,6 +232,8 @@ public final class Settings {
     /// Counts every answer `hasAPIKey` got here (a paste, a sign-out, a server change), so a keychain read that started
     /// before one of them never puts back what it read.
     @ObservationIgnored private var keyAnswers = 0
+    /// Thread-safe mirror of `computeEngineMode` so off-main clients (`HybridCobaltClient`) read the live mode dynamically.
+    @ObservationIgnored private nonisolated let computeEngineModeLock: Mutex<ComputeEngineMode>
 
     public convenience init(defaults: UserDefaults, keychain: Keychain) {
         self.init(defaults: defaults, keychain: keychain, checksKeyLater: false)
@@ -233,6 +245,9 @@ public final class Settings {
     init(defaults: UserDefaults, keychain: Keychain, checksKeyLater: Bool) {
         self.defaults = defaults
         self.keychain = keychain
+        let initialMode = defaults.string(forKey: Settings.computeEngineModeKey)
+            .flatMap(ComputeEngineMode.init(rawValue:)) ?? .cloud
+        self.computeEngineModeLock = Mutex(initialMode)
         let server = defaults.string(forKey: "serverURL").flatMap(URL.init(string:)) ?? Settings.defaultServer
         self.serverURL = server
         if checksKeyLater, let cached = defaults.string(forKey: Settings.keyCacheKey) {
@@ -426,6 +441,199 @@ public final class Settings {
     }
 
     nonisolated static let saveWithYtdlpKey = "save.ytdlp"
+
+    // MARK: Unkernel on-device compute engine
+
+    /// Thread-safe, nonisolated snapshot of `computeEngineMode` for `HybridCobaltClient` routing off the main thread.
+    nonisolated public func currentComputeEngineMode() -> ComputeEngineMode {
+        computeEngineModeLock.withLock { $0 }
+    }
+
+    /// Where downloads, media probing, and audio leveling execute (`cloud`, `hybrid`, or `unkernel`).
+    /// Defaults to `.cloud` so existing installs see zero change until opted in. App-group defaults, key `unkernel.mode`.
+    public var computeEngineMode: ComputeEngineMode {
+        get {
+            access(keyPath: \.computeEngineMode)
+            return defaults.string(forKey: Settings.computeEngineModeKey)
+                .flatMap(ComputeEngineMode.init(rawValue:)) ?? .cloud
+        }
+        set {
+            withMutation(keyPath: \.computeEngineMode) {
+                defaults.set(newValue.rawValue, forKey: Settings.computeEngineModeKey)
+                computeEngineModeLock.withLock { $0 = newValue }
+            }
+        }
+    }
+
+    nonisolated static let computeEngineModeKey = "unkernel.mode"
+
+    /// Rootfs / RAM profile for the Unkernel Linux VM (`full` or `workbench`). Defaults to `.full`.
+    public var unkernelProfile: UnkernelProfile {
+        get {
+            access(keyPath: \.unkernelProfile)
+            return defaults.string(forKey: Settings.unkernelProfileKey)
+                .flatMap(UnkernelProfile.init(rawValue:)) ?? .full
+        }
+        set {
+            withMutation(keyPath: \.unkernelProfile) {
+                defaults.set(newValue.rawValue, forKey: Settings.unkernelProfileKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelProfileKey = "unkernel.profile"
+
+    /// Whether the Unkernel Wisp egress proxy allows connections to private LAN IP ranges. Defaults to `false`.
+    public var unkernelAllowLanEgress: Bool {
+        get {
+            access(keyPath: \.unkernelAllowLanEgress)
+            return defaults.object(forKey: Settings.unkernelAllowLanEgressKey) as? Bool ?? false
+        }
+        set {
+            withMutation(keyPath: \.unkernelAllowLanEgress) {
+                defaults.set(newValue, forKey: Settings.unkernelAllowLanEgressKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelAllowLanEgressKey = "unkernel.allowLanEgress"
+
+    /// Idle auto-sleep timeout in seconds before shutting down an idle Unkernel VM to reclaim RAM. Defaults to `60`.
+    public var unkernelIdleSleepSeconds: Int {
+        get {
+            access(keyPath: \.unkernelIdleSleepSeconds)
+            let stored = defaults.object(forKey: Settings.unkernelIdleSleepSecondsKey) as? Int ?? 60
+            return max(0, stored)
+        }
+        set {
+            withMutation(keyPath: \.unkernelIdleSleepSeconds) {
+                defaults.set(max(0, newValue), forKey: Settings.unkernelIdleSleepSecondsKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelIdleSleepSecondsKey = "unkernel.idleSleepSeconds"
+
+    /// Whether the local on-device MCP server exposing Unkernel tools is enabled. Defaults to `false`.
+    public var unkernelLocalMcpEnabled: Bool {
+        get {
+            access(keyPath: \.unkernelLocalMcpEnabled)
+            return defaults.object(forKey: Settings.unkernelLocalMcpEnabledKey) as? Bool ?? false
+        }
+        set {
+            withMutation(keyPath: \.unkernelLocalMcpEnabled) {
+                defaults.set(newValue, forKey: Settings.unkernelLocalMcpEnabledKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelLocalMcpEnabledKey = "unkernel.localMcp.enabled"
+
+    /// Whether the local MCP listener binds to LAN interfaces in addition to loopback. Defaults to `false`.
+    public var unkernelLocalMcpAllowLan: Bool {
+        get {
+            access(keyPath: \.unkernelLocalMcpAllowLan)
+            return defaults.object(forKey: Settings.unkernelLocalMcpAllowLanKey) as? Bool ?? false
+        }
+        set {
+            withMutation(keyPath: \.unkernelLocalMcpAllowLan) {
+                defaults.set(newValue, forKey: Settings.unkernelLocalMcpAllowLanKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelLocalMcpAllowLanKey = "unkernel.localMcp.allowLan"
+
+    /// Whether the remote Kernel Relay client is enabled for bridging Unkernel tools over Cloudflare. Defaults to `false`.
+    public var unkernelRelayEnabled: Bool {
+        get {
+            access(keyPath: \.unkernelRelayEnabled)
+            return defaults.object(forKey: Settings.unkernelRelayEnabledKey) as? Bool ?? false
+        }
+        set {
+            withMutation(keyPath: \.unkernelRelayEnabled) {
+                defaults.set(newValue, forKey: Settings.unkernelRelayEnabledKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelRelayEnabledKey = "unkernel.relay.enabled"
+
+    /// Whether remote MCP callers over Kernel Relay may execute `box_run` commands inside the VM. Defaults to `true`.
+    public var unkernelRelayAllowRemoteBox: Bool {
+        get {
+            access(keyPath: \.unkernelRelayAllowRemoteBox)
+            return defaults.object(forKey: Settings.unkernelRelayAllowRemoteBoxKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.unkernelRelayAllowRemoteBox) {
+                defaults.set(newValue, forKey: Settings.unkernelRelayAllowRemoteBoxKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelRelayAllowRemoteBoxKey = "unkernel.relay.allowRemoteBox"
+
+    /// Active LLM provider preset for `fx` inside Unkernel Linux (`cloud`, `apple-local`, or `mac-lan`). Defaults to `.appleLocal`.
+    public var unkernelLLMPreset: UnkernelLLMProviderPreset {
+        get {
+            access(keyPath: \.unkernelLLMPreset)
+            return defaults.string(forKey: Settings.unkernelLLMPresetKey)
+                .flatMap(UnkernelLLMProviderPreset.init(rawValue:)) ?? .appleLocal
+        }
+        set {
+            withMutation(keyPath: \.unkernelLLMPreset) {
+                defaults.set(newValue.rawValue, forKey: Settings.unkernelLLMPresetKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelLLMPresetKey = "unkernel.llm.preset"
+
+    /// Optional Mac / LAN OpenAI-compatible server base URL (e.g. `http://192.168.1.5:11434/v1`). Defaults to `""`.
+    public var unkernelLANLLMURL: String {
+        get {
+            access(keyPath: \.unkernelLANLLMURL)
+            return defaults.string(forKey: Settings.unkernelLANLLMURLKey) ?? ""
+        }
+        set {
+            withMutation(keyPath: \.unkernelLANLLMURL) {
+                defaults.set(newValue, forKey: Settings.unkernelLANLLMURLKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelLANLLMURLKey = "unkernel.llm.lanURL"
+
+    /// Model identifier for the Mac / LAN OpenAI-compatible server. Defaults to `"qwen3-coder:30b"`.
+    public var unkernelLANLLMModel: String {
+        get {
+            access(keyPath: \.unkernelLANLLMModel)
+            return defaults.string(forKey: Settings.unkernelLANLLMModelKey) ?? "qwen3-coder:30b"
+        }
+        set {
+            withMutation(keyPath: \.unkernelLANLLMModel) {
+                defaults.set(newValue, forKey: Settings.unkernelLANLLMModelKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelLANLLMModelKey = "unkernel.llm.lanModel"
+
+    /// Whether Cobalt keeps the screen awake while an Unkernel PTY, command, ACP session, or rootfs download is active. Defaults to `true`.
+    public var unkernelKeepScreenAwake: Bool {
+        get {
+            access(keyPath: \.unkernelKeepScreenAwake)
+            return defaults.object(forKey: Settings.unkernelKeepScreenAwakeKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.unkernelKeepScreenAwake) {
+                defaults.set(newValue, forKey: Settings.unkernelKeepScreenAwakeKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelKeepScreenAwakeKey = "unkernel.keepScreenAwake"
 
     // MARK: share sheet and photos album (CONTRACT-SYNC.md section 4)
 

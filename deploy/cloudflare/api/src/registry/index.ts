@@ -4,6 +4,7 @@ import { AGENT_OPS } from "./ops/agents";
 import { AUDIO_OPS } from "./ops/audio";
 import { AUTH_OPS } from "./ops/auth";
 import { BOX_OPS } from "./ops/box";
+import { KERNEL_OPS } from "./ops/kernel";
 import { BOORU_OPS } from "./ops/booru";
 import { YTDLP_OPS } from "./ops/ytdlp";
 import { CHAT_OPS } from "./ops/chat";
@@ -58,6 +59,7 @@ export const REGISTRY = new Registry([
     ...SEVENTV_OPS,
     ...BOORU_OPS,
     ...BOX_OPS,
+    ...KERNEL_OPS,
     ...YTDLP_OPS,
     ...FRAME_OPS,
     ...COMPARE_OPS,

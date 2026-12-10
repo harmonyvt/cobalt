@@ -118,7 +118,7 @@ final class TwitchTV {
             if nowOnTV { TwitchPlayerHost.shared.handleTVModeActivated() }
         }
         // Locking the phone ends screen mirroring: while the stream is on the TV the phone stays awake.
-        UIApplication.shared.isIdleTimerDisabled = onTV
+        ScreenAwakeCoordinator.set(.twitchTV, active: onTV)
         if !onTV, dimmed { undim() }
         #endif
     }

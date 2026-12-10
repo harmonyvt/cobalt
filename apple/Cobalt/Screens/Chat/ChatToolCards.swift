@@ -96,7 +96,7 @@ enum ChatCardTone {
         if op.hasPrefix("emotes.") { return .emotes }
         if op.hasPrefix("edits.") { return .edit }
         if op.hasPrefix("make.") || op.hasPrefix("jobs.") { return .job }
-        if op.hasPrefix("box.") { return .box }
+        if op.hasPrefix("box.") || op.hasPrefix("kernel.") { return .box }
         if op.hasPrefix("links.") { return .link }
         if op.hasPrefix("collections.") || op.hasPrefix("sets.") { return .folder }
         if op.hasPrefix("agents.") { return .agents }
@@ -188,7 +188,14 @@ struct ChatToolCardView: View {
                 }
             case .box(let b):
                 cardFrame(.box, Copy.ChatCards.box, Copy.ChatCards.exit(b.code, timedOut: b.timedOut)) {
-                    ChatBoxBody(box: b)
+                    ChatBoxBody(
+                        box: b,
+                        canOpenTerminal: model.unkernel.snapshot.isSupported || model.isPreview,
+                        onOpenTerminal: {
+                            model.unkernel.desiredTerminalSection = "activity"
+                            model.selectedTab = .terminal
+                        }
+                    )
                 }
             case .files(let f):
                 cardFrame(.box, f.isIn ? Copy.ChatCards.pulled(f.files.count) : Copy.ChatCards.savedFromBox, nil) {
@@ -730,6 +737,8 @@ private struct ChatJobBody: View {
 /// The command and the end of what it printed, dark like a terminal, three lines high until opened.
 private struct ChatBoxBody: View {
     let box: ChatToolCard.Box
+    let canOpenTerminal: Bool
+    let onOpenTerminal: () -> Void
     @State private var expanded = false
 
     var body: some View {
@@ -750,6 +759,13 @@ private struct ChatBoxBody: View {
                     .font(CobaltType.badge)
                     .foregroundStyle(box.succeeded ? CobaltColor.success : CobaltColor.errorText)
                 Spacer(minLength: 0)
+                if canOpenTerminal {
+                    Button(action: onOpenTerminal) {
+                        Label("open in terminal", systemImage: Symbol.PhoneNav.terminal)
+                    }
+                    .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                    .accessibilityIdentifier("chat.box.openTerminal")
+                }
                 if !box.stdout.isEmpty || !box.stderr.isEmpty || box.cmd.count > 120 {
                     Button { expanded.toggle() } label: {
                         Label(

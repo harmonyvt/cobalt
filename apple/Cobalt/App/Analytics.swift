@@ -104,10 +104,12 @@ enum Analytics {
                 w.replay = replayNow
             }
             EnergySampler.shared.emit = { name, values in Analytics.event(name, values: values) }
+            UnkernelTelemetry.emit = { name, values in Analytics.event(name, values: values) }
             AnalyticsContext.setSessionProvider { PostHogSDK.shared.getSessionId() }
         } else if running {
             EngineClock.flush = nil
             EnergySampler.shared.emit = nil
+            UnkernelTelemetry.emit = nil
             PostHogSDK.shared.optOut()
             running = false
             live.store(false, ordering: .relaxed)

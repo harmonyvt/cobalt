@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+
+HOME_DIR="${HOME:-/root}"
+FX_HOME="$HOME_DIR/.fx"
+MNT_IO="/mnt/io"
+ETC_FX="/etc/fx"
+SENTINEL="/run/fx-home-bound"
+
+seed_skills() {
+    dest_skills="$1"
+    [ -d "$ETC_FX/skills" ] || return 0
+    mkdir -p "$dest_skills" 2>/dev/null || return 0
+    (
+        cd "$ETC_FX/skills"
+        find . -type d | while IFS= read -r dir; do
+            mkdir -p "$dest_skills/$dir" 2>/dev/null || true
+        done
+        find . -type f | while IFS= read -r file; do
+            if [ ! -e "$dest_skills/$file" ]; then
+                cp "$ETC_FX/skills/$file" "$dest_skills/$file" 2>/dev/null || true
+            fi
+        done
+    )
+}
+
+if [ -d "$MNT_IO" ] && grep -qs " $MNT_IO " /proc/mounts 2>/dev/null; then
+    mkdir -p "$MNT_IO/.fx" "$MNT_IO/.tmp" 2>/dev/null || true
+
+    # Seed workspace AGENTS.md once if absent (copy, not symlink, so host apps can also read it)
+    if [ -f "$ETC_FX/AGENTS.md" ] && [ ! -e "$MNT_IO/AGENTS.md" ]; then
+        cp "$ETC_FX/AGENTS.md" "$MNT_IO/AGENTS.md" 2>/dev/null || true
+    fi
+
+    # Already bind-mounted? Just make sure skills & sentinel are present.
+    if grep -qs " $FX_HOME " /proc/mounts 2>/dev/null; then
+        seed_skills "$MNT_IO/.fx/skills"
+        mkdir -p /run 2>/dev/null || true
+        : > "$SENTINEL" 2>/dev/null || true
+        exit 0
+    fi
+
+    # Migrate any pre-mount ~/.fx files into /mnt/io/.fx before binding
+    if [ -d "$FX_HOME" ] && [ ! -L "$FX_HOME" ]; then
+        (
+            cd "$FX_HOME"
+            find . -type d | while IFS= read -r dir; do
+                mkdir -p "$MNT_IO/.fx/$dir" 2>/dev/null || true
+            done
+            find . -type f | while IFS= read -r file; do
+                if [ ! -e "$MNT_IO/.fx/$file" ]; then
+                    cp "$FX_HOME/$file" "$MNT_IO/.fx/$file" 2>/dev/null || true
+                fi
+            done
+        )
+    fi
+
+    # Bind-mount /mnt/io/.fx onto ~/.fx (fx v0.0.20 rejects symlinked ~/.fx with O_NOFOLLOW;
+    # a bind mount presents a real directory at ~/.fx while persisting directly to 9P /mnt/io/.fx).
+    [ -L "$FX_HOME" ] && rm -f "$FX_HOME" 2>/dev/null || true
+    mkdir -p "$FX_HOME" 2>/dev/null || true
+    if mount --bind "$MNT_IO/.fx" "$FX_HOME" 2>/dev/null; then
+        mkdir -p /run 2>/dev/null || true
+        : > "$SENTINEL" 2>/dev/null || true
+    else
+        # Fallback for unprivileged contexts where mount --bind is unavailable
+        rm -rf "$FX_HOME" 2>/dev/null || true
+        ln -s "$MNT_IO/.fx" "$FX_HOME" 2>/dev/null || true
+    fi
+
+    seed_skills "$MNT_IO/.fx/skills"
+else
+    # Fallback when /mnt/io is not yet mounted: seed ~/.fx/skills in guest RAM
+    if [ ! -L "$FX_HOME" ]; then
+        seed_skills "$FX_HOME/skills"
+    fi
+fi

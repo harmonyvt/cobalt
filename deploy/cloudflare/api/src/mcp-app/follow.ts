@@ -61,6 +61,26 @@ const boxRun: Follow = {
     },
 };
 
+const kernelExec: Follow = {
+    view: "terminal",
+    async build(_ctx, input, result) {
+        const r = rec(result);
+        const cmd = str(rec(input).cmd);
+        if (cmd === null || typeof r.code !== "number" || typeof r.stdout !== "string" || typeof r.stderr !== "string") return null;
+        return {
+            ...r,
+            view: "terminal",
+            tool: "run",
+            cmd,
+            timed_out: r.timed_out === true,
+            ms: num(r.ms),
+            stdout_cut: r.truncated === true || CUT.test(r.stdout),
+            stderr_cut: r.truncated === true || CUT.test(r.stderr),
+            sleeps_at: null,
+        };
+    },
+};
+
 const boxPull: Follow = {
     view: "terminal",
     async build(ctx, _input, result) {
@@ -134,6 +154,8 @@ export const FOLLOWS: Record<string, Follow> = {
     "box.run": boxRun,
     "box.pull": boxPull,
     "box.save": boxSave,
+    // on-device kernel exec shares the terminal widget
+    "kernel.exec": kernelExec,
     "swarm.plan": swarm,
     "swarm.get": swarm,
     "swarm.board": board,

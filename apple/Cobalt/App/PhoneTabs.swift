@@ -40,7 +40,7 @@ struct PhoneTabs<Screen: View>: View {
                 Tab(slot.title, systemImage: slot.symbol, value: slot) {
                     root(slot)
                 }
-                .badge(slot == .tools ? model.swarms.waitingCount : 0)
+                .badge(slot == .tools ? model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel) : 0)
             }
         }
         .environment(nav)
@@ -106,6 +106,7 @@ struct PhoneTabs<Screen: View>: View {
         case .editor: ToolsEditsScreen(model: model)
         case .booru: screen(.booru)
         case .names: screen(.names)
+        case .terminal: TerminalScreen(model: model)
         }
     }
 

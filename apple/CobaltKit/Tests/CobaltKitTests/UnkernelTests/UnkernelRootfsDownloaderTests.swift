@@ -1,0 +1,442 @@
+import CryptoKit
+import Foundation
+import Synchronization
+import Testing
+@testable import CobaltKit
+
+@Suite struct UnkernelRootfsDownloaderTests {
+    private let apiBaseURL = URL(string: "https://api.example.test")!
+    private let apiKey = "sk-test-unkernel-key-123"
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unkernel-downloader-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func fetchManifestSendsApiKeyAuthAndParsesImages() async throws {
+        let manifestJSON = """
+        {
+          "version": "2026.12.1",
+          "updated_at": "2026-12-10T10:00:00Z",
+          "images": [
+            {
+              "name": "alpine-cobalt.erofs",
+              "profile": "full",
+              "bytes": 167772160,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "url": "/unkernel/assets/alpine-cobalt.erofs",
+              "includes_agent": true,
+              "agent_cli": "codex"
+            },
+            {
+              "name": "alpine-workbench.erofs",
+              "profile": "workbench",
+              "bytes": 62914560,
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "url": "/unkernel/assets/alpine-workbench.erofs",
+              "includes_agent": false
+            }
+          ]
+        }
+        """
+
+        let transport = MockRootfsDownloadTransport(
+            manifestData: Data(manifestJSON.utf8),
+            manifestStatus: 200
+        )
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        let manifest = try await downloader.fetchManifest(apiBaseURL: apiBaseURL, apiKey: apiKey)
+        #expect(manifest.version == "2026.12.1")
+        #expect(manifest.updatedAt == "2026-12-10T10:00:00Z")
+        #expect(manifest.images.count == 2)
+        #expect(manifest.images[0].name == "alpine-cobalt.erofs")
+        #expect(manifest.images[0].profile == .full)
+        #expect(manifest.images[0].bytes == 167_772_160)
+        #expect(manifest.images[0].includesAgent == true)
+        #expect(manifest.images[0].agentCli == "codex")
+        #expect(manifest.images[1].profile == .workbench)
+        #expect(manifest.images[1].includesAgent == false)
+        #expect(manifest.images[1].agentCli == nil)
+
+        let req = try #require(transport.recordedRequests.first)
+        #expect(req.url?.absoluteString == "https://api.example.test/unkernel/manifest")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Api-Key \(apiKey)")
+    }
+
+    @Test func freshDownloadStreamsVerifiesSHA256ExcludesFromBackupAndInstallsAtomically() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data((0..<(320 * 1024)).map { UInt8($0 & 0xFF) })
+        let expectedSha = sha256Hex(payload)
+        let image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-cobalt.erofs",
+            includesAgent: true,
+            agentCli: "claude"
+        )
+
+        let transport = MockRootfsDownloadTransport(assetPayload: payload, chunkSize: 64 * 1024)
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        let observedPhases = Mutex<[UnkernelDownloadPhase]>([])
+        let installedURL = try await downloader.downloadImage(
+            image,
+            apiBaseURL: apiBaseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { state in
+            observedPhases.withLock { $0.append(state.phase) }
+        }
+
+        #expect(installedURL == dir.appendingPathComponent("alpine-cobalt.erofs"))
+        #expect(try Data(contentsOf: installedURL) == payload)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("alpine-cobalt.erofs.part").path))
+
+        // Verify backup exclusion flag
+        let values = try installedURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(values.isExcludedFromBackup == true)
+
+        // Verify SHA-256 sidecar written
+        let sidecarSha = UnkernelRootfsDownloader.readSidecarSHA256(forImageAt: installedURL)
+        #expect(sidecarSha == expectedSha)
+
+        // Verify auth header sent & no Range header on fresh download
+        let req = try #require(transport.recordedRequests.first)
+        #expect(req.url?.absoluteString == "https://api.example.test/unkernel/assets/alpine-cobalt.erofs")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Api-Key \(apiKey)")
+        #expect(req.value(forHTTPHeaderField: "Range") == nil)
+
+        // Verify lifecycle phases progressed through downloading -> verifying -> installing -> completed
+        let phases = observedPhases.withLock { $0 }
+        #expect(phases.contains(.downloading))
+        #expect(phases.contains(.verifying))
+        #expect(phases.contains(.installing))
+        #expect(phases.last == .completed)
+    }
+
+    @Test func rangeResumesFromExistingPartFileAndVerifiesFullSHA256() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data((0..<96_000).map { UInt8(($0 * 7) & 0xFF) })
+        let splitOffset = 32_000
+        let expectedSha = sha256Hex(payload)
+
+        // Pre-populate partial `.part` file from a prior interrupted download
+        let partURL = dir.appendingPathComponent("alpine-workbench.erofs.part")
+        try payload.prefix(splitOffset).write(to: partURL)
+
+        let image = UnkernelRemoteImage(
+            name: "alpine-workbench.erofs",
+            profile: .workbench,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-workbench.erofs"
+        )
+
+        let transport = MockRootfsDownloadTransport(assetPayload: payload, chunkSize: 16_000)
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        let installedURL = try await downloader.downloadImage(
+            image,
+            apiBaseURL: apiBaseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { _ in }
+
+        // Verify Range header resumed from splitOffset
+        let req = try #require(transport.recordedRequests.first)
+        #expect(req.value(forHTTPHeaderField: "Range") == "bytes=\(splitOffset)-")
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Api-Key \(apiKey)")
+
+        // Verify assembled file matches full payload & sidecar matches full SHA-256
+        #expect(try Data(contentsOf: installedURL) == payload)
+        #expect(UnkernelRootfsDownloader.readSidecarSHA256(forImageAt: installedURL) == expectedSha)
+        #expect(!FileManager.default.fileExists(atPath: partURL.path))
+    }
+
+    @Test func checksumMismatchDeletesPartAndRejectsInstall() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data("corrupted-erofs-bytes-0123456789".utf8)
+        let wrongSha = String(repeating: "0", count: 64)
+        let image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(payload.count),
+            sha256: wrongSha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+
+        let transport = MockRootfsDownloadTransport(assetPayload: payload, chunkSize: 1024)
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        do {
+            _ = try await downloader.downloadImage(
+                image,
+                apiBaseURL: apiBaseURL,
+                apiKey: apiKey,
+                destinationDir: dir
+            ) { _ in }
+            Issue.record("Expected checksumMismatch error")
+        } catch let error as UnkernelDownloadError {
+            if case let .checksumMismatch(expected, actual) = error {
+                #expect(expected == wrongSha)
+                #expect(actual == sha256Hex(payload))
+            } else {
+                Issue.record("Unexpected download error: \(error)")
+            }
+        }
+
+        // Neither final `.erofs` nor corrupted `.part` should remain
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("alpine-cobalt.erofs").path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("alpine-cobalt.erofs.part").path))
+    }
+
+    @Test func cancellationPreservesPartFileForResume() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data((0..<64_000).map { UInt8(($0 * 13) & 0xFF) })
+        let expectedSha = sha256Hex(payload)
+        let image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+
+        // Cancel after the first 16 KiB chunk
+        let transport = MockRootfsDownloadTransport(
+            assetPayload: payload,
+            chunkSize: 16_000,
+            throwAfterChunkIndex: 1,
+            thrownError: CancellationError()
+        )
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        do {
+            _ = try await downloader.downloadImage(
+                image,
+                apiBaseURL: apiBaseURL,
+                apiKey: apiKey,
+                destinationDir: dir
+            ) { _ in }
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+
+        let partURL = dir.appendingPathComponent("alpine-cobalt.erofs.part")
+        #expect(FileManager.default.fileExists(atPath: partURL.path))
+        let partialSize = try #require(FileManager.default.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber).intValue
+        #expect(partialSize == 16_000)
+
+        // Now resume cleanly with a healthy transport
+        let resumeTransport = MockRootfsDownloadTransport(assetPayload: payload, chunkSize: 16_000)
+        let resumeDownloader = UnkernelRootfsDownloader(transport: resumeTransport)
+        let installed = try await resumeDownloader.downloadImage(
+            image,
+            apiBaseURL: apiBaseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { _ in }
+        #expect(try Data(contentsOf: installed) == payload)
+        #expect(resumeTransport.recordedRequests.first?.value(forHTTPHeaderField: "Range") == "bytes=16000-")
+    }
+
+    @Test @MainActor func updateAvailableDetectionAndStoreDownloadWorkflow() async throws {
+        let base = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let imagesDir = base.appendingPathComponent("images", isDirectory: true)
+        try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+
+        let v1Payload = Data("v1-rootfs-image-contents".utf8)
+        let v1Sha = sha256Hex(v1Payload)
+        let v2Payload = Data("v2-updated-rootfs-image-contents-newer".utf8)
+        let v2Sha = sha256Hex(v2Payload)
+
+        // Install v1 image + sidecar on disk
+        let v1URL = imagesDir.appendingPathComponent("alpine-cobalt.erofs")
+        try v1Payload.write(to: v1URL)
+        try Data("\(v1Sha)\n".utf8).write(to: UnkernelRootfsDownloader.sha256SidecarURL(forImageAt: v1URL))
+
+        let v1Manifest = UnkernelRootfsManifest(
+            version: "2026.12.1",
+            updatedAt: "2026-12-09T00:00:00Z",
+            images: [
+                UnkernelRemoteImage(
+                    name: "alpine-cobalt.erofs",
+                    profile: .full,
+                    bytes: Int64(v1Payload.count),
+                    sha256: v1Sha,
+                    url: "/unkernel/assets/alpine-cobalt.erofs"
+                ),
+            ]
+        )
+        let v2Manifest = UnkernelRootfsManifest(
+            version: "2026.12.2",
+            updatedAt: "2026-12-10T12:00:00Z",
+            images: [
+                UnkernelRemoteImage(
+                    name: "alpine-cobalt.erofs",
+                    profile: .full,
+                    bytes: Int64(v2Payload.count),
+                    sha256: v2Sha,
+                    url: "/unkernel/assets/alpine-cobalt.erofs"
+                ),
+            ]
+        )
+
+        let installedV1 = [UnkernelInstalledImage(name: "alpine-cobalt.erofs", bytes: Int64(v1Payload.count), sha256: v1Sha)]
+        #expect(UnkernelRootfsDownloader.availableUpdateVersion(
+            manifest: v1Manifest,
+            installedImages: installedV1,
+            preferredProfile: .full
+        ) == nil)
+        #expect(UnkernelRootfsDownloader.availableUpdateVersion(
+            manifest: v2Manifest,
+            installedImages: installedV1,
+            preferredProfile: .full
+        ) == "2026.12.2")
+
+        // Verify end-to-end UnkernelStore manifest check -> update detected -> download -> update cleared
+        let manifestData = try JSONEncoder().encode(v2Manifest)
+        let transport = MockRootfsDownloadTransport(manifestData: manifestData, assetPayload: v2Payload, chunkSize: 1024)
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+        let bridge = try UnkernelNinePBridge(
+            ioRootURL: base.appendingPathComponent("io", isDirectory: true),
+            libraryRootURL: base.appendingPathComponent("lib", isDirectory: true)
+        )
+        let engine = UnkernelEngine(
+            runtime: PreviewUnkernelRuntime(requiresInstalledRootfsImage: true),
+            nineP: bridge,
+            profile: .full,
+            imageSearchDirectories: [imagesDir],
+            autoRegisterLifecycle: false
+        )
+        let store = UnkernelStore(engine: engine, downloader: downloader)
+
+        let checked = try await store.checkForRootfsManifest(apiBaseURL: apiBaseURL, apiKey: apiKey)
+        #expect(checked.version == "2026.12.2")
+        #expect(store.installedImageList.count == 1)
+        #expect(store.installedImageList.first?.sha256 == v1Sha)
+        #expect(store.downloadState.availableUpdateVersion == "2026.12.2")
+
+        let installedURL = try await store.downloadRootfs(
+            profile: .full,
+            apiBaseURL: apiBaseURL,
+            apiKey: apiKey,
+            destinationDirectory: imagesDir
+        )
+        #expect(try Data(contentsOf: installedURL) == v2Payload)
+        #expect(store.downloadState.phase == .completed)
+        #expect(store.downloadState.availableUpdateVersion == nil)
+        #expect(store.installedImageList.first?.sha256 == v2Sha)
+    }
+}
+
+// MARK: - Mock Streaming Transport
+
+private final class MockRootfsDownloadTransport: UnkernelDownloadTransport, Sendable {
+    private let manifestData: Data
+    private let manifestStatus: Int
+    private let assetPayload: Data
+    private let chunkSize: Int
+    private let throwAfterChunkIndex: Int?
+    private let thrownError: (any Error)?
+    private let requests = Mutex<[URLRequest]>([])
+
+    init(
+        manifestData: Data = Data(),
+        manifestStatus: Int = 200,
+        assetPayload: Data = Data(),
+        chunkSize: Int = 4096,
+        throwAfterChunkIndex: Int? = nil,
+        thrownError: (any Error)? = nil
+    ) {
+        self.manifestData = manifestData
+        self.manifestStatus = manifestStatus
+        self.assetPayload = assetPayload
+        self.chunkSize = max(1, chunkSize)
+        self.throwAfterChunkIndex = throwAfterChunkIndex
+        self.thrownError = thrownError
+    }
+
+    var recordedRequests: [URLRequest] {
+        requests.withLock { $0 }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.withLock { $0.append(request) }
+        let url = request.url ?? URL(string: "https://api.example.test/unkernel/manifest")!
+        let http = HTTPURLResponse(
+            url: url,
+            statusCode: manifestStatus,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (manifestData, http)
+    }
+
+    func stream(for request: URLRequest) async throws -> UnkernelDownloadStreamResponse {
+        requests.withLock { $0.append(request) }
+
+        var startOffset = 0
+        var status = 200
+        var headers: [String: String] = ["content-type": "application/octet-stream"]
+
+        if let range = request.value(forHTTPHeaderField: "Range"),
+           range.lowercased().hasPrefix("bytes=")
+        {
+            let spec = range.dropFirst(6)
+            let startStr = spec.split(separator: "-", omittingEmptySubsequences: false).first.map(String.init) ?? "0"
+            if let parsed = Int(startStr), parsed >= 0, parsed < assetPayload.count {
+                startOffset = parsed
+                status = 206
+                headers["content-range"] = "bytes \(startOffset)-\(assetPayload.count - 1)/\(assetPayload.count)"
+            } else {
+                let empty = AsyncThrowingStream<Data, Error> { $0.finish() }
+                return UnkernelDownloadStreamResponse(statusCode: 416, headers: headers, body: empty)
+            }
+        }
+
+        let slice = assetPayload.subdata(in: startOffset..<assetPayload.count)
+        headers["content-length"] = String(slice.count)
+
+        let chunkLen = chunkSize
+        let failAt = throwAfterChunkIndex
+        let failErr = thrownError
+
+        let body = AsyncThrowingStream<Data, Error> { continuation in
+            var offset = 0
+            var chunkIndex = 0
+            while offset < slice.count {
+                if let failAt, chunkIndex >= failAt {
+                    continuation.finish(throwing: failErr ?? CancellationError())
+                    return
+                }
+                let end = min(slice.count, offset + chunkLen)
+                continuation.yield(slice.subdata(in: offset..<end))
+                offset = end
+                chunkIndex += 1
+            }
+            continuation.finish()
+        }
+
+        return UnkernelDownloadStreamResponse(statusCode: status, headers: headers, body: body)
+    }
+}

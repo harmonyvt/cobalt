@@ -73,7 +73,7 @@ enum AssistantSegment: String, Hashable, CaseIterable, Sendable {
 
 /// What a row of the tools list pushes. The stack's path is these, so a pop is a change of `path` and `active` follows it.
 enum ToolsDestination: String, Hashable, CaseIterable, Sendable {
-    case links, assistants, editor, booru, names
+    case links, assistants, editor, booru, names, terminal
 
     /// Whether this server (and this device) has the screen.
     @MainActor
@@ -84,6 +84,7 @@ enum ToolsDestination: String, Hashable, CaseIterable, Sendable {
         case .editor: return model.editor.isAvailable
         case .booru: return AppTab.booru.isAvailable(with: model.capabilities)
         case .names: return AppTab.names.isAvailable(with: model.capabilities)
+        case .terminal: return model.unkernel.snapshot.isSupported || model.isPreview
         }
     }
 }
@@ -125,6 +126,7 @@ final class PhoneNavState {
             case .editor: return .tools
             case .booru: return .booru
             case .names: return .names
+            case .terminal: return .terminal
             }
         }
     }
@@ -143,6 +145,7 @@ final class PhoneNavState {
         case .swarms: assistants = .swarms; push(.assistants)
         case .booru: push(.booru)
         case .names: push(.names)
+        case .terminal: push(.terminal)
         case .tools:
             slot = .tools
             if !path.isEmpty { path = [] }

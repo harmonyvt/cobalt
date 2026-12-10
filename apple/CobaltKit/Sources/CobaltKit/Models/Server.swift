@@ -220,6 +220,8 @@ public struct Capabilities: Sendable, Codable, Equatable {
     public var audioLeveling: Bool = false
     /// `features.multipart_upload`: R2 multipart upload for files over 90 MB up to 1 GiB. False when absent.
     public var multipartUpload: Bool = false
+    /// On-device Unkernel Linux VM compute engine is supported and active for local downloads, probing, and audio leveling.
+    public var localKernel: Bool = false
     /// `posthog` (APP-API-CONTRACT 58): the PostHog project the app's SDK sends to (session replay on iPhone and iPad,
     /// events everywhere). Only answered to a valid key; nil when absent, and the SDK never starts.
     public var postHog: PostHogProject? = nil

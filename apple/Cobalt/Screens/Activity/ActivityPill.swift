@@ -171,9 +171,31 @@ enum ActivityPillSource {
         #if DEBUG
         if let forced = ActivityPillDebug.forced { return forced }
         #endif
+        let unkernelActive = UnkernelNavStatus.liveActivityCount(for: model.unkernel)
+        let totalActive = summary.activeCount + unkernelActive
+        let soleFraction: Double? = {
+            guard totalActive == 1 else { return nil }
+            if summary.activeCount == 1 {
+                return summary.items.first(where: \.isActive)?.fraction
+            }
+            if model.unkernel.downloadState.phase == .downloading {
+                return model.unkernel.downloadState.progress
+            }
+            return nil
+        }()
+        let isWaking = model.health.isWaking
+            || model.unkernel.snapshot.state == .booting
+            || model.unkernel.isBootingForCapture
         return ActivityPillState.resolve(
-            summary: summary, offline: model.capabilities.kind == .unreachable, sync: model.library.syncStatus,
-            waking: model.health.isWaking)
+            ActivityPillState.Inputs(
+                activeCount: totalActive,
+                attentionCount: summary.attentionCount,
+                soleFraction: soleFraction,
+                offline: model.capabilities.kind == .unreachable,
+                sync: model.library.syncStatus,
+                waking: isWaking
+            )
+        )
     }
 }
 

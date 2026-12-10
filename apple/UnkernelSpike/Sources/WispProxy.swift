@@ -1,0 +1,671 @@
+import Darwin
+import Foundation
+import Network
+
+// MARK: - Wisp v1 Wire Protocol
+
+public enum WispPacketType: UInt8, Sendable, Equatable {
+    case connect = 0x01
+    case data = 0x02
+    case `continue` = 0x03
+    case close = 0x04
+}
+
+public enum WispStreamType: UInt8, Sendable, Equatable {
+    case tcp = 0x01
+    case udp = 0x02
+}
+
+public enum WispCloseReason: UInt8, Sendable, Equatable {
+    case unknown = 0x01
+    case voluntary = 0x02
+    case networkError = 0x03
+    case invalidInfo = 0x41
+    case hostUnreachable = 0x42
+    case connectTimedOut = 0x43
+    case connectionRefused = 0x44
+    case transferTimedOut = 0x47
+    case blockedByProxy = 0x48
+    case throttled = 0x49
+}
+
+public enum WispPacket: Sendable, Equatable {
+    case connect(streamId: UInt32, streamType: WispStreamType, port: UInt16, hostname: String)
+    case data(streamId: UInt32, payload: Data)
+    case `continue`(streamId: UInt32, bufferRemaining: UInt32)
+    case close(streamId: UInt32, reason: UInt8)
+
+    public static func decode(_ raw: Data) -> WispPacket? {
+        guard raw.count >= 5 else { return nil }
+        let base = raw.startIndex
+        guard let packetType = WispPacketType(rawValue: raw[base]) else { return nil }
+        let streamId = readUInt32LE(raw, at: base + 1)
+
+        switch packetType {
+        case .connect:
+            guard raw.count >= 8 else { return nil }
+            guard let streamType = WispStreamType(rawValue: raw[base + 5]) else { return nil }
+            let port = readUInt16LE(raw, at: base + 6)
+            let hostData = raw.subdata(in: (base + 8)..<raw.endIndex)
+            guard let hostname = String(data: hostData, encoding: .utf8), !hostname.isEmpty else {
+                return nil
+            }
+            return .connect(streamId: streamId, streamType: streamType, port: port, hostname: hostname)
+
+        case .data:
+            let payload = raw.count > 5 ? raw.subdata(in: (base + 5)..<raw.endIndex) : Data()
+            return .data(streamId: streamId, payload: payload)
+
+        case .continue:
+            guard raw.count >= 9 else { return nil }
+            let remaining = readUInt32LE(raw, at: base + 5)
+            return .continue(streamId: streamId, bufferRemaining: remaining)
+
+        case .close:
+            let reason = raw.count >= 6 ? raw[base + 5] : WispCloseReason.unknown.rawValue
+            return .close(streamId: streamId, reason: reason)
+        }
+    }
+
+    public func encode() -> Data {
+        switch self {
+        case let .connect(streamId, streamType, port, hostname):
+            let hostBytes = Data(hostname.utf8)
+            var out = Data(capacity: 8 + hostBytes.count)
+            out.append(WispPacketType.connect.rawValue)
+            appendUInt32LE(&out, streamId)
+            out.append(streamType.rawValue)
+            appendUInt16LE(&out, port)
+            out.append(hostBytes)
+            return out
+
+        case let .data(streamId, payload):
+            var out = Data(capacity: 5 + payload.count)
+            out.append(WispPacketType.data.rawValue)
+            appendUInt32LE(&out, streamId)
+            out.append(payload)
+            return out
+
+        case let .continue(streamId, bufferRemaining):
+            var out = Data(capacity: 9)
+            out.append(WispPacketType.continue.rawValue)
+            appendUInt32LE(&out, streamId)
+            appendUInt32LE(&out, bufferRemaining)
+            return out
+
+        case let .close(streamId, reason):
+            var out = Data(capacity: 6)
+            out.append(WispPacketType.close.rawValue)
+            appendUInt32LE(&out, streamId)
+            out.append(reason)
+            return out
+        }
+    }
+
+    private static func readUInt16LE(_ data: Data, at index: Data.Index) -> UInt16 {
+        UInt16(data[index]) | (UInt16(data[index + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ data: Data, at index: Data.Index) -> UInt32 {
+        UInt32(data[index])
+            | (UInt32(data[index + 1]) << 8)
+            | (UInt32(data[index + 2]) << 16)
+            | (UInt32(data[index + 3]) << 24)
+    }
+
+    private func appendUInt16LE(_ data: inout Data, _ value: UInt16) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
+}
+
+// MARK: - Public-IP-Only Egress Filter (Anti-SSRF / Anti-LAN Probe)
+
+public enum ResolvedEgressAddress: Sendable, Equatable {
+    case ipv4(UInt8, UInt8, UInt8, UInt8)
+    case ipv6([UInt8]) // always 16 bytes
+
+    public var stringValue: String {
+        switch self {
+        case let .ipv4(a, b, c, d):
+            return "\(a).\(b).\(c).\(d)"
+        case let .ipv6(bytes):
+            var addr = in6_addr()
+            withUnsafeMutableBytes(of: &addr) { raw in
+                for i in 0..<min(16, bytes.count) {
+                    raw[i] = bytes[i]
+                }
+            }
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN))
+            let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            return String(decoding: utf8Bytes, as: UTF8.self)
+        }
+    }
+
+    public var nwHost: NWEndpoint.Host {
+        switch self {
+        case let .ipv4(a, b, c, d):
+            if let v4 = IPv4Address(Data([a, b, c, d])) {
+                return .ipv4(v4)
+            }
+            return NWEndpoint.Host(stringValue)
+        case let .ipv6(bytes):
+            if let v6 = IPv6Address(Data(bytes)) {
+                return .ipv6(v6)
+            }
+            return NWEndpoint.Host(stringValue)
+        }
+    }
+}
+
+public enum EgressIPFilter {
+    /// Returns true ONLY for globally routable public unicast IPv4 addresses.
+    public static func isPublicIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        // 0.0.0.0/8 (unspecified / current network)
+        if a == 0 { return false }
+        // 10.0.0.0/8 (RFC 1918)
+        if a == 10 { return false }
+        // 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
+        if a == 100 && (b & 0xC0) == 64 { return false }
+        // 127.0.0.0/8 (loopback)
+        if a == 127 { return false }
+        // 169.254.0.0/16 (link-local & cloud metadata 169.254.169.254)
+        if a == 169 && b == 254 { return false }
+        // 172.16.0.0/12 (RFC 1918)
+        if a == 172 && (b >= 16 && b <= 31) { return false }
+        // 192.0.0.0/24 (IETF protocol assignments)
+        if a == 192 && b == 0 && c == 0 { return false }
+        // 192.0.2.0/24 (TEST-NET-1)
+        if a == 192 && b == 0 && c == 2 { return false }
+        // 192.88.99.0/24 (6to4 relay anycast, deprecated)
+        if a == 192 && b == 88 && c == 99 { return false }
+        // 192.168.0.0/16 (RFC 1918)
+        if a == 192 && b == 168 { return false }
+        // 198.18.0.0/15 (benchmarking / Unkernel placeholder DNS range)
+        if a == 198 && (b == 18 || b == 19) { return false }
+        // 198.51.100.0/24 (TEST-NET-2)
+        if a == 198 && b == 51 && c == 100 { return false }
+        // 203.0.113.0/24 (TEST-NET-3)
+        if a == 203 && b == 0 && c == 113 { return false }
+        // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast 255.255.255.255)
+        if a >= 224 { return false }
+        return true
+    }
+
+    /// Returns true ONLY for globally routable public unicast IPv6 addresses.
+    public static func isPublicIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        // :: (unspecified) and ::1 (loopback)
+        let first15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
+        if first15Zero && (bytes[15] == 0 || bytes[15] == 1) {
+            return false
+        }
+        // ::ffff:0:0/96 (IPv4-mapped IPv6) -> validate embedded IPv4
+        let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+        if isV4Mapped {
+            return isPublicIPv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // 64:ff9b::/96 (NAT64 well-known prefix) -> validate embedded IPv4
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 })
+        {
+            return isPublicIPv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // 100::/64 (discard-only)
+        if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) {
+            return false
+        }
+        // 2001:db8::/32 (documentation)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
+            return false
+        }
+        // fc00::/7 (unique local addresses: fc00:: - fdff::)
+        if (bytes[0] & 0xFE) == 0xFC { return false }
+        // fe80::/10 (link-local) and fec0::/10 (site-local)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false }
+        // ff00::/8 (multicast)
+        if bytes[0] == 0xFF { return false }
+        // Only allow Global Unicast (2000::/3)
+        return (bytes[0] & 0xE0) == 0x20
+    }
+
+    public static func isPublicAddress(_ address: ResolvedEgressAddress) -> Bool {
+        switch address {
+        case let .ipv4(a, b, c, d):
+            return isPublicIPv4(a, b, c, d)
+        case let .ipv6(bytes):
+            return isPublicIPv6(bytes)
+        }
+    }
+
+    public static func parseIPLiteral(_ host: String) -> ResolvedEgressAddress? {
+        let stripped: String
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            stripped = String(host.dropFirst().dropLast())
+        } else {
+            stripped = host
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, stripped, &v4) == 1 {
+            let raw = withUnsafeBytes(of: v4.s_addr) { Array($0) }
+            return .ipv4(raw[0], raw[1], raw[2], raw[3])
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, stripped, &v6) == 1 {
+            let raw = withUnsafeBytes(of: v6) { Array($0) }
+            return .ipv6(raw)
+        }
+        return nil
+    }
+
+    public static func isPublicIPLiteral(_ host: String) -> Bool {
+        guard let parsed = parseIPLiteral(host) else { return false }
+        return isPublicAddress(parsed)
+    }
+
+    /// Performs DNS resolution via `getaddrinfo` (blocking; call off main thread!) and enforces
+    /// that EVERY returned IP is globally routable public unicast. Prefers IPv4 first for speed.
+    public static func resolvePublicAddresses(hostname: String, port: UInt16) throws -> [ResolvedEgressAddress] {
+        let trimmed = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 255 else {
+            throw EgressResolutionError.invalidHost
+        }
+
+        // Fast-path IP literals without touching DNS
+        if let literal = parseIPLiteral(trimmed) {
+            guard isPublicAddress(literal) else {
+                throw EgressResolutionError.blockedPrivateIP(literal.stringValue)
+            }
+            return [literal]
+        }
+
+        let lower = trimmed.lowercased()
+        if lower == "localhost" || lower.hasSuffix(".localhost") || lower.hasSuffix(".local") {
+            throw EgressResolutionError.blockedPrivateIP(trimmed)
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = IPPROTO_TCP
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(trimmed, String(port), &hints, &resultPtr)
+        guard status == 0, let head = resultPtr else {
+            throw EgressResolutionError.dnsFailed(trimmed)
+        }
+        defer { freeaddrinfo(head) }
+
+        var v4Addrs: [ResolvedEgressAddress] = []
+        var v6Addrs: [ResolvedEgressAddress] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = head
+        while let info = cursor {
+            if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let bytes = withUnsafeBytes(of: sin.sin_addr.s_addr) { Array($0) }
+                let addr = ResolvedEgressAddress.ipv4(bytes[0], bytes[1], bytes[2], bytes[3])
+                guard isPublicAddress(addr) else {
+                    throw EgressResolutionError.blockedPrivateIP(addr.stringValue)
+                }
+                v4Addrs.append(addr)
+            } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
+                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let bytes = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
+                let addr = ResolvedEgressAddress.ipv6(bytes)
+                guard isPublicAddress(addr) else {
+                    throw EgressResolutionError.blockedPrivateIP(addr.stringValue)
+                }
+                v6Addrs.append(addr)
+            }
+            cursor = info.pointee.ai_next
+        }
+
+        let combined = v4Addrs + v6Addrs
+        guard !combined.isEmpty else {
+            throw EgressResolutionError.dnsFailed(trimmed)
+        }
+        return combined
+    }
+}
+
+public enum EgressResolutionError: Error, Sendable, Equatable {
+    case invalidHost
+    case blockedPrivateIP(String)
+    case dnsFailed(String)
+}
+
+// MARK: - Wisp Telemetry & Session
+
+public struct WispMetrics: Codable, Sendable, Equatable {
+    public var activeStreams: Int = 0
+    public var totalConnections: Int = 0
+    public var blockedConnections: Int = 0
+    public var failedConnections: Int = 0
+    public var bytesSentToRemote: Int64 = 0
+    public var bytesReceivedFromRemote: Int64 = 0
+
+    public init() {}
+}
+
+public protocol WispBinarySender: Sendable {
+    func sendBinary(_ data: Data)
+}
+
+/// Manages one Wisp v1 multiplexed WebSocket session over `NWConnection` outbound TCP sockets.
+public actor WispSession {
+    public static let initialBufferCredit: UInt32 = 128
+    private static let creditRefillThreshold: UInt32 = 32
+    private static let maxPendingBufferedBytes = 4 * 1024 * 1024
+
+    private final class StreamState {
+        let id: UInt32
+        var connection: NWConnection?
+        var isReady = false
+        var isClosed = false
+        var pendingWrites: [Data] = []
+        var pendingWriteBytes = 0
+        var consumedSinceRefill: UInt32 = 0
+
+        init(id: UInt32) {
+            self.id = id
+        }
+    }
+
+    private let sender: any WispBinarySender
+    private let connectionQueue = DispatchQueue(label: "com.capybaraharmony.unkernelspike.wisp", qos: .userInitiated)
+    private let dnsQueue = DispatchQueue(label: "com.capybaraharmony.unkernelspike.wisp.dns", qos: .userInitiated, attributes: .concurrent)
+    private var streams: [UInt32: StreamState] = [:]
+    private var closed = false
+    private let onMetrics: (@Sendable (WispMetrics) -> Void)?
+    private var metrics = WispMetrics()
+
+    public init(sender: any WispBinarySender, onMetrics: (@Sendable (WispMetrics) -> Void)? = nil) {
+        self.sender = sender
+        self.onMetrics = onMetrics
+    }
+
+    /// Sends the mandatory Wisp v1 server greeting: CONTINUE on stream 0 with initial buffer credit.
+    public func start() {
+        let greeting = WispPacket.continue(streamId: 0, bufferRemaining: Self.initialBufferCredit).encode()
+        sender.sendBinary(greeting)
+    }
+
+    public func currentMetrics() -> WispMetrics {
+        metrics
+    }
+
+    public func handleClientFrame(_ frame: Data) {
+        guard !closed else { return }
+        guard let packet = WispPacket.decode(frame) else { return }
+
+        switch packet {
+        case let .connect(streamId, streamType, port, hostname):
+            handleConnect(streamId: streamId, streamType: streamType, port: port, hostname: hostname)
+        case let .data(streamId, payload):
+            handleClientData(streamId: streamId, payload: payload)
+        case let .close(streamId, _):
+            closeStream(streamId: streamId, notifyClientReason: nil)
+        case .continue:
+            break
+        }
+    }
+
+    public func shutdown() {
+        guard !closed else { return }
+        closed = true
+        for (_, stream) in streams {
+            stream.isClosed = true
+            stream.connection?.cancel()
+            stream.connection = nil
+        }
+        streams.removeAll()
+        metrics.activeStreams = 0
+        publishMetrics()
+    }
+
+    private func handleConnect(streamId: UInt32, streamType: WispStreamType, port: UInt16, hostname: String) {
+        guard streamId != 0, port > 0 else {
+            sendClose(streamId: streamId, reason: .invalidInfo)
+            return
+        }
+        guard streamType == .tcp else {
+            // Only TCP egress is exposed in the spike harness.
+            sendClose(streamId: streamId, reason: .invalidInfo)
+            return
+        }
+        if streams[streamId] != nil {
+            closeStream(streamId: streamId, notifyClientReason: nil)
+        }
+
+        let state = StreamState(id: streamId)
+        streams[streamId] = state
+        metrics.totalConnections += 1
+        metrics.activeStreams = streams.count
+        publishMetrics()
+
+        dnsQueue.async { [weak self] in
+            let resolutionResult: Result<[ResolvedEgressAddress], EgressResolutionError>
+            do {
+                let addrs = try EgressIPFilter.resolvePublicAddresses(hostname: hostname, port: port)
+                resolutionResult = .success(addrs)
+            } catch let error as EgressResolutionError {
+                resolutionResult = .failure(error)
+            } catch {
+                resolutionResult = .failure(.dnsFailed(hostname))
+            }
+
+            Task { [weak self] in
+                await self?.finishConnect(streamId: streamId, port: port, resolution: resolutionResult)
+            }
+        }
+    }
+
+    private func finishConnect(
+        streamId: UInt32,
+        port: UInt16,
+        resolution: Result<[ResolvedEgressAddress], EgressResolutionError>
+    ) {
+        guard !closed, let state = streams[streamId], !state.isClosed else { return }
+
+        switch resolution {
+        case let .failure(error):
+            switch error {
+            case .blockedPrivateIP:
+                metrics.blockedConnections += 1
+                closeStream(streamId: streamId, notifyClientReason: .blockedByProxy)
+            case .invalidHost:
+                metrics.failedConnections += 1
+                closeStream(streamId: streamId, notifyClientReason: .invalidInfo)
+            case .dnsFailed:
+                metrics.failedConnections += 1
+                closeStream(streamId: streamId, notifyClientReason: .hostUnreachable)
+            }
+            return
+
+        case let .success(addresses):
+            guard let target = addresses.first, let nwPort = NWEndpoint.Port(rawValue: port) else {
+                metrics.failedConnections += 1
+                closeStream(streamId: streamId, notifyClientReason: .invalidInfo)
+                return
+            }
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            tcpOptions.connectionTimeout = 15
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+
+            // Connect strictly to the already-validated numeric IP (prevents DNS rebinding TOCTOU).
+            let connection = NWConnection(host: target.nwHost, port: nwPort, using: params)
+            state.connection = connection
+
+            connection.stateUpdateHandler = { [weak self] newState in
+                Task { [weak self] in
+                    await self?.handleConnectionState(streamId: streamId, newState: newState)
+                }
+            }
+            connection.start(queue: connectionQueue)
+        }
+    }
+
+    private func handleConnectionState(streamId: UInt32, newState: NWConnection.State) {
+        guard !closed, let state = streams[streamId], !state.isClosed else { return }
+
+        switch newState {
+        case .ready:
+            guard !state.isReady else { return }
+            state.isReady = true
+            flushPendingWrites(state)
+            scheduleRemoteRead(streamId: streamId)
+
+        case let .failed(error):
+            metrics.failedConnections += 1
+            let reason = mapNWError(error)
+            closeStream(streamId: streamId, notifyClientReason: reason)
+
+        case .cancelled:
+            closeStream(streamId: streamId, notifyClientReason: nil)
+
+        default:
+            break
+        }
+    }
+
+    private func handleClientData(streamId: UInt32, payload: Data) {
+        guard let state = streams[streamId], !state.isClosed else { return }
+        if !state.isReady {
+            guard state.pendingWriteBytes + payload.count <= Self.maxPendingBufferedBytes else {
+                closeStream(streamId: streamId, notifyClientReason: .throttled)
+                return
+            }
+            state.pendingWrites.append(payload)
+            state.pendingWriteBytes += payload.count
+            return
+        }
+        sendToRemote(state: state, payload: payload)
+    }
+
+    private func flushPendingWrites(_ state: StreamState) {
+        guard !state.pendingWrites.isEmpty else { return }
+        let queued = state.pendingWrites
+        state.pendingWrites.removeAll(keepingCapacity: false)
+        state.pendingWriteBytes = 0
+        for chunk in queued {
+            sendToRemote(state: state, payload: chunk)
+        }
+    }
+
+    private func sendToRemote(state: StreamState, payload: Data) {
+        guard let connection = state.connection, !state.isClosed else { return }
+        let streamId = state.id
+        let byteCount = Int64(payload.count)
+        connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+            Task { [weak self] in
+                await self?.handleRemoteWriteComplete(streamId: streamId, byteCount: byteCount, error: error)
+            }
+        })
+    }
+
+    private func handleRemoteWriteComplete(streamId: UInt32, byteCount: Int64, error: NWError?) {
+        guard !closed, let state = streams[streamId], !state.isClosed else { return }
+        if let error {
+            metrics.failedConnections += 1
+            closeStream(streamId: streamId, notifyClientReason: mapNWError(error))
+            return
+        }
+        metrics.bytesSentToRemote += byteCount
+        state.consumedSinceRefill += 1
+        if state.consumedSinceRefill >= Self.creditRefillThreshold {
+            state.consumedSinceRefill = 0
+            let refill = WispPacket.continue(
+                streamId: streamId,
+                bufferRemaining: Self.initialBufferCredit
+            ).encode()
+            sender.sendBinary(refill)
+        }
+    }
+
+    private func scheduleRemoteRead(streamId: UInt32) {
+        guard !closed, let state = streams[streamId], !state.isClosed, let connection = state.connection else {
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+            Task { [weak self] in
+                await self?.handleRemoteRead(streamId: streamId, content: content, isComplete: isComplete, error: error)
+            }
+        }
+    }
+
+    private func handleRemoteRead(streamId: UInt32, content: Data?, isComplete: Bool, error: NWError?) {
+        guard !closed, let state = streams[streamId], !state.isClosed else { return }
+
+        if let content, !content.isEmpty {
+            metrics.bytesReceivedFromRemote += Int64(content.count)
+            let frame = WispPacket.data(streamId: streamId, payload: content).encode()
+            sender.sendBinary(frame)
+        }
+
+        if let error {
+            metrics.failedConnections += 1
+            closeStream(streamId: streamId, notifyClientReason: mapNWError(error))
+            return
+        }
+
+        if isComplete {
+            closeStream(streamId: streamId, notifyClientReason: .voluntary)
+            return
+        }
+
+        scheduleRemoteRead(streamId: streamId)
+    }
+
+    private func closeStream(streamId: UInt32, notifyClientReason: WispCloseReason?) {
+        if let state = streams.removeValue(forKey: streamId) {
+            state.isClosed = true
+            state.pendingWrites.removeAll()
+            state.connection?.stateUpdateHandler = nil
+            state.connection?.cancel()
+            state.connection = nil
+        }
+        metrics.activeStreams = streams.count
+        publishMetrics()
+
+        if let reason = notifyClientReason {
+            sendClose(streamId: streamId, reason: reason)
+        }
+    }
+
+    private func sendClose(streamId: UInt32, reason: WispCloseReason) {
+        sender.sendBinary(WispPacket.close(streamId: streamId, reason: reason.rawValue).encode())
+    }
+
+    private func mapNWError(_ error: NWError) -> WispCloseReason {
+        switch error {
+        case let .posix(code):
+            switch code {
+            case .ECONNREFUSED:
+                return .connectionRefused
+            case .ETIMEDOUT:
+                return .connectTimedOut
+            case .EHOSTUNREACH, .ENETUNREACH:
+                return .hostUnreachable
+            default:
+                return .networkError
+            }
+        default:
+            return .networkError
+        }
+    }
+
+    private func publishMetrics() {
+        onMetrics?(metrics)
+    }
+}

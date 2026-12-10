@@ -79,6 +79,10 @@ struct SettingsGroupPage: View {
                 HiddenSettingsSection(model: model).id(hasKey)
             case .live:
                 SettingsLiveActivitySection(model: model)
+                UnkernelSettingsSection(model: model)
+                if model.unkernel.snapshot.isSupported || model.isPreview {
+                    UnkernelMcpBridgeSection(model: model)
+                }
                 // made again when a key is pasted or reset, so it asks the server with the new key
                 McpSettingsSection(model: model).id(hasKey)
                 SettingsMenuBarSection(model: model)

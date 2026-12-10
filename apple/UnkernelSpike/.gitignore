@@ -1,0 +1,15 @@
+# Generated Xcode project & build artifacts
+UnkernelSpike.xcodeproj/
+.build/
+DerivedData/
+*.xcresult
+
+# Fetched Unkernel binaries & distro images (populated by ./fetch-assets.sh)
+Resources/vendor/
+*.erofs
+*.wasm
+*.tgz
+
+# Local signing overrides
+Config/Local.xcconfig
+.DS_Store

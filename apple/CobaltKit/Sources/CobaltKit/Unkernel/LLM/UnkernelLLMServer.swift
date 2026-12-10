@@ -1,0 +1,1522 @@
+import Foundation
+import Network
+
+// MARK: - Server Lifecycle Errors
+
+public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
+    case alreadyRunning
+    case listenerFailed(String)
+    case missingPort
+
+    public var errorDescription: String? {
+        switch self {
+        case .alreadyRunning:
+            return "UnkernelLLMServer is already running."
+        case let .listenerFailed(msg):
+            return "UnkernelLLMServer failed to start: \(msg)"
+        case .missingPort:
+            return "UnkernelLLMServer did not bind an ephemeral port."
+        }
+    }
+}
+
+// MARK: - UnkernelLLMServer
+
+/// Isolated `127.0.0.1:0` OpenAI-compatible HTTP/1.1 + SSE proxy server for Unkernel Linux (`fx`).
+///
+/// Serves ONLY:
+/// - `GET /health`
+/// - `GET /apple/v1/models`
+/// - `POST /apple/v1/chat/completions` (streaming SSE + non-streaming JSON via `UnkernelAppleModelBackend`)
+/// - `GET /lan/v1/models`
+/// - `POST /lan/v1/chat/completions`
+/// - `POST /lan/v1/responses`
+///
+/// Completely isolated from `UnkernelLoopbackServer` (never exposes `/ctrl`, `/io`, `/block`, or bearer tokens).
+public actor UnkernelLLMServer {
+    private let appleBackend: any UnkernelAppleModelBackend
+    private let urlSession: URLSession
+    private let listenerQueue = DispatchQueue(label: "com.capybaraharmony.cobalt.unkernel.llm", qos: .userInitiated)
+
+    private var listener: NWListener?
+    private var boundPort: UInt16 = 0
+    private var connections: [UUID: LLMClientConnection] = [:]
+
+    private var lanBaseURL: URL?
+    private var lanModelName: String
+    private var lanAPIKey: String?
+
+    private var cachedAppleStatus: UnkernelAppleModelStatus
+    private var lastTelemetryAppleStatus: UnkernelAppleModelStatus?
+    private var requestsServed: Int = 0
+    private var lastError: String?
+
+    private var statusSubscribers: [UUID: AsyncStream<UnkernelLLMServerStatus>.Continuation] = [:]
+    private var lastPublishedStatus: UnkernelLLMServerStatus?
+
+    public init(
+        appleBackend: (any UnkernelAppleModelBackend)? = nil,
+        lanBaseURL: URL? = nil,
+        lanModelName: String = "qwen3-coder:30b",
+        lanAPIKey: String? = nil,
+        urlSession: URLSession = .shared
+    ) {
+        self.appleBackend = appleBackend ?? UnkernelAppleModelBackendFactory.makeDefault()
+        self.lanBaseURL = Self.validatedLANURL(lanBaseURL)
+        self.lanModelName = lanModelName
+        self.lanAPIKey = lanAPIKey
+        self.urlSession = urlSession
+        self.cachedAppleStatus = .unavailable(reason: "Checking Apple on-device model availability…")
+    }
+
+    // MARK: - Lifecycle
+
+    /// Starts an isolated `NWListener` bound strictly to `127.0.0.1:0` and returns the ephemeral port.
+    public func start() async throws -> UInt16 {
+        MainThreadGuard.assertOffMain()
+        if listener != nil, boundPort > 0 {
+            return boundPort
+        }
+        guard listener == nil else {
+            throw UnkernelLLMServerError.alreadyRunning
+        }
+
+        cachedAppleStatus = await appleBackend.status()
+        emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
+
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+
+        let nwListener = try NWListener(using: params)
+        self.listener = nwListener
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let gate = LLMStartContinuationGate(continuation)
+
+            nwListener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if let assignedPort = nwListener.port?.rawValue, assignedPort > 0 {
+                        gate.resume(returning: assignedPort)
+                    } else {
+                        gate.resume(throwing: UnkernelLLMServerError.missingPort)
+                    }
+                case let .failed(error):
+                    gate.resume(throwing: UnkernelLLMServerError.listenerFailed(error.localizedDescription))
+                    Task { await self?.stop() }
+                case .cancelled:
+                    gate.resume(throwing: UnkernelLLMServerError.listenerFailed("Cancelled before ready"))
+                default:
+                    break
+                }
+            }
+
+            nwListener.newConnectionHandler = { [weak self] nwConn in
+                Task { [weak self] in
+                    await self?.accept(nwConn)
+                }
+            }
+
+            nwListener.start(queue: listenerQueue)
+        }
+
+        self.boundPort = port
+        self.lastError = nil
+        publishStatusIfChanged()
+        return port
+    }
+
+    /// Stops the listener and cancels all active client connections and in-flight streams.
+    public func stop() async {
+        MainThreadGuard.assertOffMain()
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        listener = nil
+        boundPort = 0
+
+        let active = connections.values
+        connections.removeAll()
+        for conn in active {
+            conn.close()
+        }
+
+        publishStatusIfChanged()
+    }
+
+    public func port() -> UInt16 {
+        boundPort
+    }
+
+    public func isRunning() -> Bool {
+        listener != nil && boundPort > 0
+    }
+
+    // MARK: - LAN Configuration & Status
+
+    /// Configures or clears the single allowed Mac / LAN upstream OpenAI-compatible server.
+    public func configureLAN(baseURL: URL?, modelName: String, apiKey: String? = nil) {
+        MainThreadGuard.assertOffMain()
+        self.lanBaseURL = Self.validatedLANURL(baseURL)
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty {
+            self.lanModelName = trimmedModel
+        }
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lanAPIKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
+        publishStatusIfChanged()
+    }
+
+    /// Refreshes on-device Apple model status and returns a snapshot of the server state.
+    public func currentStatus() async -> UnkernelLLMServerStatus {
+        MainThreadGuard.assertOffMain()
+        cachedAppleStatus = await appleBackend.status()
+        emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
+        let snapshot = makeStatusSnapshot()
+        publishStatusIfChanged(snapshot)
+        return snapshot
+    }
+
+    /// Streams equality-gated `UnkernelLLMServerStatus` updates (immediately yielding the current status).
+    public func statusStream() -> AsyncStream<UnkernelLLMServerStatus> {
+        let id = UUID()
+        let initial = makeStatusSnapshot()
+        return AsyncStream { continuation in
+            statusSubscribers[id] = continuation
+            continuation.yield(initial)
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeStatusSubscriber(id) }
+            }
+        }
+    }
+
+    private func removeStatusSubscriber(_ id: UUID) {
+        statusSubscribers.removeValue(forKey: id)
+    }
+
+    private func makeStatusSnapshot() -> UnkernelLLMServerStatus {
+        UnkernelLLMServerStatus(
+            running: listener != nil && boundPort > 0,
+            port: boundPort,
+            appleStatus: cachedAppleStatus,
+            lanBaseURL: lanBaseURL,
+            lanModelName: lanModelName,
+            requestsServed: requestsServed,
+            lastError: lastError
+        )
+    }
+
+    private func publishStatusIfChanged(_ explicit: UnkernelLLMServerStatus? = nil) {
+        let snapshot = explicit ?? makeStatusSnapshot()
+        guard snapshot != lastPublishedStatus else { return }
+        lastPublishedStatus = snapshot
+        for continuation in statusSubscribers.values {
+            continuation.yield(snapshot)
+        }
+    }
+
+    private func recordRequestServed() {
+        requestsServed += 1
+        publishStatusIfChanged()
+    }
+
+    private func recordError(_ message: String) {
+        lastError = message
+        publishStatusIfChanged()
+    }
+
+    private static func validatedLANURL(_ url: URL?) -> URL? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url
+    }
+
+    // MARK: - Connection Lifecycle
+
+    private func accept(_ nwConnection: NWConnection) {
+        let id = UUID()
+        let conn = LLMClientConnection(
+            id: id,
+            connection: nwConnection,
+            queue: listenerQueue,
+            server: self
+        )
+        connections[id] = conn
+        conn.start()
+    }
+
+    fileprivate func removeConnection(_ id: UUID) {
+        connections.removeValue(forKey: id)
+    }
+
+    // MARK: - HTTP Route Dispatch
+
+    private struct RouteContext: Sendable {
+        let appleBackend: any UnkernelAppleModelBackend
+        let appleStatus: UnkernelAppleModelStatus
+        let lanBaseURL: URL?
+        let lanAPIKey: String?
+        let urlSession: URLSession
+    }
+
+    private func snapshotRouteContext() -> RouteContext {
+        RouteContext(
+            appleBackend: appleBackend,
+            appleStatus: cachedAppleStatus,
+            lanBaseURL: lanBaseURL,
+            lanAPIKey: lanAPIKey,
+            urlSession: urlSession
+        )
+    }
+
+    private func emitAppleStatusTelemetryIfChanged(_ status: UnkernelAppleModelStatus) {
+        guard lastTelemetryAppleStatus != status else { return }
+        lastTelemetryAppleStatus = status
+        var values: [String: TelemetryValue] = [
+            "backend": .string("apple_foundation_models"),
+            "available": .bool(status.available),
+            "context_size": .int(status.contextSize),
+            "apple_model_tier": .string(status.modelID),
+        ]
+        if !status.available {
+            values["unavailable_reason"] = .string(Self.appleUnavailableReasonCode(status.reason))
+        }
+        UnkernelTelemetry.capture("unkernel_llm_status", values)
+    }
+
+    private static func appleUnavailableReasonCode(_ reason: String?) -> String {
+        guard let lower = reason?.lowercased(), !lower.isEmpty else {
+            return "unavailable"
+        }
+        if lower.contains("does not support") || lower.contains("not eligible") {
+            return "device_not_eligible"
+        }
+        if lower.contains("disabled") || lower.contains("not enabled") {
+            return "apple_intelligence_not_enabled"
+        }
+        if lower.contains("downloading") || lower.contains("preparing") || lower.contains("not ready") {
+            return "model_not_ready"
+        }
+        if lower.contains("requires ios") || lower.contains("requires macos") {
+            return "os_unsupported"
+        }
+        if lower.contains("preview") {
+            return "preview_mode"
+        }
+        return "unavailable"
+    }
+
+    /// Handles a parsed HTTP request off the actor's main serialization point so concurrent SSE streams
+    /// never block status queries or other requests.
+    fileprivate nonisolated func processHTTPRequest(
+        _ request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        MainThreadGuard.assertOffMain()
+        let normalizedPath = Self.normalizePath(request.path)
+
+        switch normalizedPath {
+        case "/health":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /health",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            let status = await currentStatus()
+            let payload: [String: OpenAIJSONValue] = [
+                "ok": .bool(true),
+                "apple_available": .bool(status.appleStatus.available),
+                "apple_context_size": .int(status.appleStatus.contextSize),
+                "lan_configured": .bool(status.lanBaseURL != nil),
+            ]
+            await writer.sendEncodableJSON(status: 200, value: payload)
+
+        case "/apple/v1/models":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /apple/v1/models",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleAppleModels(writer: writer)
+
+        case "/apple/v1/chat/completions":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /apple/v1/chat/completions",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleAppleChatCompletions(request: request, writer: writer)
+
+        case "/lan/v1/models":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /lan/v1/models",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleLANPassThrough(request: request, suffix: "/models", writer: writer)
+
+        case "/lan/v1/chat/completions":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /lan/v1/chat/completions",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleLANPassThrough(request: request, suffix: "/chat/completions", writer: writer)
+
+        case "/lan/v1/responses":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /lan/v1/responses",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleLANPassThrough(request: request, suffix: "/responses", writer: writer)
+
+        default:
+            await writer.sendError(
+                status: 404,
+                envelope: OpenAIErrorEnvelope(
+                    message: "Unknown endpoint: \(request.path)",
+                    type: "invalid_request_error",
+                    code: "not_found"
+                )
+            )
+        }
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        if path.count > 1, path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
+    // MARK: - Apple On-Device Routes
+
+    private nonisolated func handleAppleModels(writer: LLMHTTPResponseWriter) async {
+        let context = await snapshotRouteContext()
+        let status = await context.appleBackend.status()
+        await updateCachedAppleStatus(status)
+
+        let now = Int(Date().timeIntervalSince1970)
+        let primaryID = status.modelID
+        let contextWindow = status.contextSize > 0 ? status.contextSize : 4096
+
+        var models: [OpenAIModelObject] = [
+            OpenAIModelObject(
+                id: primaryID,
+                created: now,
+                ownedBy: "apple",
+                contextWindow: contextWindow,
+                supportsToolUse: status.supportsToolCalling,
+                supportsVision: status.supportsVision
+            ),
+        ]
+        if primaryID != "apple-on-device" {
+            models.append(
+                OpenAIModelObject(
+                    id: "apple-on-device",
+                    created: now,
+                    ownedBy: "apple",
+                    contextWindow: contextWindow,
+                    supportsToolUse: status.supportsToolCalling,
+                    supportsVision: status.supportsVision
+                )
+            )
+        }
+
+        await writer.sendEncodableJSON(status: 200, value: OpenAIModelListResponse(data: models))
+    }
+
+    private func updateCachedAppleStatus(_ status: UnkernelAppleModelStatus) {
+        cachedAppleStatus = status
+        emitAppleStatusTelemetryIfChanged(status)
+        publishStatusIfChanged()
+    }
+
+    private struct AppleTelemetryMetadata: Sendable {
+        let startedAt: ContinuousClock.Instant
+        let messagesCount: Int
+        let toolsCount: Int
+        let appleStatus: UnkernelAppleModelStatus
+    }
+
+    private nonisolated func emitAppleRequestTelemetry(
+        meta: AppleTelemetryMetadata,
+        stream: Bool,
+        ok: Bool,
+        status: Int,
+        ttftMs: Int? = nil,
+        toolCallsReturned: Int = 0,
+        contextTrimmed: Bool = false,
+        error: (any Error)? = nil
+    ) {
+        var values: [String: TelemetryValue] = [
+            "backend": .string("apple_foundation_models"),
+            "stream": .bool(stream),
+            "ok": .bool(ok),
+            "status": .int(status),
+            "ms": .int(UnkernelTelemetry.elapsedMs(since: meta.startedAt)),
+            "tools_count": .int(meta.toolsCount),
+            "tool_calls_returned": .int(toolCallsReturned),
+            "messages_count": .int(meta.messagesCount),
+            "context_trimmed": .bool(contextTrimmed),
+            "context_size": .int(meta.appleStatus.contextSize),
+            "apple_model_tier": .string(meta.appleStatus.modelID),
+        ]
+        if let ttftMs {
+            values["ttft_ms"] = .int(ttftMs)
+        }
+        if let error {
+            values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
+        }
+        UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    private nonisolated func handleAppleChatCompletions(
+        request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        let context = await snapshotRouteContext()
+        let completionRequest: OpenAIChatCompletionRequest
+        do {
+            completionRequest = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
+        } catch {
+            let err = UnkernelLLMError.invalidRequest("Invalid JSON request body: \(error.localizedDescription)")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitAppleRequestTelemetry(
+                meta: AppleTelemetryMetadata(
+                    startedAt: startedAt,
+                    messagesCount: 0,
+                    toolsCount: 0,
+                    appleStatus: context.appleStatus
+                ),
+                stream: false,
+                ok: false,
+                status: err.httpStatus,
+                error: err
+            )
+            return
+        }
+
+        let meta = AppleTelemetryMetadata(
+            startedAt: startedAt,
+            messagesCount: completionRequest.messages.count,
+            toolsCount: completionRequest.tools?.count ?? 0,
+            appleStatus: context.appleStatus
+        )
+        let stream = context.appleBackend.streamCompletion(completionRequest)
+        let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
+        let created = Int(Date().timeIntervalSince1970)
+        let modelName = completionRequest.model.isEmpty ? "apple-on-device" : completionRequest.model
+
+        if completionRequest.stream == true {
+            await streamAppleCompletionSSE(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        } else {
+            await collectAppleCompletionJSON(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        }
+    }
+
+    private nonisolated func streamAppleCompletionSSE(
+        stream: AsyncThrowingStream<OpenAIStreamEvent, Error>,
+        completionID: String,
+        created: Int,
+        model: String,
+        meta: AppleTelemetryMetadata,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        var iterator = stream.makeAsyncIterator()
+        var contextTrimmed = false
+        var ttftMs: Int?
+        var toolCallIndices: Set<Int> = []
+
+        // Pull the first real event BEFORE committing HTTP 200 headers so pre-stream errors
+        // (such as `context_length_exceeded` 400 or `model_unavailable` 503) return proper HTTP status codes.
+        var firstEvent: OpenAIStreamEvent?
+        do {
+            while let next = try await iterator.next() {
+                if case let .contextTrimmed(count) = next {
+                    if count > 0 { contextTrimmed = true }
+                    continue
+                }
+                firstEvent = next
+                break
+            }
+        } catch {
+            let llmErr = Self.asLLMError(error)
+            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
+            emitAppleRequestTelemetry(
+                meta: meta,
+                stream: true,
+                ok: false,
+                status: llmErr.httpStatus,
+                contextTrimmed: contextTrimmed,
+                error: llmErr
+            )
+            return
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+
+        do {
+            try await writer.sendChunkedHead(
+                status: 200,
+                contentType: "text/event-stream; charset=utf-8",
+                extraHeaders: [
+                    ("Cache-Control", "no-cache"),
+                    ("X-Accel-Buffering", "no"),
+                ]
+            )
+
+            var sentRole = false
+            var sentFinish = false
+            var capturedUsage: OpenAIUsage?
+
+            func emitSSEChunk(_ chunk: OpenAIChatCompletionChunk) async throws {
+                let data = try encoder.encode(chunk)
+                var line = Data("data: ".utf8)
+                line.append(data)
+                line.append(Data("\n\n".utf8))
+                try await writer.sendChunk(line)
+            }
+
+            func processEvent(_ event: OpenAIStreamEvent) async throws {
+                switch event {
+                case let .contentDelta(text):
+                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    let role = sentRole ? nil : "assistant"
+                    sentRole = true
+                    let chunk = OpenAIChatCompletionChunk(
+                        id: completionID,
+                        created: created,
+                        model: model,
+                        choices: [
+                            OpenAIChatCompletionChunkChoice(
+                                index: 0,
+                                delta: OpenAIChatCompletionDelta(role: role, content: text),
+                                finishReason: nil
+                            ),
+                        ]
+                    )
+                    try await emitSSEChunk(chunk)
+
+                case let .reasoningDelta(text):
+                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    let role = sentRole ? nil : "assistant"
+                    sentRole = true
+                    let chunk = OpenAIChatCompletionChunk(
+                        id: completionID,
+                        created: created,
+                        model: model,
+                        choices: [
+                            OpenAIChatCompletionChunkChoice(
+                                index: 0,
+                                delta: OpenAIChatCompletionDelta(role: role, reasoningContent: text),
+                                finishReason: nil
+                            ),
+                        ]
+                    )
+                    try await emitSSEChunk(chunk)
+
+                case let .toolCallDelta(index, id, name, argumentsDelta):
+                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    toolCallIndices.insert(index)
+                    let role = sentRole ? nil : "assistant"
+                    sentRole = true
+                    let call = OpenAIToolCall(
+                        index: index,
+                        id: id,
+                        type: id != nil ? "function" : nil,
+                        function: OpenAIFunctionCall(name: name, arguments: argumentsDelta)
+                    )
+                    let chunk = OpenAIChatCompletionChunk(
+                        id: completionID,
+                        created: created,
+                        model: model,
+                        choices: [
+                            OpenAIChatCompletionChunkChoice(
+                                index: 0,
+                                delta: OpenAIChatCompletionDelta(role: role, toolCalls: [call]),
+                                finishReason: nil
+                            ),
+                        ]
+                    )
+                    try await emitSSEChunk(chunk)
+
+                case let .usage(usage):
+                    capturedUsage = usage
+
+                case let .contextTrimmed(count):
+                    if count > 0 { contextTrimmed = true }
+
+                case let .finish(reason):
+                    sentFinish = true
+                    let finishChunk = OpenAIChatCompletionChunk(
+                        id: completionID,
+                        created: created,
+                        model: model,
+                        choices: [
+                            OpenAIChatCompletionChunkChoice(
+                                index: 0,
+                                delta: OpenAIChatCompletionDelta(),
+                                finishReason: reason
+                            ),
+                        ],
+                        usage: capturedUsage
+                    )
+                    try await emitSSEChunk(finishChunk)
+                    capturedUsage = nil
+                }
+            }
+
+            if let firstEvent {
+                try await processEvent(firstEvent)
+                while let nextEvent = try await iterator.next() {
+                    try await processEvent(nextEvent)
+                }
+            }
+
+            if !sentFinish {
+                let finishChunk = OpenAIChatCompletionChunk(
+                    id: completionID,
+                    created: created,
+                    model: model,
+                    choices: [
+                        OpenAIChatCompletionChunkChoice(
+                            index: 0,
+                            delta: OpenAIChatCompletionDelta(role: sentRole ? nil : "assistant"),
+                            finishReason: "stop"
+                        ),
+                    ],
+                    usage: capturedUsage
+                )
+                try await emitSSEChunk(finishChunk)
+            } else if let trailingUsage = capturedUsage {
+                let usageChunk = OpenAIChatCompletionChunk(
+                    id: completionID,
+                    created: created,
+                    model: model,
+                    choices: [],
+                    usage: trailingUsage
+                )
+                try await emitSSEChunk(usageChunk)
+            }
+
+            try await writer.sendChunk(Data("data: [DONE]\n\n".utf8))
+            try await writer.finishChunkedResponse()
+            emitAppleRequestTelemetry(
+                meta: meta,
+                stream: true,
+                ok: true,
+                status: 200,
+                ttftMs: ttftMs,
+                toolCallsReturned: toolCallIndices.count,
+                contextTrimmed: contextTrimmed
+            )
+        } catch is CancellationError {
+            emitAppleRequestTelemetry(
+                meta: meta,
+                stream: true,
+                ok: false,
+                status: 499,
+                ttftMs: ttftMs,
+                toolCallsReturned: toolCallIndices.count,
+                contextTrimmed: contextTrimmed,
+                error: CancellationError()
+            )
+        } catch {
+            let llmErr = Self.asLLMError(error)
+            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            if let errData = try? encoder.encode(llmErr.openAIErrorEnvelope) {
+                var line = Data("data: ".utf8)
+                line.append(errData)
+                line.append(Data("\n\ndata: [DONE]\n\n".utf8))
+                try? await writer.sendChunk(line)
+                try? await writer.finishChunkedResponse()
+            }
+            emitAppleRequestTelemetry(
+                meta: meta,
+                stream: true,
+                ok: false,
+                status: llmErr.httpStatus,
+                ttftMs: ttftMs,
+                toolCallsReturned: toolCallIndices.count,
+                contextTrimmed: contextTrimmed,
+                error: llmErr
+            )
+        }
+    }
+
+    private nonisolated func collectAppleCompletionJSON(
+        stream: AsyncThrowingStream<OpenAIStreamEvent, Error>,
+        completionID: String,
+        created: Int,
+        model: String,
+        meta: AppleTelemetryMetadata,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        struct ToolAccumulator {
+            var id: String
+            var name: String
+            var arguments: String
+        }
+
+        var contentText = ""
+        var toolAccumulators: [Int: ToolAccumulator] = [:]
+        var usage: OpenAIUsage?
+        var finishReason = "stop"
+        var contextTrimmed = false
+
+        do {
+            for try await event in stream {
+                switch event {
+                case let .contentDelta(delta):
+                    contentText += delta
+                case .reasoningDelta:
+                    break
+                case let .toolCallDelta(index, id, name, argumentsDelta):
+                    if var existing = toolAccumulators[index] {
+                        if let id, !id.isEmpty { existing.id = id }
+                        if let name, !name.isEmpty { existing.name = name }
+                        existing.arguments += argumentsDelta
+                        toolAccumulators[index] = existing
+                    } else {
+                        toolAccumulators[index] = ToolAccumulator(
+                            id: id ?? "call_\(index)",
+                            name: name ?? "tool",
+                            arguments: argumentsDelta
+                        )
+                    }
+                case let .usage(u):
+                    usage = u
+                case let .contextTrimmed(count):
+                    if count > 0 { contextTrimmed = true }
+                case let .finish(reason):
+                    finishReason = reason
+                }
+            }
+        } catch {
+            let llmErr = Self.asLLMError(error)
+            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
+            emitAppleRequestTelemetry(
+                meta: meta,
+                stream: false,
+                ok: false,
+                status: llmErr.httpStatus,
+                toolCallsReturned: toolAccumulators.count,
+                contextTrimmed: contextTrimmed,
+                error: llmErr
+            )
+            return
+        }
+
+        let sortedCalls: [OpenAIToolCall]? = toolAccumulators.isEmpty
+            ? nil
+            : toolAccumulators.keys.sorted().compactMap { idx -> OpenAIToolCall? in
+                guard let acc = toolAccumulators[idx] else { return nil }
+                return OpenAIToolCall(
+                    index: nil,
+                    id: acc.id,
+                    type: "function",
+                    function: OpenAIFunctionCall(name: acc.name, arguments: acc.arguments)
+                )
+            }
+
+        let response = OpenAIChatCompletionResponse(
+            id: completionID,
+            created: created,
+            model: model,
+            choices: [
+                OpenAIChatCompletionChoice(
+                    index: 0,
+                    message: OpenAIAssistantMessage(
+                        role: "assistant",
+                        content: contentText.isEmpty && sortedCalls != nil ? nil : contentText,
+                        toolCalls: sortedCalls
+                    ),
+                    finishReason: finishReason
+                ),
+            ],
+            usage: usage
+        )
+
+        await writer.sendEncodableJSON(status: 200, value: response)
+        emitAppleRequestTelemetry(
+            meta: meta,
+            stream: false,
+            ok: true,
+            status: 200,
+            toolCallsReturned: toolAccumulators.count,
+            contextTrimmed: contextTrimmed
+        )
+    }
+
+    // MARK: - Mac / LAN Streaming Pass-Through
+
+    private nonisolated static func parseLANRequestStats(body: Data) -> (stream: Bool, messagesCount: Int, toolsCount: Int) {
+        guard !body.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else {
+            return (false, 0, 0)
+        }
+        let stream = (json["stream"] as? Bool) ?? false
+        let messagesCount: Int
+        if let messages = json["messages"] as? [Any] {
+            messagesCount = messages.count
+        } else if let input = json["input"] as? [Any] {
+            messagesCount = input.count
+        } else if json["input"] is String {
+            messagesCount = 1
+        } else {
+            messagesCount = 0
+        }
+        let toolsCount = (json["tools"] as? [Any])?.count ?? 0
+        return (stream, messagesCount, toolsCount)
+    }
+
+    private nonisolated func emitLANRequestTelemetry(
+        startedAt: ContinuousClock.Instant,
+        stream: Bool,
+        ok: Bool,
+        status: Int,
+        ttftMs: Int? = nil,
+        messagesCount: Int,
+        toolsCount: Int,
+        error: (any Error)? = nil
+    ) {
+        var values: [String: TelemetryValue] = [
+            "backend": .string("mac_lan"),
+            "stream": .bool(stream),
+            "ok": .bool(ok),
+            "status": .int(status),
+            "ms": .int(UnkernelTelemetry.elapsedMs(since: startedAt)),
+            "tools_count": .int(toolsCount),
+            "tool_calls_returned": .int(0),
+            "messages_count": .int(messagesCount),
+            "context_trimmed": .bool(false),
+        ]
+        if let ttftMs {
+            values["ttft_ms"] = .int(ttftMs)
+        }
+        if let error {
+            values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
+        }
+        UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    private nonisolated func handleLANPassThrough(
+        request: LLMHTTPRequest,
+        suffix: String,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        let reqStats = Self.parseLANRequestStats(body: request.body)
+        let context = await snapshotRouteContext()
+        guard let baseURL = context.lanBaseURL else {
+            let err = UnkernelLLMError.lanUnconfigured
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: reqStats.stream,
+                ok: false,
+                status: err.httpStatus,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: err
+            )
+            return
+        }
+
+        guard let upstreamURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: suffix, rawQuery: request.rawQuery) else {
+            let err = UnkernelLLMError.invalidRequest("Could not construct upstream LAN model URL.")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: reqStats.stream,
+                ok: false,
+                status: err.httpStatus,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: err
+            )
+            return
+        }
+
+        var upstreamRequest = URLRequest(url: upstreamURL)
+        upstreamRequest.httpMethod = request.method
+        upstreamRequest.timeoutInterval = 300
+        if !request.body.isEmpty {
+            upstreamRequest.httpBody = request.body
+        }
+
+        if let contentType = request.headers["content-type"] {
+            upstreamRequest.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        } else if request.method == "POST" {
+            upstreamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let accept = request.headers["accept"] {
+            upstreamRequest.setValue(accept, forHTTPHeaderField: "Accept")
+        }
+        if let openAIBeta = request.headers["openai-beta"] {
+            upstreamRequest.setValue(openAIBeta, forHTTPHeaderField: "OpenAI-Beta")
+        }
+        if let apiKey = context.lanAPIKey, !apiKey.isEmpty {
+            upstreamRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        } else if let clientAuth = request.headers["authorization"], !clientAuth.isEmpty {
+            upstreamRequest.setValue(clientAuth, forHTTPHeaderField: "Authorization")
+        }
+
+        var isStreamingResponse = reqStats.stream
+        var ttftMs: Int?
+
+        do {
+            let (bytes, response) = try await context.urlSession.bytes(for: upstreamRequest)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                let err = UnkernelLLMError.upstreamError(status: 502, message: "Upstream LAN server returned a non-HTTP response.")
+                await recordError(err.openAIErrorEnvelope.error.message)
+                await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                emitLANRequestTelemetry(
+                    startedAt: startedAt,
+                    stream: isStreamingResponse,
+                    ok: false,
+                    status: err.httpStatus,
+                    messagesCount: reqStats.messagesCount,
+                    toolsCount: reqStats.toolsCount,
+                    error: err
+                )
+                return
+            }
+
+            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/json; charset=utf-8"
+            var extraHeaders: [(String, String)] = [
+                ("Cache-Control", "no-cache"),
+            ]
+            if contentType.lowercased().contains("text/event-stream") {
+                isStreamingResponse = true
+                extraHeaders.append(("X-Accel-Buffering", "no"))
+            }
+
+            try await writer.sendChunkedHead(
+                status: httpResponse.statusCode,
+                contentType: contentType,
+                extraHeaders: extraHeaders
+            )
+
+            // Stream bytes with zero full-body buffering: flush immediately on newline (SSE lines)
+            // or every 4 KiB for binary/JSON payloads.
+            var chunkBuffer = Data()
+            chunkBuffer.reserveCapacity(4096)
+
+            for try await byte in bytes {
+                if isStreamingResponse && ttftMs == nil {
+                    ttftMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+                }
+                chunkBuffer.append(byte)
+                if byte == 0x0A || chunkBuffer.count >= 4096 {
+                    try await writer.sendChunk(chunkBuffer)
+                    chunkBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+
+            if !chunkBuffer.isEmpty {
+                try await writer.sendChunk(chunkBuffer)
+            }
+            try await writer.finishChunkedResponse()
+
+            let ok = (200..<300).contains(httpResponse.statusCode)
+            emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: isStreamingResponse,
+                ok: ok,
+                status: httpResponse.statusCode,
+                ttftMs: isStreamingResponse ? ttftMs : nil,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: ok ? nil : UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: "")
+            )
+        } catch is CancellationError {
+            emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: isStreamingResponse,
+                ok: false,
+                status: 499,
+                ttftMs: isStreamingResponse ? ttftMs : nil,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: CancellationError()
+            )
+        } catch {
+            let err = UnkernelLLMError.upstreamError(
+                status: 502,
+                message: "Failed to reach local LAN model server (\(baseURL.absoluteString)): \(error.localizedDescription)"
+            )
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: isStreamingResponse,
+                ok: false,
+                status: err.httpStatus,
+                ttftMs: isStreamingResponse ? ttftMs : nil,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: error
+            )
+        }
+    }
+
+    internal static func buildUpstreamURL(baseURL: URL, suffix: String, rawQuery: String?) -> URL? {
+        var baseString = baseURL.absoluteString
+        while baseString.hasSuffix("/") {
+            baseString.removeLast()
+        }
+        let cleanSuffix = suffix.hasPrefix("/") ? suffix : "/\(suffix)"
+        var combined = baseString + cleanSuffix
+        if let rawQuery, !rawQuery.isEmpty {
+            combined += "?\(rawQuery)"
+        }
+        return URL(string: combined)
+    }
+
+    private static func asLLMError(_ error: Error) -> UnkernelLLMError {
+        if let llm = error as? UnkernelLLMError {
+            return llm
+        }
+        return .internalError(error.localizedDescription)
+    }
+}
+
+// MARK: - Internal Networking Primitives
+
+private final class LLMStartContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<UInt16, Error>?
+
+    init(_ continuation: CheckedContinuation<UInt16, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning port: UInt16) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: port)
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+}
+
+private struct LLMHTTPRequest: Sendable {
+    let method: String
+    let path: String
+    let rawQuery: String?
+    let headers: [String: String]
+    let body: Data
+}
+
+/// Async, backpressure-aware HTTP/1.1 response writer wrapping a single `NWConnection`.
+private final class LLMHTTPResponseWriter: @unchecked Sendable {
+    private let connection: NWConnection
+    private let lock = NSLock()
+    private var headSent = false
+
+    init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    func sendEncodableJSON<T: Encodable>(status: Int, value: T) async {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let body = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        await sendFixedResponse(
+            status: status,
+            contentType: "application/json; charset=utf-8",
+            body: body
+        )
+    }
+
+    func sendError(status: Int, envelope: OpenAIErrorEnvelope) async {
+        await sendEncodableJSON(status: status, value: envelope)
+    }
+
+    func sendFixedResponse(status: Int, contentType: String, body: Data) async {
+        guard markHeadSentIfNeeded() else { return }
+        var head = "HTTP/1.1 \(status) \(Self.reasonPhrase(for: status))\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        try? await sendRaw(payload)
+    }
+
+    func sendChunkedHead(
+        status: Int,
+        contentType: String,
+        extraHeaders: [(String, String)] = []
+    ) async throws {
+        guard markHeadSentIfNeeded() else { return }
+        var head = "HTTP/1.1 \(status) \(Self.reasonPhrase(for: status))\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        for (key, value) in extraHeaders {
+            head += "\(key): \(value)\r\n"
+        }
+        head += "Transfer-Encoding: chunked\r\n"
+        head += "Connection: close\r\n\r\n"
+        try await sendRaw(Data(head.utf8))
+    }
+
+    func sendChunk(_ data: Data) async throws {
+        guard !data.isEmpty else { return }
+        let hexLen = String(data.count, radix: 16)
+        var frame = Data("\(hexLen)\r\n".utf8)
+        frame.append(data)
+        frame.append(Data("\r\n".utf8))
+        try await sendRaw(frame)
+    }
+
+    func finishChunkedResponse() async throws {
+        try await sendRaw(Data("0\r\n\r\n".utf8))
+    }
+
+    private func markHeadSentIfNeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if headSent { return false }
+        headSent = true
+        return true
+    }
+
+    private func sendRaw(_ data: Data) async throws {
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            })
+        }
+    }
+
+    private static func reasonPhrase(for status: Int) -> String {
+        switch status {
+        case 200: "OK"
+        case 201: "Created"
+        case 204: "No Content"
+        case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 403: "Forbidden"
+        case 404: "Not Found"
+        case 405: "Method Not Allowed"
+        case 413: "Payload Too Large"
+        case 429: "Too Many Requests"
+        case 500: "Internal Server Error"
+        case 502: "Bad Gateway"
+        case 503: "Service Unavailable"
+        case 504: "Gateway Timeout"
+        default: "OK"
+        }
+    }
+}
+
+/// Manages a single accepted loopback HTTP/1.1 connection for `UnkernelLLMServer`.
+private final class LLMClientConnection: @unchecked Sendable {
+    private let id: UUID
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private weak var server: UnkernelLLMServer?
+
+    private var receiveBuffer = Data()
+    private var isHandlingRequest = false
+    private var sent100Continue = false
+    private var closed = false
+    private var activeTask: Task<Void, Never>?
+
+    private static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+    private static let maxHeaderBytes = 64 * 1024
+    private static let maxBodyBytes = 16 * 1024 * 1024
+
+    init(id: UUID, connection: NWConnection, queue: DispatchQueue, server: UnkernelLLMServer) {
+        self.id = id
+        self.connection = connection
+        self.queue = queue
+        self.server = server
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.close()
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        receiveNext()
+    }
+
+    func close() {
+        queue.async { [self] in
+            closeOnQueue()
+        }
+    }
+
+    private func closeOnQueue() {
+        guard !closed else { return }
+        closed = true
+        activeTask?.cancel()
+        activeTask = nil
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        let idCopy = id
+        let serverRef = server
+        Task { await serverRef?.removeConnection(idCopy) }
+    }
+
+    private func receiveNext() {
+        guard !closed else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self, !self.closed else { return }
+            if let data, !data.isEmpty {
+                self.receiveBuffer.append(data)
+                self.drainHTTPOnQueue()
+            }
+            if error != nil {
+                self.closeOnQueue()
+                return
+            }
+            if isComplete {
+                // If no request was started yet, close immediately; otherwise let the active response finish.
+                if !self.isHandlingRequest {
+                    self.closeOnQueue()
+                }
+                return
+            }
+            self.receiveNext()
+        }
+    }
+
+    private func drainHTTPOnQueue() {
+        guard !isHandlingRequest, !closed else { return }
+        guard let headerEnd = receiveBuffer.range(of: Self.headerDelimiter) else {
+            if receiveBuffer.count > Self.maxHeaderBytes {
+                closeOnQueue()
+            }
+            return
+        }
+
+        let headData = receiveBuffer.subdata(in: receiveBuffer.startIndex..<headerEnd.lowerBound)
+        guard let headText = String(data: headData, encoding: .utf8) else {
+            closeOnQueue()
+            return
+        }
+        let lines = headText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            closeOnQueue()
+            return
+        }
+        let tokens = requestLine.split(separator: " ", maxSplits: 2)
+        guard tokens.count >= 2 else {
+            closeOnQueue()
+            return
+        }
+
+        let method = String(tokens[0]).uppercased()
+        let rawTarget = String(tokens[1])
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+
+        let bodyStart = headerEnd.upperBound
+        let bodyData: Data
+        let nextOffset: Data.Index
+
+        if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+            guard let decoded = decodeChunkedBody(from: receiveBuffer, startingAt: bodyStart) else {
+                maybeSend100Continue(headers: headers)
+                return
+            }
+            bodyData = decoded.body
+            nextOffset = decoded.endIndex
+        } else {
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            guard contentLength >= 0, contentLength <= Self.maxBodyBytes else {
+                closeOnQueue()
+                return
+            }
+            let available = receiveBuffer.distance(from: bodyStart, to: receiveBuffer.endIndex)
+            if available < contentLength {
+                maybeSend100Continue(headers: headers)
+                return
+            }
+            bodyData = contentLength > 0
+                ? receiveBuffer.subdata(in: bodyStart..<(bodyStart + contentLength))
+                : Data()
+            nextOffset = bodyStart + contentLength
+        }
+
+        sent100Continue = false
+        receiveBuffer.removeSubrange(receiveBuffer.startIndex..<nextOffset)
+
+        let (path, rawQuery) = splitTarget(rawTarget)
+        let request = LLMHTTPRequest(
+            method: method,
+            path: path,
+            rawQuery: rawQuery,
+            headers: headers,
+            body: bodyData
+        )
+
+        guard let server else {
+            closeOnQueue()
+            return
+        }
+
+        isHandlingRequest = true
+        let writer = LLMHTTPResponseWriter(connection: connection)
+        activeTask = Task { [weak self] in
+            await server.processHTTPRequest(request, writer: writer)
+            self?.close()
+        }
+    }
+
+    private func maybeSend100Continue(headers: [String: String]) {
+        if headers["expect"]?.lowercased() == "100-continue", !sent100Continue {
+            sent100Continue = true
+            connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+        }
+    }
+
+    private func splitTarget(_ rawTarget: String) -> (path: String, rawQuery: String?) {
+        guard let qIndex = rawTarget.firstIndex(of: "?") else {
+            return (rawTarget.removingPercentEncoding ?? rawTarget, nil)
+        }
+        let pathPart = String(rawTarget[..<qIndex])
+        let queryPart = String(rawTarget[rawTarget.index(after: qIndex)...])
+        return (pathPart.removingPercentEncoding ?? pathPart, queryPart)
+    }
+
+    private func decodeChunkedBody(from buffer: Data, startingAt start: Data.Index) -> (body: Data, endIndex: Data.Index)? {
+        let crlf = Data([0x0D, 0x0A])
+        var cursor = start
+        var output = Data()
+
+        while true {
+            guard let lineEnd = buffer.range(of: crlf, in: cursor..<buffer.endIndex) else {
+                return nil
+            }
+            let sizeLineData = buffer.subdata(in: cursor..<lineEnd.lowerBound)
+            guard let sizeLine = String(data: sizeLineData, encoding: .utf8) else { return nil }
+            let hexPart = sizeLine
+                .split(separator: ";", maxSplits: 1)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkLen = Int(hexPart, radix: 16), chunkLen >= 0 else { return nil }
+
+            cursor = lineEnd.upperBound
+            if chunkLen == 0 {
+                guard buffer.distance(from: cursor, to: buffer.endIndex) >= 2 else { return nil }
+                if buffer[cursor] == 0x0D && buffer[cursor + 1] == 0x0A {
+                    return (output, cursor + 2)
+                }
+                guard let trailerEnd = buffer.range(of: Self.headerDelimiter, in: cursor..<buffer.endIndex) else {
+                    return nil
+                }
+                return (output, trailerEnd.upperBound)
+            }
+
+            guard output.count + chunkLen <= Self.maxBodyBytes else { return nil }
+            guard buffer.distance(from: cursor, to: buffer.endIndex) >= chunkLen + 2 else {
+                return nil
+            }
+            output.append(buffer.subdata(in: cursor..<(cursor + chunkLen)))
+            cursor += chunkLen + 2
+        }
+    }
+}

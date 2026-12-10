@@ -68,7 +68,14 @@ export const mcpToolName = (callName: string) => callName.replace(/\./g, "_");
 // What the MCP offers: the chat's tools (free and ask, with the same feature switches), minus the chat-only ones, plus the
 // MCP-only ops (`when: f => f.mcp`).
 export function mcpFlags(ctx: Pick<OpContext, "env" | "embed">): AiFlags {
-    return { search: ctx.embed() !== null, box: workbenchOn(ctx.env), mcp: true, agents: agentsOn(ctx.env), ytdlp: !!ctx.env.YTDLP };
+    return {
+        search: ctx.embed() !== null,
+        box: workbenchOn(ctx.env),
+        mcp: true,
+        agents: agentsOn(ctx.env),
+        ytdlp: !!ctx.env.YTDLP,
+        kernel: !!ctx.env.KERNEL_RELAY,
+    };
 }
 
 // Everything the MCP can run: what is listed plus the retired calls, which the app tools use.
@@ -164,7 +171,8 @@ export const INSTRUCTIONS = [
     "To see any media (a 7TV emote id or link, a capystore link, an allowed https image URL), call look with media. Swarms (swarm_plan): when the items are a 7TV set's emotes, use source { call: \"seventv.set\" } (one read gives every name, id and picture) instead of searching for each; emotes_findMany looks up to 20 names in one request; swarm_board shows any swarm's results with their media and scores, swarm_export saves them all as a JSON file.",
     "7TV emote work: emotes_variants finds every same-name and seasonal upload of an emote across all result pages; compare_canvas draws (original, variant) pairs as canvases with frames from each animation (look with frames: true shows one emote's frames); seventv_permissions says what the account may do on each channel before you plan writes; seventv_addMany and seventv_cloneSet add a whole list (or copy a set with swaps) with one approval. media_export turns refs into data: URIs or a sprite to embed in artifacts. Files come back as a one-hour link with a ready curl line.",
     "Tools marked destructive delete or change things for good: confirm with the user first.",
-    "Some tools show a picture answer (a widget) where the host draws one: search_library, show_post, show_edit, list_collections, list_share_links, convert_to_webp, upload_files, create_share_link and save_link, and after a change the collections_*, links_update, links_private, links_rotate, library_title, library_visibility and library_status tools, and (when offered) box_run, box_pull and box_save as a terminal. Every tool also answers in text, and with structuredContent (the same JSON) where it has one.",
+    "Some tools show a picture answer (a widget) where the host draws one: search_library, show_post, show_edit, list_collections, list_share_links, convert_to_webp, upload_files, create_share_link and save_link, and after a change the collections_*, links_update, links_private, links_rotate, library_title, library_visibility and library_status tools, and (when offered) box_run, box_pull, box_save and kernel_exec as a terminal. Every tool also answers in text, and with structuredContent (the same JSON) where it has one.",
+    "When offered, kernel_* tools interact with the owner's attached on-device Unkernel Linux VM (iPhone/Mac) when online, and box_* tools accept target: \"auto\" | \"device\" | \"cloud\" (default \"auto\", preferring an attached device when available).",
     "The other tools (make_*, edits_*, library_*, links_*...) cover everything else, deletes and edits included.",
 ].join("\n");
 

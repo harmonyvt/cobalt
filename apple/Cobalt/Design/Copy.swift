@@ -40,6 +40,7 @@ enum Copy {
         case .queue: return "queue"
         case .settings: return "settings"
         case .tools: return PhoneNav.tools
+        case .terminal: return PhoneNav.toolsTerminal
         }
     }
 

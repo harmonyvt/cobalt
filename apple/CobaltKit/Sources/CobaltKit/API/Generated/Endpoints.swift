@@ -881,6 +881,31 @@ enum Endpoints {
         APIEndpoint(op: "booru.link", method: "PUT", path: "/library/items/\(HTTPCobaltClient.encode(id))/booru", auth: .key)
     }
 
+    /// `GET /kernel/bridge` (op `kernel.bridge`, auth key): Device kernel bridge WebSocket upgrade (GET /kernel/bridge).
+    static func kernelBridge() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "kernel.bridge", method: "GET", path: "/kernel/bridge", auth: .key)
+    }
+
+    /// `GET /kernel/status` (op `kernel.status`, auth key): Check whether Harmony's on-device Unkernel Linux VM (iPhone/Mac) is attached and list connected or recently seen devices.
+    static func kernelStatus() -> APIEndpoint<KernelStatusResponse> {
+        APIEndpoint(op: "kernel.status", method: "GET", path: "/kernel/status", auth: .key)
+    }
+
+    /// `GET /unkernel/manifest` (op `unkernel.manifest`, auth key): Fetch the published Unkernel rootfs manifest (GET /unkernel/manifest).
+    static func unkernelManifest() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "unkernel.manifest", method: "GET", path: "/unkernel/manifest", auth: .key)
+    }
+
+    /// `GET /unkernel/assets/:name` (op `unkernel.asset`, auth key): Stream a published Unkernel rootfs asset from R2 with Range and ETag support (GET /unkernel/assets/:name).
+    static func unkernelAsset(name: String) -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "unkernel.asset", method: "GET", path: "/unkernel/assets/\(HTTPCobaltClient.encode(name))", auth: .key)
+    }
+
+    /// `HEAD /unkernel/assets/:name` (op `unkernel.asset.head`, auth key): Probe metadata for a published Unkernel rootfs asset in R2 (HEAD /unkernel/assets/:name).
+    static func unkernelAssetHead(name: String) -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "unkernel.asset.head", method: "HEAD", path: "/unkernel/assets/\(HTTPCobaltClient.encode(name))", auth: .key)
+    }
+
     /// `PUT /live/start-token` (op `live.start_token.put`, auth key): A device's push-to-start token.
     static func liveStartTokenPut() -> APIEndpoint<APIUntyped> {
         APIEndpoint(op: "live.start_token.put", method: "PUT", path: "/live/start-token", auth: .key)
@@ -2355,6 +2380,30 @@ struct WireBooruLinkResponse: Decodable, Sendable {
     var post: String
     var link: String
     var credit: WireBooruLinkResponseCredit
+}
+
+struct KernelStatusResponseDevicesItem: Decodable, Sendable {
+    var deviceId: String
+    var name: String
+    var platform: String
+    var vmState: String
+    var rootfsProfile: String
+    var rootfsVer: String
+    var ramMb: Double
+    var memoryCapMb: Double
+    var capabilities: [String]
+    var allowRemoteBox: Bool
+    var activePtys: Int
+    var services: [String]
+    var connected: Bool
+    var connectedAt: Double?
+    var lastSeenAt: Double
+}
+
+struct KernelStatusResponse: Decodable, Sendable {
+    /// true when at least one device kernel bridge socket is online
+    var connected: Bool
+    var devices: [KernelStatusResponseDevicesItem]
 }
 
 struct McpSettingsResponseLink: Decodable, Sendable {

@@ -14,6 +14,9 @@ public enum AppTab: String, Sendable, CaseIterable {
     /// The iPhone's "tools" tab at its list (nothing pushed): only the iPhone shell writes it, so `selectedTab` is true there
     /// too (apple 04-PHASE4 4.1). Never a tab on the iPad or the Mac (`isAvailable` is false).
     case tools
+    /// On-device Unkernel Linux terminal workspace (gated by `unkernel.snapshot.isSupported`; excluded from `allCases`
+    /// so existing capability tab tests stay unchanged).
+    case terminal
 
     /// Every tab the iPad and the Mac can show: `.tools` is the iPhone's own, never one of them, so it is left out (and the
     /// `allCases` tests that pin the tabs keep passing).
@@ -34,7 +37,7 @@ public enum AppTab: String, Sendable, CaseIterable {
         // booru: Danbooru through the server, at most sensitive (APP-API-CONTRACT 72)
         case .booru: return caps.booru
         case .save, .queue, .settings: return true
-        case .tools: return false
+        case .tools, .terminal: return false
         }
     }
 }
@@ -179,6 +182,8 @@ public final class AppModel {
     public let serverActivity: ServerActivityStore
     /// What the System Health Inspector shows (apple 03-PHASE3 3.4.2). A stub until Phase 3 lane (d).
     public let health: SystemHealth
+    /// On-device Unkernel Linux VM store (`UnkernelStore.preview()` in previews, live `UnkernelRuntimeFactory` in `AppModel.live()`).
+    public let unkernel: UnkernelStore
     /// What the focus screens read: the focused job's pipeline, or an idle one when nothing is focused. A run started
     /// on it by hand becomes the focused job at once.
     public var pipeline: Pipeline { queue.focused?.pipeline ?? queue.idlePipeline }
@@ -269,6 +274,7 @@ public final class AppModel {
     init(
         context: PipelineContext, library: LibraryModel, photosSync: PhotosSync? = nil, macFolder: MacFolder? = nil,
         savePull: SavePull? = nil, offlineDownloads: OfflineDownloads? = nil, ledger: JobLedger? = nil,
+        unkernel: UnkernelStore? = nil,
         makeClient: @escaping @MainActor (Settings) -> any CobaltClient
     ) {
         let sync = photosSync ?? PhotosSync.preview(.init(access: .notAsked, enabled: false))
@@ -322,6 +328,7 @@ public final class AppModel {
         context.activitySummary = { [weak activityModel] in activityModel?.summary ?? .empty }
         self.serverActivity = ServerActivityStore(context: context)
         self.health = SystemHealth(context: context)
+        self.unkernel = unkernel ?? UnkernelStore.preview()
         self.makeClient = makeClient
         unifiedQueue.editRenders = { [weak self] in self?.editor.renders ?? [] }
         unifiedQueue.audioLevels = { [weak self] in self?.audioLeveling.trackedJobs ?? [] }
@@ -380,17 +387,41 @@ public final class AppModel {
         LaunchTiming.arm()
         let settings = Settings.shared()
         let keychain = settings.keychain
+        let store = OfflineStore.shared()
+        let unkernelRoot = AppGroup.directory("Unkernel")
+        let unkernelNineP = (try? UnkernelNinePBridge(
+            ioRootURL: unkernelRoot.appendingPathComponent("workspace", isDirectory: true),
+            libraryRootURL: store.root.appendingPathComponent("files", isDirectory: true)
+        )) ?? (try! UnkernelNinePBridge())
+        let unkernelResources = UnkernelRuntimeFactory.defaultResourcesRoot(fallback: unkernelRoot)
+        let unkernelRuntime = UnkernelRuntimeFactory.makeDefault(
+            resourcesRoot: unkernelResources,
+            nineP: unkernelNineP,
+            allowLanEgress: settings.unkernelAllowLanEgress
+        )
+        let unkernelEngine = UnkernelEngine(
+            runtime: unkernelRuntime,
+            nineP: unkernelNineP,
+            profile: settings.unkernelProfile,
+            idleTimeout: .seconds(max(1, settings.unkernelIdleSleepSeconds)),
+            autoRegisterLifecycle: false
+        )
+        let unkernelStore = UnkernelStore(engine: unkernelEngine)
         let factory: @MainActor (Settings) -> any CobaltClient = { settings in
             let server = settings.serverURL
             #if os(iOS)
             // studio uploads keep going with the app suspended or ended (BackgroundUploads)
-            return HTTPCobaltClient(
+            let remote = HTTPCobaltClient(
                 baseURL: server, apiKey: { Settings.apiKey(in: keychain, forServer: server) }, backgroundUploads: .shared)
             #else
-            return HTTPCobaltClient(baseURL: server, apiKey: { Settings.apiKey(in: keychain, forServer: server) })
+            let remote = HTTPCobaltClient(baseURL: server, apiKey: { Settings.apiKey(in: keychain, forServer: server) })
             #endif
+            return HybridCobaltClient(
+                remote: remote,
+                engine: unkernelEngine,
+                modeProvider: { settings.currentComputeEngineMode() }
+            )
         }
-        let store = OfflineStore.shared()
         // The first load runs off the main thread (two-step launch): log once it lands.
         Task {
             await store.boot()
@@ -433,7 +464,36 @@ public final class AppModel {
             scheduler: TimerScheduler())
         let model = AppModel(
             context: ctx, library: LibraryModel(context: ctx), photosSync: sync, macFolder: folder,
-            savePull: pull, offlineDownloads: offline, ledger: JobLedger.shared(), makeClient: factory)
+            savePull: pull, offlineDownloads: offline, ledger: JobLedger.shared(), unkernel: unkernelStore,
+            makeClient: factory)
+        unkernelStore.startObserving()
+        Task {
+            await unkernelStore.setPreferredProfile(settings.unkernelProfile)
+            if settings.unkernelIdleSleepSeconds <= 0 {
+                await unkernelEngine.setIdleTimeoutSeconds(0)
+            }
+            await unkernelEngine.registerLifecycle(with: .shared)
+            await unkernelStore.relay.registerLifecycle(with: .shared)
+            let trimmedLANURL = settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lanURL = trimmedLANURL.isEmpty ? nil : URL(string: trimmedLANURL)
+            await unkernelStore.applyLLMSettings(
+                preset: settings.unkernelLLMPreset,
+                lanBaseURL: lanURL,
+                lanModelName: settings.unkernelLANLLMModel,
+                lanAPIKey: nil
+            )
+            if settings.unkernelLocalMcpEnabled || settings.unkernelRelayEnabled {
+                await settings.boot()
+                await unkernelStore.applyBridgeSettings(
+                    localMcpEnabled: settings.unkernelLocalMcpEnabled,
+                    localMcpAllowLan: settings.unkernelLocalMcpAllowLan,
+                    relayEnabled: settings.unkernelRelayEnabled,
+                    relayAllowRemoteBox: settings.unkernelRelayAllowRemoteBox,
+                    apiBaseURL: settings.serverURL,
+                    apiKey: settings.apiKey()
+                )
+            }
+        }
         Task { await model.twitchClips.boot() }
         model.telemetry = TelemetryService.live(settings: settings, capabilities: { [unowned model] in model.capabilities })
         // leaving and coming back, through the app's one listener (the app delegate starts it): the line's summary
@@ -447,7 +507,7 @@ public final class AppModel {
         if SyncFeature.isEnabled(settings.defaults) {
             do {
                 let librarySync = try LibrarySync(databaseURL: SyncContract.databaseURL()) { @MainActor [unowned ctx] in
-                    ctx.client as? HTTPCobaltClient
+                    (ctx.client as? HybridCobaltClient)?.httpRemote ?? (ctx.client as? HTTPCobaltClient)
                 }
                 model.library.attach(librarySync)
                 Task { await librarySync.start() }
@@ -516,6 +576,7 @@ public final class AppModel {
             photosSync: PhotosSync.preview(.init(access: .album, enabled: false)),
             macFolder: MacFolder.preview(.init(available: MacFolder.platformHasFolder)),
             savePull: SavePull.preview(.init(available: MacFolder.platformHasFolder)),
+            unkernel: UnkernelStore.preview(),
             makeClient: { _ in client })
         if scenario == .offline { model.seedOfflinePreviewStates() }
         if scenario.hasHiddenSeed { model.library.seedHidden(PreviewData.hiddenPosts(now: clock.now())) }

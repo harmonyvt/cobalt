@@ -4,6 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 extension AppModel {
@@ -132,8 +134,31 @@ struct AppShell: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let activeMCP = model.unkernel.latestRunningMCPActivity, model.selectedTab != .terminal {
+                    UnkernelMCPActivePill(
+                        tool: activeMCP.tool,
+                        onOpen: {
+                            model.unkernel.desiredTerminalSection = "activity"
+                            model.selectedTab = .terminal
+                        },
+                        onPause: {
+                            Task { await model.unkernel.setMCPPaused(true) }
+                        }
+                    )
+                    .padding(.horizontal, Metrics.gutter)
+                    .padding(.bottom, 8)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .animation(Motion.card, value: model.unkernel.latestRunningMCPActivity?.id)
             .animation(Motion.card, value: status)
             .animation(Motion.card, value: note)
+            #if os(iOS)
+            .modifier(UnkernelKeepAwakeModifier(
+                enabled: model.settings.unkernelKeepScreenAwake && model.unkernel.shouldKeepScreenAwake
+            ))
+            #endif
             // files, web links and text on the whole window (CONTRACT-PARALLEL 4.6): a drop is a paste
             .dropDestination(for: PastedContent.self) { items, _ in
                 handle(items, via: .drop, dropped: true)
@@ -348,10 +373,16 @@ struct AppShell: View {
         #else
         NavigationSplitView {
             List(selection: sidebarSelection) {
-                ForEach(model.visibleTabs.filter { $0 != .settings }, id: \.self) { tab in
+                let macTabs = model.visibleTabs.filter { $0 != .settings }
+                    + ((model.unkernel.snapshot.isSupported || model.isPreview) ? [AppTab.terminal] : [])
+                ForEach(macTabs, id: \.self) { tab in
                     Label(Copy.tab(tab), systemImage: icon(for: tab))
                         .font(Font.cobalt(13, .regular, relativeTo: .body))
-                        .badge(tab == .queue ? model.activity.activeCount : tab == .swarms ? model.swarms.waitingCount : 0)
+                        .badge(
+                            tab == .queue ? model.activity.activeCount :
+                            tab == .swarms ? model.swarms.waitingCount :
+                            tab == .terminal ? UnkernelNavStatus.badgeCount(for: model.unkernel) : 0
+                        )
                         .tag(tab)
                 }
             }
@@ -373,6 +404,7 @@ struct AppShell: View {
                     case .twitch: NavigationStack { TwitchScreen(model: model, tier: tier) }
                     case .booru: NavigationStack { BooruScreen(model: model, tier: tier) }
                     case .names: NavigationStack { NamesScreen(model: model) }
+                    case .terminal: NavigationStack { TerminalScreen(model: model) }
                     case .queue: NavigationStack { QueueScreen(model: model) }
                     case .settings: SettingsScreen(model: model)
                     }
@@ -415,14 +447,17 @@ struct AppShell: View {
                             }
                         }
                     }
-                    .badge(model.swarms.waitingCount)
+                    .badge(model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel))
 
                     TabSection(Copy.PhoneNav.tools) {
                         ForEach(secondary, id: \.self) { tab in
                             Tab(Copy.tab(tab), systemImage: icon(for: tab), value: tab) {
                                 tabRoot(tab)
                             }
-                            .badge(tab == .swarms ? model.swarms.waitingCount : 0)
+                            .badge(
+                                tab == .swarms ? model.swarms.waitingCount :
+                                tab == .terminal ? UnkernelNavStatus.badgeCount(for: model.unkernel) : 0
+                            )
                         }
                     }
                     .tabPlacement(.sidebarOnly)
@@ -455,7 +490,11 @@ struct AppShell: View {
     /// Secondary workspaces tucked into the sidebar section and reachable in one tap from `RegularToolsHub`.
     private var regularSecondaryTabs: [AppTab] {
         let primary = Set(regularPrimaryTabs)
-        return model.visibleTabs.filter { $0 != .queue && $0 != .tools && !primary.contains($0) }
+        var list = model.visibleTabs.filter { $0 != .queue && $0 != .tools && !primary.contains($0) }
+        if model.unkernel.snapshot.isSupported || model.isPreview {
+            list.append(.terminal)
+        }
+        return list
     }
     #endif
 
@@ -477,6 +516,7 @@ struct AppShell: View {
         case .twitch: TwitchScreen(model: model, tier: tier)
         case .booru: BooruScreen(model: model, tier: tier)
         case .names: NamesScreen(model: model)
+        case .terminal: TerminalScreen(model: model)
         case .queue: QueueScreen(model: model)
         case .settings: SettingsScreen(model: model)
         // never asked for here: the iPhone's tools list is `ToolsScreen`, built by `PhoneTabs`
@@ -695,7 +735,11 @@ private struct RegularFourTabs<Screen: View>: View {
     /// Secondary workspaces tucked into `RegularToolsHub` (Save, Library, Live segments, Queue, and Settings sheet excluded).
     private var toolsTabs: [AppTab] {
         let excluded: Set<AppTab> = [.save, .library, .stage, .twitch, .sevenTv, .queue, .tools, .settings]
-        return model.visibleTabs.filter { !excluded.contains($0) }
+        var list = model.visibleTabs.filter { !excluded.contains($0) }
+        if model.unkernel.snapshot.isSupported || model.isPreview {
+            list.append(.terminal)
+        }
+        return list
     }
 
     private var slots: [PhoneSlot] {
@@ -722,7 +766,7 @@ private struct RegularFourTabs<Screen: View>: View {
                 Tab(slot.title, systemImage: slot.symbol, value: slot) {
                     root(slot)
                 }
-                .badge(slot == .tools ? model.swarms.waitingCount : 0)
+                .badge(slot == .tools ? model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel) : 0)
             }
         }
         .environment(nav)
@@ -839,7 +883,11 @@ private struct RegularToolsHub: View {
     }
 
     private func hubCard(for tab: AppTab) -> some View {
-        let waiting = tab == .swarms ? model.swarms.waitingCount : 0
+        let badgeCount: Int = {
+            if tab == .swarms { return model.swarms.waitingCount }
+            if tab == .terminal { return UnkernelNavStatus.badgeCount(for: model.unkernel) }
+            return 0
+        }()
         let detail = detailText(for: tab)
         let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return Button {
@@ -871,8 +919,8 @@ private struct RegularToolsHub: View {
 
                 Spacer(minLength: 4)
 
-                if waiting > 0 {
-                    Text("\(waiting)")
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
                         .font(Font.cobalt(11, .semibold, relativeTo: .caption2))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -914,6 +962,7 @@ private struct RegularToolsHub: View {
         case .chat, .swarms: return Copy.PhoneNav.toolsAssistantsNote
         case .booru: return Copy.PhoneNav.toolsBooruNote
         case .names: return Copy.PhoneNav.toolsNamesNote
+        case .terminal: return UnkernelNavStatus.statusLine(for: model.unkernel)
         default: return nil
         }
     }
@@ -1061,8 +1110,150 @@ func icon(for tab: AppTab) -> String {
     case .queue: return Symbol.queue
     case .settings: return Symbol.settings
     case .tools: return Symbol.PhoneNav.tools
+    case .terminal: return Symbol.PhoneNav.terminal
     }
 }
+
+/// Shared Unkernel status summary and badge calculation used consistently across iPhone `ToolsScreen`,
+/// `PhoneTabs`, iPad/Duo `RegularToolsHub`, wide iPad sidebar, macOS sidebar, `ActivityPill`, and `SystemHealthInspector`.
+enum UnkernelNavStatus {
+    /// Total badge count: open PTYs + attached MCP bridges + active `fx acp` turn (0 or 1).
+    @MainActor
+    static func badgeCount(for store: UnkernelStore) -> Int {
+        let snap = store.snapshot
+        let openPTYs = snap.activePTYs.filter { !$0.exited }.count
+        let acpActive = store.acp.snapshot.isActive ? 1 : 0
+        return openPTYs + snap.mcpAttachedCount + acpActive
+    }
+
+    /// Live working task count surfaced in `ActivityPill`: running exec/MCP commands + active ACP turn + active rootfs download.
+    @MainActor
+    static func liveActivityCount(for store: UnkernelStore) -> Int {
+        let runningActivities = store.activities.filter(\.running).count
+        let acpActive = store.acp.snapshot.isActive ? 1 : 0
+        let downloading = store.downloadState.isActive ? 1 : 0
+        return runningActivities + acpActive + downloading
+    }
+
+    /// Full 8-state lowercase status line covering every `UnkernelVMState` case.
+    @MainActor
+    static func statusLine(for store: UnkernelStore) -> String {
+        let snap = store.snapshot
+        switch snap.state {
+        case .running, .warm:
+            let base = snap.ramMB > 0 ? "warm · \(snap.ramMB) mb" : "warm"
+            return snap.mcpPaused ? "\(base) · mcp paused" : base
+        case .booting:
+            return "booting…"
+        case .imageMissing:
+            return "setup needed · download image"
+        case .crashed:
+            return "crashed · tap to restart"
+        case .throttled:
+            return "throttled · thermal limit"
+        case .suspended:
+            return "sleeping · tap to wake"
+        case .cold:
+            return "cold · tap to boot"
+        case .unsupported:
+            #if os(macOS)
+            return "requires macos 27"
+            #else
+            return "requires ios 27"
+            #endif
+        }
+    }
+}
+
+/// Floating Clear Liquid Glass indicator shown globally whenever an external MCP client (Claude Code or
+/// Cloudflare Kernel Relay) is actively executing inside on-device Linux while another tab is visible.
+private struct UnkernelMCPActivePill: View {
+    let tool: String
+    let onOpen: () -> Void
+    let onPause: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.horizontal.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(CobaltColor.success)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    .accessibilityHidden(true)
+                Text("mcp · \(tool.lowercased())")
+                    .font(CobaltType.caption)
+                    .foregroundStyle(CobaltColor.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Divider()
+                .frame(height: 14)
+            Button("open", action: onOpen)
+                .font(Font.cobalt(12, .semibold, relativeTo: .caption))
+                .foregroundStyle(CobaltColor.linkBlue)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("shell.mcpPill.open")
+            Button("pause", action: onPause)
+                .font(Font.cobalt(12, .semibold, relativeTo: .caption))
+                .foregroundStyle(CobaltColor.collection)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("shell.mcpPill.pause")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .glassEffect(.regular.tint(CobaltColor.success.opacity(0.14)).interactive(), in: .capsule)
+        .overlay {
+            Capsule()
+                .strokeBorder(CobaltColor.success.opacity(0.32), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("shell.mcpActivePill")
+    }
+}
+
+#if os(iOS)
+/// Single owner of `UIApplication.shared.isIdleTimerDisabled` across independent app reasons
+/// (Unkernel active work and Twitch TV external display mode) so neither caller stomps the other.
+@MainActor
+enum ScreenAwakeCoordinator {
+    enum Reason: Hashable {
+        case unkernel(UUID)
+        case twitchTV
+    }
+
+    private static var activeReasons: Set<Reason> = []
+
+    static func set(_ reason: Reason, active: Bool) {
+        if active {
+            activeReasons.insert(reason)
+        } else {
+            activeReasons.remove(reason)
+        }
+        UIApplication.shared.isIdleTimerDisabled = !activeReasons.isEmpty
+    }
+}
+
+/// Keeps the iOS screen awake while Unkernel has active PTY/MCP/ACP/download work and the user setting is enabled,
+/// coordinated through `ScreenAwakeCoordinator` so navigating away from `TerminalScreen` or toggling `TwitchTV`
+/// never prematurely re-enables the idle timer.
+private struct UnkernelKeepAwakeModifier: ViewModifier {
+    let enabled: Bool
+    @State private var token = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: enabled, initial: true) { _, next in
+                ScreenAwakeCoordinator.set(.unkernel(token), active: next)
+            }
+            .onDisappear {
+                ScreenAwakeCoordinator.set(.unkernel(token), active: false)
+            }
+    }
+}
+#endif
 
 #if DEBUG
 /// The shell over `AppModel.previewQueue(.busy)`: two links waiting and downloads running, so the toolbar button

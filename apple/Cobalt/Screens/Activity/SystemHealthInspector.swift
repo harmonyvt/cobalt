@@ -20,6 +20,7 @@ struct SystemHealthInspector: View {
             librarySyncCard
             storageCard
             stageCard
+            localLinuxCard
         }
         .animation(reduceMotion ? Motion.fade : Motion.rows, value: health.edge)
         .animation(reduceMotion ? Motion.fade : Motion.rows, value: health.pendingEdits)
@@ -283,6 +284,144 @@ struct SystemHealthInspector: View {
         case .unknown: return Copy.Activity.obsOnAirUnknown
         case .disconnected: return Copy.Activity.obsOnAirNone
         case .connected(let n): return Copy.Activity.obsOnAir(n)
+        }
+    }
+
+    // MARK: local linux (unkernel)
+
+    @ViewBuilder
+    private var localLinuxCard: some View {
+        if model.unkernel.snapshot.isSupported || model.isPreview {
+            let store = model.unkernel
+            let snap = store.snapshot
+            let jetsamMB = snap.jetsamLimitMB ?? 1536
+            let openPTYs = snap.activePTYs.filter { !$0.exited }.count
+            HealthCard(
+                title: "local linux",
+                subtitle: snap.rootfsVersion ?? snap.profile.rawValue,
+                tone: localLinuxTone(snap)
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(UnkernelNavStatus.statusLine(for: store))
+                        .font(CobaltType.bodyMedium)
+                        .foregroundStyle(localLinuxHeadlineColor(snap))
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        linuxMetricRow(
+                            "ram vs jetsam",
+                            "\(snap.ramMB) mb / \(jetsamMB) mb"
+                        )
+                        linuxMetricRow(
+                            "active ptys",
+                            store.acp.snapshot.isActive
+                                ? "\(openPTYs) · fx active"
+                                : "\(openPTYs)"
+                        )
+                        linuxMetricRow(
+                            "local mcp :\(UnkernelMcpServer.defaultPort)",
+                            localMcpHealthSummary(store)
+                        )
+                        linuxMetricRow(
+                            "kernel relay",
+                            relayHealthSummary(store)
+                        )
+                        linuxMetricRow(
+                            "fx llm",
+                            llmHealthSummary(store)
+                        )
+                    }
+
+                    Button {
+                        Breadcrumbs.add("unkernel.entry", ["from": .string("health_card")])
+                        model.queueShown = false
+                        model.selectedTab = .terminal
+                    } label: {
+                        Label("open terminal", systemImage: Symbol.PhoneNav.terminal)
+                    }
+                    .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                    .accessibilityIdentifier("activity.unkernel.openTerminal")
+                }
+            }
+            .accessibilityIdentifier("activity.unkernel")
+        }
+    }
+
+    private func linuxMetricRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(CobaltType.captionSmall)
+                .foregroundStyle(CobaltColor.caption)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(CobaltType.captionSmall)
+                .monospacedDigit()
+                .foregroundStyle(CobaltColor.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func localLinuxTone(_ snap: UnkernelSnapshot) -> HealthTone {
+        switch snap.state {
+        case .crashed, .unsupported:
+            return .bad
+        case .throttled, .imageMissing, .booting:
+            return .warn
+        case .running, .warm:
+            return snap.mcpPaused ? .warn : .ok
+        case .cold, .suspended:
+            return .quiet
+        }
+    }
+
+    private func localLinuxHeadlineColor(_ snap: UnkernelSnapshot) -> Color {
+        switch snap.state {
+        case .crashed, .unsupported:
+            return ActivityInk.bad
+        case .throttled, .imageMissing, .booting:
+            return ActivityInk.warn
+        case .running, .warm:
+            return snap.mcpPaused ? ActivityInk.warn : CobaltColor.text
+        case .cold, .suspended:
+            return CobaltColor.text
+        }
+    }
+
+    private func localMcpHealthSummary(_ store: UnkernelStore) -> String {
+        if store.snapshot.mcpPaused { return "paused" }
+        guard store.localMcpStatus.running else { return "off" }
+        let bind = store.localMcpStatus.bindMode == .lan ? "lan" : "loopback"
+        return "live · \(bind)"
+    }
+
+    private func relayHealthSummary(_ store: UnkernelStore) -> String {
+        if store.snapshot.mcpPaused { return "paused" }
+        switch store.relaySnapshot.state {
+        case .connected: return "connected"
+        case .connecting: return "connecting…"
+        case .paused: return "paused"
+        case .failed: return "failed"
+        case .disconnected: return model.settings.unkernelRelayEnabled ? "disconnected" : "off"
+        }
+    }
+
+    private func llmHealthSummary(_ store: UnkernelStore) -> String {
+        switch model.settings.unkernelLLMPreset {
+        case .appleLocal:
+            let apple = store.llmStatus.appleStatus
+            guard apple.available else { return "apple unavailable" }
+            let ctxK = max(1, apple.contextSize / 1024)
+            return "\(apple.variantName.lowercased()) · \(ctxK)k ctx"
+        case .macLan:
+            let trimmed = model.settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty, store.llmStatus.lanBaseURL == nil {
+                return "mac lan · not set"
+            }
+            let modelName = model.settings.unkernelLANLLMModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return modelName.isEmpty ? "mac lan" : "mac lan · \(modelName.lowercased())"
+        case .cloud:
+            return "cloud api"
         }
     }
 }
