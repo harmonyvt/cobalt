@@ -47,7 +47,7 @@ extension AppModel {
 
 /// AppModel's listener, kept apart so AppModel's public surface does not grow a `lifecycle(_:snapshot:)`.
 @MainActor
-final class AppModelLifecycle: LifecycleAware {
+final class AppModelLifecycle: LifecycleAware, Purgeable {
     private weak var model: AppModel?
 
     init(model: AppModel) { self.model = model }
@@ -61,11 +61,21 @@ final class AppModelLifecycle: LifecycleAware {
         case .hidden:
             model.activationNeedsForeground = true
         #else
-        case .willResignActive, .didEnterBackground, .willEnterForeground:
+        case .didEnterBackground:
+            model.activationNeedsForeground = true
+            if model.settings.localModelEvictOnBackground {
+                Task { await model.localModels.evictLoadedWeights() }
+            }
+        case .willResignActive, .willEnterForeground:
             model.activationNeedsForeground = true
         #endif
         default:
             break
         }
+    }
+
+    func purge(_ level: PurgeLevel) {
+        guard let model else { return }
+        Task { await model.localModels.evictLoadedWeights() }
     }
 }

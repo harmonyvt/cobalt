@@ -6,6 +6,7 @@ import Foundation
 public enum UnkernelLLMProviderPreset: String, Sendable, CaseIterable, Codable {
     case cloud
     case appleLocal = "apple-local"
+    case onDeviceMLX = "on-device-mlx"
     case macLan = "mac-lan"
 }
 
@@ -58,6 +59,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
     public let running: Bool
     public let port: UInt16
     public let appleStatus: UnkernelAppleModelStatus
+    public let mlxStatus: UnkernelLocalMLXStatus
     public let lanBaseURL: URL?
     public let lanModelName: String
     public let requestsServed: Int
@@ -67,6 +69,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         running: Bool,
         port: UInt16,
         appleStatus: UnkernelAppleModelStatus,
+        mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
         lanBaseURL: URL?,
         lanModelName: String,
         requestsServed: Int,
@@ -75,6 +78,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         self.running = running
         self.port = port
         self.appleStatus = appleStatus
+        self.mlxStatus = mlxStatus
         self.lanBaseURL = lanBaseURL
         self.lanModelName = lanModelName
         self.requestsServed = requestsServed
@@ -85,6 +89,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         running: false,
         port: 0,
         appleStatus: .unavailable(reason: "Checking Apple on-device model availability…"),
+        mlxStatus: .unconfigured,
         lanBaseURL: nil,
         lanModelName: "qwen3-coder:30b",
         requestsServed: 0,

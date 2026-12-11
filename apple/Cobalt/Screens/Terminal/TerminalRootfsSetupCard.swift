@@ -106,6 +106,12 @@ enum TerminalLLMStatusFormatter {
                 return "apple on-device · \(ctxK)k"
             }
             return "apple on-device · off"
+        case .onDeviceMLX:
+            if status.mlxStatus.ready, let name = status.mlxStatus.displayName {
+                let ctxK = max(1, status.mlxStatus.contextWindow / 1024)
+                return "\(name.lowercased()) · \(ctxK)k"
+            }
+            return "local mlx · unset"
         case .macLan:
             let shortModel = shortModelName(status.lanModelName)
             return status.lanBaseURL != nil ? "mac lan · \(shortModel)" : "mac lan · unset"
@@ -123,6 +129,13 @@ enum TerminalLLMStatusFormatter {
             }
             let reason = status.appleStatus.reason?.lowercased() ?? "unavailable"
             return "apple on-device · \(reason)"
+        case .onDeviceMLX:
+            if status.mlxStatus.ready, let name = status.mlxStatus.displayName {
+                let ctxK = max(1, status.mlxStatus.contextWindow / 1024)
+                return "\(name.lowercased()) · \(ctxK)k ctx · mlx"
+            }
+            let reason = status.mlxStatus.reason?.lowercased() ?? "no model selected"
+            return "local mlx · \(reason)"
         case .macLan:
             if let url = status.lanBaseURL {
                 let host = url.host ?? url.absoluteString
@@ -138,6 +151,8 @@ enum TerminalLLMStatusFormatter {
         switch preset {
         case .appleLocal:
             return status.appleStatus.available && status.running
+        case .onDeviceMLX:
+            return status.mlxStatus.ready && status.running
         case .macLan:
             return status.lanBaseURL != nil && status.running
         case .cloud:

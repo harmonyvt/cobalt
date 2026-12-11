@@ -7,6 +7,10 @@ enum BackgroundSessionID {
     static let app = prefix + "app"
     /// The app's studio uploads (`BackgroundUploads`), one session for all of them.
     static let upload = prefix + "upload"
+    /// Multi-GB on-device MLX model downloads (`LocalModelDownloadManager`).
+    static let localModels = prefix + "local-models"
+    /// Discretionary Wi-Fi-only on-device MLX model downloads ("wait for wi-fi").
+    static let localModelsWifi = prefix + "local-models.wifi"
     static func share(job: UUID) -> String { prefix + "share." + job.uuidString.lowercased() }
 
     /// The instant share's save request (`POST /studio`, CONTRACT-SHARE-QUICK.md section 9): one session per

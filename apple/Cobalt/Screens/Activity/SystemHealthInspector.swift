@@ -413,6 +413,11 @@ struct SystemHealthInspector: View {
             guard apple.available else { return "apple unavailable" }
             let ctxK = max(1, apple.contextSize / 1024)
             return "\(apple.variantName.lowercased()) · \(ctxK)k ctx"
+        case .onDeviceMLX:
+            let mlx = store.llmStatus.mlxStatus
+            guard mlx.ready, let name = mlx.displayName else { return "local mlx · not ready" }
+            let ctxK = max(1, mlx.contextWindow / 1024)
+            return "\(name.lowercased()) · \(ctxK)k ctx"
         case .macLan:
             let trimmed = model.settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty, store.llmStatus.lanBaseURL == nil {

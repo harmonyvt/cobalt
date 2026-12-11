@@ -16,6 +16,8 @@ struct TerminalFxChatView: View {
     @State private var draft = ""
     @State private var sending = false
     @State private var localError: String?
+    @State private var showModelSwitcher = false
+    @State private var showModelPicker = false
 
     private static let starterPrompts: [String] = [
         "check cobalt services",
@@ -57,7 +59,11 @@ struct TerminalFxChatView: View {
         .background(CobaltColor.bg)
         .task {
             acp.startObserving()
+            model.localModels.startObserving()
             await store.refreshInstalledImages()
+        }
+        .sheet(isPresented: $showModelPicker) {
+            LocalModelPickerView(model: model)
         }
     }
 
@@ -71,18 +77,34 @@ struct TerminalFxChatView: View {
 
         return MediaGlassGroup(spacing: 6) {
             HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(llmReady ? CobaltColor.success : CobaltColor.collection)
-                        .frame(width: 6, height: 6)
-                    Text(llmBadge)
-                        .font(CobaltType.badge)
-                        .foregroundStyle(CobaltColor.text)
-                        .lineLimit(1)
+                Button {
+                    showModelSwitcher = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(llmReady ? CobaltColor.success : CobaltColor.collection)
+                            .frame(width: 6, height: 6)
+                        Text(llmBadge)
+                            .font(CobaltType.badge)
+                            .foregroundStyle(CobaltColor.text)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(CobaltColor.caption)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .mediaGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 9)
-                .frame(minHeight: 28)
-                .mediaGlassCapsule(interactive: false)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showModelSwitcher) {
+                    LocalModelQuickSwitcherPopover(
+                        model: model,
+                        onManageModels: { showModelPicker = true },
+                        onDismiss: { showModelSwitcher = false }
+                    )
+                    .presentationCompactAdaptation(.popover)
+                }
                 .accessibilityIdentifier("terminal.fx.llmBadge")
 
                 if let agentName = acpSnap.agentName, !agentName.isEmpty {

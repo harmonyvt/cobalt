@@ -295,10 +295,11 @@ public enum UnkernelTelemetry {
 }
 
 public extension UnkernelLLMProviderPreset {
-    /// Canonical PostHog property value (`"apple_local" | "mac_lan" | "cloud"`).
+    /// Canonical PostHog property value (`"apple_local" | "on_device_mlx" | "mac_lan" | "cloud"`).
     var telemetryValue: String {
         switch self {
         case .appleLocal: return "apple_local"
+        case .onDeviceMLX: return "on_device_mlx"
         case .macLan: return "mac_lan"
         case .cloud: return "cloud"
         }

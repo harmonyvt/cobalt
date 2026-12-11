@@ -28,6 +28,8 @@ public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
 /// - `GET /health`
 /// - `GET /apple/v1/models`
 /// - `POST /apple/v1/chat/completions` (streaming SSE + non-streaming JSON via `UnkernelAppleModelBackend`)
+/// - `GET /mlx/v1/models`
+/// - `POST /mlx/v1/chat/completions` (streaming SSE + non-streaming JSON via `LocalModelRuntimeBackend`)
 /// - `GET /lan/v1/models`
 /// - `POST /lan/v1/chat/completions`
 /// - `POST /lan/v1/responses`
@@ -35,6 +37,7 @@ public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
 /// Completely isolated from `UnkernelLoopbackServer` (never exposes `/ctrl`, `/io`, `/block`, or bearer tokens).
 public actor UnkernelLLMServer {
     private let appleBackend: any UnkernelAppleModelBackend
+    private var mlxBackend: any LocalModelRuntimeBackend
     private let urlSession: URLSession
     private let listenerQueue = DispatchQueue(label: "com.capybaraharmony.cobalt.unkernel.llm", qos: .userInitiated)
 
@@ -46,6 +49,11 @@ public actor UnkernelLLMServer {
     private var lanModelName: String
     private var lanAPIKey: String?
 
+    private var mlxDescriptor: LocalModelDescriptor?
+    private var mlxDirectory: URL?
+    private var mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
+    private var cachedMLXStatus: UnkernelLocalMLXStatus = .unconfigured
+
     private var cachedAppleStatus: UnkernelAppleModelStatus
     private var lastTelemetryAppleStatus: UnkernelAppleModelStatus?
     private var requestsServed: Int = 0
@@ -56,17 +64,27 @@ public actor UnkernelLLMServer {
 
     public init(
         appleBackend: (any UnkernelAppleModelBackend)? = nil,
+        mlxBackend: (any LocalModelRuntimeBackend)? = nil,
         lanBaseURL: URL? = nil,
         lanModelName: String = "qwen3-coder:30b",
         lanAPIKey: String? = nil,
         urlSession: URLSession = .shared
     ) {
         self.appleBackend = appleBackend ?? UnkernelAppleModelBackendFactory.makeDefault()
+        let resolvedMLX = mlxBackend ?? UnavailableLocalModelBackend()
+        self.mlxBackend = resolvedMLX
         self.lanBaseURL = Self.validatedLANURL(lanBaseURL)
         self.lanModelName = lanModelName
         self.lanAPIKey = lanAPIKey
         self.urlSession = urlSession
         self.cachedAppleStatus = .unavailable(reason: "Checking Apple on-device model availability…")
+        self.cachedMLXStatus = UnkernelLocalMLXStatus(
+            runtimeAvailable: resolvedMLX.isRuntimeSupported,
+            ready: false,
+            reason: resolvedMLX.isRuntimeSupported
+                ? "Select a downloaded model in Settings."
+                : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
+        )
     }
 
     // MARK: - Lifecycle
@@ -170,10 +188,72 @@ public actor UnkernelLLMServer {
         publishStatusIfChanged()
     }
 
-    /// Refreshes on-device Apple model status and returns a snapshot of the server state.
+    /// Injects a concrete on-device MLX runtime backend (e.g., `MLXLocalModelBackend` from the app target).
+    public func setMLXBackend(_ backend: any LocalModelRuntimeBackend) async {
+        MainThreadGuard.assertOffMain()
+        self.mlxBackend = backend
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    /// Configures the active downloaded on-device MLX model served on `/mlx/v1/*`.
+    public func configureMLX(
+        descriptor: LocalModelDescriptor?,
+        directory: URL?,
+        options: LocalModelInferenceOptions
+    ) async {
+        MainThreadGuard.assertOffMain()
+        self.mlxDescriptor = descriptor
+        self.mlxDirectory = directory
+        self.mlxOptions = options
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    private func refreshCachedMLXStatus() async {
+        let supported = mlxBackend.isRuntimeSupported
+        let loadedID = await mlxBackend.loadedModelID()
+        guard let desc = mlxDescriptor, let dir = mlxDirectory else {
+            cachedMLXStatus = UnkernelLocalMLXStatus(
+                runtimeAvailable: supported,
+                ready: false,
+                contextWindow: mlxOptions.contextCap,
+                loadedInMemory: loadedID != nil,
+                reason: supported
+                    ? "Download and select an on-device MLX model in Settings."
+                    : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
+            )
+            return
+        }
+        let dirExists = FileManager.default.fileExists(atPath: dir.path)
+        let ready = supported && dirExists
+        let reason: String?
+        if !supported {
+            reason = "On-device MLX inference is unavailable in iOS Simulator."
+        } else if !dirExists {
+            reason = "Model weights missing on disk. Re-download \(desc.displayName)."
+        } else {
+            reason = nil
+        }
+        cachedMLXStatus = UnkernelLocalMLXStatus(
+            runtimeAvailable: supported,
+            ready: ready,
+            modelID: desc.id,
+            displayName: desc.displayName,
+            repoID: desc.repoID,
+            contextWindow: min(desc.maxContextWindow, mlxOptions.contextCap),
+            supportsToolCalling: desc.supportsTools,
+            supportsVision: desc.supportsVision,
+            loadedInMemory: loadedID == desc.id,
+            reason: reason
+        )
+    }
+
+    /// Refreshes on-device Apple and MLX model status and returns a snapshot of the server state.
     public func currentStatus() async -> UnkernelLLMServerStatus {
         MainThreadGuard.assertOffMain()
         cachedAppleStatus = await appleBackend.status()
+        await refreshCachedMLXStatus()
         emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
         let snapshot = makeStatusSnapshot()
         publishStatusIfChanged(snapshot)
@@ -202,6 +282,7 @@ public actor UnkernelLLMServer {
             running: listener != nil && boundPort > 0,
             port: boundPort,
             appleStatus: cachedAppleStatus,
+            mlxStatus: cachedMLXStatus,
             lanBaseURL: lanBaseURL,
             lanModelName: lanModelName,
             requestsServed: requestsServed,
@@ -263,6 +344,11 @@ public actor UnkernelLLMServer {
     private struct RouteContext: Sendable {
         let appleBackend: any UnkernelAppleModelBackend
         let appleStatus: UnkernelAppleModelStatus
+        let mlxBackend: any LocalModelRuntimeBackend
+        let mlxDescriptor: LocalModelDescriptor?
+        let mlxDirectory: URL?
+        let mlxOptions: LocalModelInferenceOptions
+        let mlxStatus: UnkernelLocalMLXStatus
         let lanBaseURL: URL?
         let lanAPIKey: String?
         let urlSession: URLSession
@@ -272,6 +358,11 @@ public actor UnkernelLLMServer {
         RouteContext(
             appleBackend: appleBackend,
             appleStatus: cachedAppleStatus,
+            mlxBackend: mlxBackend,
+            mlxDescriptor: mlxDescriptor,
+            mlxDirectory: mlxDirectory,
+            mlxOptions: mlxOptions,
+            mlxStatus: cachedMLXStatus,
             lanBaseURL: lanBaseURL,
             lanAPIKey: lanAPIKey,
             urlSession: urlSession
@@ -342,6 +433,8 @@ public actor UnkernelLLMServer {
                 "ok": .bool(true),
                 "apple_available": .bool(status.appleStatus.available),
                 "apple_context_size": .int(status.appleStatus.contextSize),
+                "mlx_ready": .bool(status.mlxStatus.ready),
+                "mlx_model": status.mlxStatus.modelID.map(OpenAIJSONValue.string) ?? .null,
                 "lan_configured": .bool(status.lanBaseURL != nil),
             ]
             await writer.sendEncodableJSON(status: 200, value: payload)
@@ -375,6 +468,36 @@ public actor UnkernelLLMServer {
             }
             await recordRequestServed()
             await handleAppleChatCompletions(request: request, writer: writer)
+
+        case "/mlx/v1/models":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /mlx/v1/models",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleMLXModels(writer: writer)
+
+        case "/mlx/v1/chat/completions":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /mlx/v1/chat/completions",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleMLXChatCompletions(request: request, writer: writer)
 
         case "/lan/v1/models":
             guard request.method == "GET" else {
@@ -488,6 +611,27 @@ public actor UnkernelLLMServer {
         let messagesCount: Int
         let toolsCount: Int
         let appleStatus: UnkernelAppleModelStatus
+        let backendLabel: String
+        let modelLabel: String
+        let contextSizeOverride: Int?
+
+        init(
+            startedAt: ContinuousClock.Instant,
+            messagesCount: Int,
+            toolsCount: Int,
+            appleStatus: UnkernelAppleModelStatus,
+            backendLabel: String = "apple_foundation_models",
+            modelLabel: String? = nil,
+            contextSizeOverride: Int? = nil
+        ) {
+            self.startedAt = startedAt
+            self.messagesCount = messagesCount
+            self.toolsCount = toolsCount
+            self.appleStatus = appleStatus
+            self.backendLabel = backendLabel
+            self.modelLabel = modelLabel ?? appleStatus.modelID
+            self.contextSizeOverride = contextSizeOverride
+        }
     }
 
     private nonisolated func emitAppleRequestTelemetry(
@@ -501,7 +645,7 @@ public actor UnkernelLLMServer {
         error: (any Error)? = nil
     ) {
         var values: [String: TelemetryValue] = [
-            "backend": .string("apple_foundation_models"),
+            "backend": .string(meta.backendLabel),
             "stream": .bool(stream),
             "ok": .bool(ok),
             "status": .int(status),
@@ -510,8 +654,8 @@ public actor UnkernelLLMServer {
             "tool_calls_returned": .int(toolCallsReturned),
             "messages_count": .int(meta.messagesCount),
             "context_trimmed": .bool(contextTrimmed),
-            "context_size": .int(meta.appleStatus.contextSize),
-            "apple_model_tier": .string(meta.appleStatus.modelID),
+            "context_size": .int(meta.contextSizeOverride ?? meta.appleStatus.contextSize),
+            "apple_model_tier": .string(meta.modelLabel),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
@@ -520,6 +664,96 @@ public actor UnkernelLLMServer {
             values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
         }
         UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    // MARK: - On-Device Downloaded MLX Routes
+
+    private nonisolated func handleMLXModels(writer: LLMHTTPResponseWriter) async {
+        let context = await snapshotRouteContext()
+        let status = context.mlxStatus
+        let now = Int(Date().timeIntervalSince1970)
+        var models: [OpenAIModelObject] = []
+        if let id = status.modelID {
+            models.append(
+                OpenAIModelObject(
+                    id: id,
+                    created: now,
+                    ownedBy: "local-mlx",
+                    contextWindow: status.contextWindow,
+                    supportsToolUse: status.supportsToolCalling,
+                    supportsVision: status.supportsVision
+                )
+            )
+        }
+        await writer.sendEncodableJSON(status: 200, value: OpenAIModelListResponse(data: models))
+    }
+
+    private nonisolated func handleMLXChatCompletions(
+        request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        let context = await snapshotRouteContext()
+
+        guard context.mlxStatus.ready,
+              let descriptor = context.mlxDescriptor,
+              let directory = context.mlxDirectory
+        else {
+            let reason = context.mlxStatus.reason ?? "No downloaded on-device MLX model is configured."
+            let err = UnkernelLLMError.modelUnavailable(reason)
+            await recordError(reason)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let completionRequest: OpenAIChatCompletionRequest
+        do {
+            completionRequest = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
+        } catch {
+            let err = UnkernelLLMError.invalidRequest("Invalid JSON request body: \(error.localizedDescription)")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let meta = AppleTelemetryMetadata(
+            startedAt: startedAt,
+            messagesCount: completionRequest.messages.count,
+            toolsCount: completionRequest.tools?.count ?? 0,
+            appleStatus: context.appleStatus,
+            backendLabel: "on_device_mlx",
+            modelLabel: descriptor.id,
+            contextSizeOverride: context.mlxStatus.contextWindow
+        )
+        let stream = context.mlxBackend.streamCompletion(
+            completionRequest,
+            descriptor: descriptor,
+            directory: directory,
+            options: context.mlxOptions
+        )
+        let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
+        let created = Int(Date().timeIntervalSince1970)
+        let modelName = completionRequest.model.isEmpty ? descriptor.id : completionRequest.model
+
+        if completionRequest.stream == true {
+            await streamAppleCompletionSSE(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        } else {
+            await collectAppleCompletionJSON(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        }
     }
 
     private nonisolated func handleAppleChatCompletions(

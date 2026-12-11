@@ -902,11 +902,13 @@ public actor UnkernelEngine {
     public func syncFxSettings(
         preset: UnkernelLLMProviderPreset,
         appleStatus: UnkernelAppleModelStatus,
+        mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
         lanModelName: String
     ) async throws {
         MainThreadGuard.assertOffMain()
         let config = FxSettingsWriter.Configuration(
             appleStatus: appleStatus,
+            mlxStatus: mlxStatus,
             lanModelName: lanModelName,
             activePreset: preset
         )

@@ -6,6 +6,7 @@ import Foundation
 public enum FxSettingsWriter: Sendable {
     public static let defaultProxyBaseURL = "http://127.0.0.1:11435"
     public static let appleLocalProviderKey = "apple-local"
+    public static let onDeviceMLXProviderKey = "on-device-mlx"
     public static let macLanProviderKey = "mac-lan"
 
     public struct Configuration: Sendable, Equatable {
@@ -13,6 +14,8 @@ public enum FxSettingsWriter: Sendable {
         public var proxyBaseURL: String
         /// Live on-device Apple `FoundationModels` capability snapshot.
         public var appleStatus: UnkernelAppleModelStatus
+        /// Live downloaded on-device MLX model capability snapshot.
+        public var mlxStatus: UnkernelLocalMLXStatus
         /// Active model identifier for the Mac / LAN server (e.g. `qwen3-coder:30b`).
         public var lanModelName: String
         /// Context window advertised in `fx` metadata for `mac-lan`.
@@ -28,6 +31,7 @@ public enum FxSettingsWriter: Sendable {
         public init(
             proxyBaseURL: String = FxSettingsWriter.defaultProxyBaseURL,
             appleStatus: UnkernelAppleModelStatus,
+            mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
             lanModelName: String = "qwen3-coder:30b",
             lanContextWindow: Int = 32768,
             lanSupportsToolUse: Bool = true,
@@ -36,6 +40,7 @@ public enum FxSettingsWriter: Sendable {
         ) {
             self.proxyBaseURL = proxyBaseURL
             self.appleStatus = appleStatus
+            self.mlxStatus = mlxStatus
             self.lanModelName = lanModelName
             self.lanContextWindow = lanContextWindow
             self.lanSupportsToolUse = lanSupportsToolUse
@@ -166,6 +171,23 @@ public enum FxSettingsWriter: Sendable {
             "model_metadata": .object(lanMetadataDict),
         ])
 
+        let mlxModelKey = configuration.mlxStatus.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false ? configuration.mlxStatus.modelID! : LocalModelCatalog.defaultDuoModelID
+        let mlxContextWindow = max(16_384, configuration.mlxStatus.contextWindow)
+        var mlxMetadataDict = providers[onDeviceMLXProviderKey]?.objectValue?["model_metadata"]?.objectValue ?? [:]
+        mlxMetadataDict[mlxModelKey] = .object([
+            "context_window": .int(mlxContextWindow),
+            "supports_tool_use": .bool(configuration.mlxStatus.supportsToolCalling),
+            "supports_vision": .bool(configuration.mlxStatus.supportsVision),
+        ])
+
+        providers[onDeviceMLXProviderKey] = .object([
+            "protocol": .string("openai-chat-completions"),
+            "base_url": .string("\(normalizedBase)/mlx/v1"),
+            "auth": .object(["type": .string("none")]),
+            "model_metadata": .object(mlxMetadataDict),
+        ])
+
         root["providers"] = .object(providers)
 
         if let preset = configuration.activePreset {
@@ -176,6 +198,11 @@ public enum FxSettingsWriter: Sendable {
                 models[appleLocalProviderKey] = .string(appleModelID)
                 root["models"] = .object(models)
 
+            case .onDeviceMLX:
+                root["provider"] = .string(onDeviceMLXProviderKey)
+                models[onDeviceMLXProviderKey] = .string(mlxModelKey)
+                root["models"] = .object(models)
+
             case .macLan:
                 root["provider"] = .string(macLanProviderKey)
                 models[macLanProviderKey] = .string(lanModelKey)
@@ -184,9 +211,9 @@ public enum FxSettingsWriter: Sendable {
             case .cloud:
                 // Only switch away if currently pointing at a local preset; never clobber an active cloud provider.
                 let current = root["provider"]?.stringValue
-                if current == appleLocalProviderKey || current == macLanProviderKey {
+                if current == appleLocalProviderKey || current == onDeviceMLXProviderKey || current == macLanProviderKey {
                     let cloudCandidates = providers.keys
-                        .filter { $0 != appleLocalProviderKey && $0 != macLanProviderKey }
+                        .filter { $0 != appleLocalProviderKey && $0 != onDeviceMLXProviderKey && $0 != macLanProviderKey }
                         .sorted()
                     if let restored = cloudCandidates.first {
                         root["provider"] = .string(restored)

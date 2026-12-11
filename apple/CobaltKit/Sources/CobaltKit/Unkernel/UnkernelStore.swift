@@ -438,20 +438,24 @@ public final class UnkernelStore {
         if nextSnap != snapshot { snapshot = nextSnap }
     }
 
-    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + optional Mac/LAN proxy),
+    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + downloaded MLX + optional Mac/LAN proxy),
     /// registers its isolated loopback port with `UnkernelEngine` / Wisp (`cobalt-llm.internal:80`),
     /// syncs `/mnt/io/.fx/settings.json` off-main while preserving existing cloud API keys, and updates `llmStatus`.
     public func applyLLMSettings(
         preset: UnkernelLLMProviderPreset,
         lanBaseURL: URL? = nil,
         lanModelName: String = "qwen3-coder:30b",
-        lanAPIKey: String? = nil
+        lanAPIKey: String? = nil,
+        mlxDescriptor: LocalModelDescriptor? = nil,
+        mlxDirectory: URL? = nil,
+        mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
     ) async {
         await acp.client.setLLMPreset(preset)
         await llmServer.configureLAN(baseURL: lanBaseURL, modelName: lanModelName, apiKey: lanAPIKey)
+        await llmServer.configureMLX(descriptor: mlxDescriptor, directory: mlxDirectory, options: mlxOptions)
         var status = await llmServer.currentStatus()
 
-        let shouldRun = (preset != .cloud) || (status.lanBaseURL != nil) || status.appleStatus.available
+        let shouldRun = (preset != .cloud) || (status.lanBaseURL != nil) || status.appleStatus.available || status.mlxStatus.ready
         if shouldRun {
             do {
                 let port = try await llmServer.start()
@@ -472,6 +476,7 @@ public final class UnkernelStore {
         try? await engine.syncFxSettings(
             preset: preset,
             appleStatus: status.appleStatus,
+            mlxStatus: status.mlxStatus,
             lanModelName: status.lanModelName
         )
     }
