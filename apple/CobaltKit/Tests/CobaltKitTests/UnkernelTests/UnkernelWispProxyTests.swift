@@ -237,4 +237,14 @@ import Testing
         #expect(metrics.blockedConnections == 4)
         await session.shutdown()
     }
+
+    @Test func resolvedAddressExtractsIPv4FromDirectMappedAndNAT64Only() {
+        #expect(UnkernelResolvedEgressAddress.ipv4(1, 1, 1, 1).ipv4StringValue == "1.1.1.1")
+        let v4Mapped: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 93, 184, 216, 34]
+        #expect(UnkernelResolvedEgressAddress.ipv6(v4Mapped).ipv4StringValue == "93.184.216.34")
+        let nat64: [UInt8] = [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 76, 76, 21, 21]
+        #expect(UnkernelResolvedEgressAddress.ipv6(nat64).ipv4StringValue == "76.76.21.21")
+        let nativeV6: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]
+        #expect(UnkernelResolvedEgressAddress.ipv6(nativeV6).ipv4StringValue == nil)
+    }
 }

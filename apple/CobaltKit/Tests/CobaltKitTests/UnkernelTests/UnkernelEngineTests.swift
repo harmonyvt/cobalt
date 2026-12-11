@@ -6,7 +6,8 @@ import Testing
     private func makeEngine(
         runtime: PreviewUnkernelRuntime = PreviewUnkernelRuntime(),
         idleTimeout: Duration = .seconds(60),
-        backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod
+        backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod,
+        availableMemoryMBProvider: @escaping @Sendable () -> Int? = { 4096 }
     ) throws -> (engine: UnkernelEngine, runtime: PreviewUnkernelRuntime, bridge: UnkernelNinePBridge, baseDir: URL) {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("unkernel-engine-test-\(UUID().uuidString)", isDirectory: true)
@@ -18,7 +19,8 @@ import Testing
             nineP: bridge,
             idleTimeout: idleTimeout,
             backgroundGracePeriod: backgroundGracePeriod,
-            autoRegisterLifecycle: false
+            autoRegisterLifecycle: false,
+            availableMemoryMBProvider: availableMemoryMBProvider
         )
         return (engine, runtime, bridge, base)
     }
@@ -525,5 +527,93 @@ import Testing
         _ = try await unsupEngine.checkSupport()
         _ = try await unsupEngine.checkSupport()
         #expect(await unsupportedRuntime.checkSupportCount == 2)
+    }
+
+    @Test func memoryWarningDefersShutdownForActiveForegroundACPWhenHeadroomIsHealthy() async throws {
+        let (engine, runtime, _, base) = try makeEngine(availableMemoryMBProvider: { 6036 })
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let lifecycle = await MainActor.run {
+            let l = AppLifecycle()
+            l.feed(.becameActive)
+            return l
+        }
+        await engine.registerLifecycle(with: lifecycle)
+
+        _ = try await engine.boot()
+        _ = try await engine.openACP(sessionId: "acp-live")
+        #expect(await engine.currentSnapshot().state == .running)
+
+        // Foreground memory warning with 6 GB headroom must NOT kill an active fx ACP session mid-turn.
+        await MainActor.run { lifecycle.feed(.memoryWarning) }
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(await engine.currentSnapshot().state == .running)
+        #expect(await runtime.shutdownCount == 0)
+        #expect(await engine.activeACPSessionCount() == 1)
+
+        // Once backgrounded, a memory warning DOES immediately reclaim the VM.
+        await MainActor.run {
+            lifecycle.feed(.didEnterBackground)
+            lifecycle.feed(.memoryWarning)
+        }
+        for _ in 0..<50 {
+            if await engine.currentSnapshot().state == .suspended { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.currentSnapshot().state == .suspended)
+        #expect(await runtime.shutdownCount == 1)
+    }
+
+    @Test func memoryWarningShutsDownActiveForegroundACPWhenHeadroomIsLowAndEmitsReason() async throws {
+        let (engine, runtime, _, base) = try makeEngine(availableMemoryMBProvider: { 256 })
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let lifecycle = await MainActor.run {
+            let l = AppLifecycle()
+            l.feed(.becameActive)
+            return l
+        }
+        await engine.registerLifecycle(with: lifecycle)
+
+        _ = try await engine.boot()
+        let acpStream = await engine.acpEventStream()
+        _ = try await engine.openACP(sessionId: "acp-lowmem")
+
+        let collector = Task<[UnkernelACPEvent], Never> {
+            var events: [UnkernelACPEvent] = []
+            for await event in acpStream {
+                events.append(event)
+                if case .exit = event { break }
+            }
+            return events
+        }
+
+        // Real low-memory headroom (< 512 MiB) must still shut down to avoid Jetsam,
+        // and explain the pause via stderr before exit(-1).
+        await MainActor.run { lifecycle.feed(.memoryWarning) }
+
+        for _ in 0..<50 {
+            if await engine.currentSnapshot().state == .suspended { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.currentSnapshot().state == .suspended)
+        #expect(await runtime.shutdownCount == 1)
+
+        let events = await collector.value
+        let hasNotice = events.contains { event in
+            if case let .stderr(sid, line) = event {
+                return sid == "acp-lowmem" && line.lowercased().contains("low memory")
+            }
+            return false
+        }
+        let hasExit = events.contains { event in
+            if case let .exit(sid, code) = event {
+                return sid == "acp-lowmem" && code == -1
+            }
+            return false
+        }
+        #expect(hasNotice)
+        #expect(hasExit)
     }
 }

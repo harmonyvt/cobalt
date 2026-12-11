@@ -290,6 +290,13 @@ public enum UnkernelLoopbackServerError: Error, LocalizedError, Sendable, Equata
     }
 }
 
+/// Injectable off-main DNS resolver for `GET /dns` (defaults to `UnkernelEgressIPFilter.resolveAllowedAddresses`).
+public typealias UnkernelDNSResolver = @Sendable (
+    _ hostname: String,
+    _ port: UInt16,
+    _ allowLanEgress: Bool
+) throws -> [UnkernelResolvedEgressAddress]
+
 // MARK: - UnkernelLoopbackServer
 
 /// Strictly `127.0.0.1:0` HTTP/1.1 + RFC 6455 WebSocket loopback host for Unkernel.
@@ -298,6 +305,7 @@ public enum UnkernelLoopbackServerError: Error, LocalizedError, Sendable, Equata
 /// - `COOP: same-origin`, `COEP: require-corp`, `CORP: same-origin` on EVERY response
 /// - Per-launch 256-bit random bearer auth (`/t/<token>/`, `?t=`, `X-Unkernel-Token`, `Sec-WebSocket-Protocol`)
 /// - `GET`/`HEAD /block/<name>`: RFC 9110 `Range` streaming block images via `FileHandle`
+/// - `GET /dns?host=<name>`: Host-side DNS-first IPv4 resolution (gives guest real public IPs for `fx web_fetch`)
 /// - `WS /wisp`: Wisp v1 TCP multiplexer with DNS-first egress filter
 /// - `/io/io/*` (RW workspace), `/io/library/*` (RO OfflineStore files), and `/io/*` (legacy RW alias)
 /// - `WS /ctrl`: Bidirectional JSON-RPC + event channel between Swift and `harness.html`
@@ -308,6 +316,8 @@ public actor UnkernelLoopbackServer {
     public let nineP: UnkernelNinePBridge
 
     private let listenerQueue = DispatchQueue(label: "com.capybaraharmony.cobalt.unkernel.loopback", qos: .userInitiated)
+    private let dnsQueue = DispatchQueue(label: "com.capybaraharmony.cobalt.unkernel.loopback.dns", qos: .userInitiated, attributes: .concurrent)
+    private let dnsResolver: UnkernelDNSResolver
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var allowLanEgress: Bool
@@ -339,6 +349,13 @@ public actor UnkernelLoopbackServer {
         allowLanEgress: Bool = false,
         llmProxyPort: UInt16? = nil,
         token: String? = nil,
+        dnsResolver: @escaping UnkernelDNSResolver = { hostname, port, allowLanEgress in
+            try UnkernelEgressIPFilter.resolveAllowedAddresses(
+                hostname: hostname,
+                port: port,
+                allowLanEgress: allowLanEgress
+            )
+        },
         onControlMessage: (@Sendable (String) -> Void)? = nil,
         onControlStateChange: (@Sendable (Bool) -> Void)? = nil,
         onWispMetrics: (@Sendable (UnkernelWispMetrics) -> Void)? = nil,
@@ -350,6 +367,7 @@ public actor UnkernelLoopbackServer {
         self.allowLanEgress = allowLanEgress
         self.llmProxyPort = (llmProxyPort ?? 0) > 0 ? llmProxyPort : nil
         self.token = token ?? Self.generateBearerToken()
+        self.dnsResolver = dnsResolver
         self.onControlMessage = onControlMessage
         self.onControlStateChange = onControlStateChange
         self.onWispMetrics = onWispMetrics
@@ -926,7 +944,12 @@ public actor UnkernelLoopbackServer {
             return handleBlockRequest(method: request.method, name: name, headers: request.headers)
         }
 
-        // 2. Streaming 9P disk endpoints: /io/io/* (RW), /io/library/* (RO), legacy /io/* (RW)
+        // 2. Host-side DNS lookup endpoint: GET /dns?host=<hostname>
+        if path == "/dns" {
+            return await handleDNSRequest(method: request.method, query: request.query)
+        }
+
+        // 3. Streaming 9P disk endpoints: /io/io/* (RW), /io/library/* (RO), legacy /io/* (RW)
         if path.hasPrefix("/io/") || path == "/io" {
             return await handleNinePRequest(
                 method: request.method,
@@ -937,12 +960,96 @@ public actor UnkernelLoopbackServer {
             )
         }
 
-        // 3. Static bundled resources (harness.html, harness.js, vendor/*, etc.)
+        // 4. Static bundled resources (harness.html, harness.js, vendor/*, etc.)
         if request.method == "GET" || request.method == "HEAD" {
             return handleStaticRequest(method: request.method, path: path, headers: request.headers)
         }
 
         return HTTPResponse.json(status: 405, body: ["error": "method not allowed"])
+    }
+
+    private struct DNSLookupResponse: Encodable, Sendable {
+        let ips: [String]
+        let synthetic: Bool
+    }
+
+    private func handleDNSRequest(method: String, query: [String: String]) async -> HTTPResponse {
+        guard method == "GET" else {
+            return HTTPResponse.json(status: 405, body: ["error": "method not allowed"])
+        }
+        var rawHost = (query["host"] ?? query["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawHost.count > 1, rawHost.hasSuffix(".") {
+            rawHost.removeLast()
+        }
+        guard !rawHost.isEmpty, rawHost.count <= 255 else {
+            return HTTPResponse.json(status: 400, body: ["error": "invalid_host", "code": "EINVAL"])
+        }
+
+        let lower = rawHost.lowercased()
+        // Keep the isolated LLM virtual host on Wisp's synthetic IP map so Wisp CONNECT carries
+        // the hostname `cobalt-llm.internal` for host-side port interception.
+        if lower == UnkernelWispSession.llmProxyHostname
+            || lower.hasSuffix(".\(UnkernelWispSession.llmProxyHostname)")
+        {
+            return HTTPResponse.encodable(status: 200, value: DNSLookupResponse(ips: [], synthetic: true))
+        }
+
+        let host = rawHost
+        let lanAllowed = allowLanEgress
+        let resolver = dnsResolver
+        let queue = dnsQueue
+        let resolution: Result<[UnkernelResolvedEgressAddress], UnkernelEgressResolutionError> = await withCheckedContinuation { continuation in
+            queue.async {
+                do {
+                    let addrs = try resolver(host, 443, lanAllowed)
+                    continuation.resume(returning: .success(addrs))
+                } catch let error as UnkernelEgressResolutionError {
+                    continuation.resume(returning: .failure(error))
+                } catch {
+                    continuation.resume(returning: .failure(.dnsFailed(host)))
+                }
+            }
+        }
+
+        switch resolution {
+        case let .success(addresses):
+            let maxRecords = 8
+            var seen: Set<String> = []
+            var directIPv4: [String] = []
+            var embeddedIPv4: [String] = []
+
+            for addr in addresses {
+                switch addr {
+                case .ipv4:
+                    let str = addr.stringValue
+                    if seen.insert(str).inserted {
+                        directIPv4.append(str)
+                    }
+                case .ipv6:
+                    if let v4 = addr.ipv4StringValue, seen.insert(v4).inserted {
+                        embeddedIPv4.append(v4)
+                    }
+                }
+            }
+
+            let chosen = Array((directIPv4.isEmpty ? embeddedIPv4 : directIPv4).prefix(maxRecords))
+            if chosen.isEmpty {
+                // Native IPv6-only host (no A or NAT64/v4-mapped record): fall back to Wisp synthetic mapping
+                // so Wisp CONNECT carries the hostname and the host connects over IPv6.
+                return HTTPResponse.encodable(status: 200, value: DNSLookupResponse(ips: [], synthetic: true))
+            }
+            return HTTPResponse.encodable(status: 200, value: DNSLookupResponse(ips: chosen, synthetic: false))
+
+        case let .failure(error):
+            switch error {
+            case .blockedPrivateIP:
+                return HTTPResponse.json(status: 403, body: ["error": "blocked", "code": "EBLOCKED"])
+            case .invalidHost:
+                return HTTPResponse.json(status: 400, body: ["error": "invalid_host", "code": "EINVAL"])
+            case .dnsFailed:
+                return HTTPResponse.json(status: 404, body: ["error": "dns_failed", "code": "ENOTFOUND"])
+            }
+        }
     }
 
     private func handleBlockRequest(method: String, name: String, headers: [String: String]) -> HTTPResponse {

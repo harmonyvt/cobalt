@@ -152,6 +152,7 @@ async function walkFiles(dir) {
   assert(!/\b(import|new)\b[^\n]*\bHttpBase\b/.test(harnessSrc), "harness.mjs must NOT import or instantiate HttpBase");
   assert(harnessSrc.includes("class RangeBlockDevice"), "harness.mjs must define RangeBlockDevice");
   assert(harnessSrc.includes("/io/io") && harnessSrc.includes("/io/library"), "harness.mjs must wire /io/io and /io/library 9P mounts");
+  assert(harnessSrc.includes("createHostDnsWispBackend") && harnessSrc.includes("/dns?host="), "harness.mjs must wire host-backed DNS resolution for Wisp");
 
   const termSrc = await readFile(path.join(OUT_DIR, "terminal.mjs"), "utf8");
   for (const fn of ["sendText", "sendControl", "setFontSize", "clear", "switchSession", "getSelection"]) {

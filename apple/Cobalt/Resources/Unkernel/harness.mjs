@@ -857,6 +857,89 @@ async function rpcShutdown() {
   return { vmState: "cold", ok: true };
 }
 
+const LLM_PROXY_HOSTNAME = "cobalt-llm.internal";
+const IPV4_LITERAL_RE = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+/**
+ * Wraps `wispBackend` so guest DNS A queries resolve to real host-validated IPv4
+ * addresses via `GET /dns?host=<name>` instead of Unkernel's RFC 2544 `198.18.0.0/15`
+ * placeholder range (which strict clients like `fx`'s `web_fetch` reject with
+ * `NonPublicDnsAnswer`). Keeps `cobalt-llm.internal` and pure IPv6-only hosts on
+ * Wisp's synthetic IP map so hostname-based Wisp routing still works.
+ */
+function createHostDnsWispBackend(wispUrl, opts = {}) {
+  const base = wispBackend(wispUrl, opts);
+  const inflight = new Map();
+
+  const resolveViaHost = async (rawName) => {
+    const name = String(rawName || "").trim().replace(/\.$/, "");
+    if (!name) {
+      throw Object.assign(new Error("empty hostname"), { code: "ENOTFOUND" });
+    }
+    if (IPV4_LITERAL_RE.test(name)) {
+      return [name];
+    }
+    const lower = name.toLowerCase();
+    if (lower === LLM_PROXY_HOSTNAME || lower.endsWith(`.${LLM_PROXY_HOSTNAME}`)) {
+      return base.lookup(lower);
+    }
+
+    let res;
+    try {
+      res = await fetch(`${ORIGIN}/dns?host=${encodeURIComponent(name)}`, {
+        method: "GET",
+        headers: authHeaders(),
+        cache: "no-store",
+      });
+    } catch {
+      return base.lookup(name);
+    }
+
+    let body = null;
+    try {
+      body = await res.json();
+    } catch {}
+
+    if (res.ok && body && typeof body === "object") {
+      if (Array.isArray(body.ips)) {
+        const valid = body.ips.filter((ip) => typeof ip === "string" && IPV4_LITERAL_RE.test(ip));
+        if (valid.length > 0) {
+          return valid;
+        }
+      }
+      if (body.synthetic === true) {
+        return base.lookup(name);
+      }
+      throw Object.assign(new Error(`no A records for ${name}`), { code: "ENOTFOUND" });
+    }
+
+    if (res.status === 400 || res.status === 403 || res.status === 404) {
+      const err = new Error(body?.error || `DNS lookup failed for ${name} (HTTP ${res.status})`);
+      err.code = "ENOTFOUND";
+      throw err;
+    }
+
+    return base.lookup(name);
+  };
+
+  return {
+    connect: (addr, ev) => base.connect(addr, ev),
+    ...(base.udp ? { udp: (addr, ev) => base.udp(addr, ev) } : {}),
+    lookup(name) {
+      const key = String(name || "").trim().toLowerCase();
+      let pending = inflight.get(key);
+      if (!pending) {
+        pending = resolveViaHost(name).finally(() => {
+          if (inflight.get(key) === pending) inflight.delete(key);
+        });
+        inflight.set(key, pending);
+      }
+      return pending;
+    },
+    close: () => base.close(),
+  };
+}
+
 async function rpcBoot(p = {}) {
   const imageName = String(p.imageName || INITIAL_IMAGE || DEFAULT_IMAGE);
   const memoryMiB = Math.max(128, Math.floor(Number(p.memoryMiB ?? 512)));
@@ -890,7 +973,7 @@ async function rpcBoot(p = {}) {
 
     const blockDev = await RangeBlockDevice.open(imageName);
     const wispUrl = `${WS_ORIGIN}/wisp?t=${encodeURIComponent(TOKEN)}`;
-    const wisp = wispBackend(wispUrl, { log: (m) => logLine(m) });
+    const wisp = createHostDnsWispBackend(wispUrl, { log: (m) => logLine(m) });
 
     const mounts = {};
     if (mountIO) {

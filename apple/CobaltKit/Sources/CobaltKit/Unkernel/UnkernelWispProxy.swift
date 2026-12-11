@@ -150,6 +150,22 @@ public enum UnkernelResolvedEgressAddress: Sendable, Equatable {
         }
     }
 
+    /// Returns the dotted-quad IPv4 string for direct IPv4, IPv4-mapped IPv6 (`::ffff:0:0/96`),
+    /// or well-known NAT64 (`64:ff9b::/96`) addresses; returns `nil` for native IPv6.
+    public var ipv4StringValue: String? {
+        switch self {
+        case let .ipv4(a, b, c, d):
+            return "\(a).\(b).\(c).\(d)"
+        case let .ipv6(bytes):
+            guard bytes.count == 16 else { return nil }
+            let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+            let isNat64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4..<12].allSatisfy { $0 == 0 }
+            guard isV4Mapped || isNat64 else { return nil }
+            return "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+        }
+    }
+
     public var nwHost: NWEndpoint.Host {
         switch self {
         case let .ipv4(a, b, c, d):

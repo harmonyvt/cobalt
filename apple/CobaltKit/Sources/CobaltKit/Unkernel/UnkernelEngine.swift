@@ -15,6 +15,9 @@ public actor UnkernelEngine {
     public static let defaultIdleTimeout: Duration = .seconds(60)
     /// Default background grace period before tearing down an active VM on backgrounding.
     public static let defaultBackgroundGracePeriod: Duration = .seconds(8)
+    /// Minimum live `os_proc_available_memory()` headroom (MiB) required to keep an active foreground
+    /// Linux VM (open ACP chat, PTY, or running command) alive when iOS broadcasts a memory warning.
+    public static let activeMemoryWarningShutdownThresholdMB = 512
     /// Maximum number of recent activity events kept in memory for the Terminal activity tab.
     private static let maxActivityEvents = 200
     /// Maximum UTF-8 bytes captured per stdout/stderr tail in an activity event.
@@ -78,6 +81,7 @@ public actor UnkernelEngine {
     private var idleTimeout: Duration?
     private let backgroundGracePeriod: Duration
     private let now: @Sendable () -> Date
+    private let availableMemoryMBProvider: @Sendable () -> Int?
 
     private var snapshot: UnkernelSnapshot
     private var lastPublishedSnapshot: UnkernelSnapshot?
@@ -133,7 +137,8 @@ public actor UnkernelEngine {
         backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod,
         imageSearchDirectories: [URL] = [],
         autoRegisterLifecycle: Bool = true,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        availableMemoryMBProvider: (@Sendable () -> Int?)? = nil
     ) {
         self.runtime = runtime
         self.nineP = nineP
@@ -141,6 +146,8 @@ public actor UnkernelEngine {
         self.backgroundGracePeriod = backgroundGracePeriod
         self.extraImageSearchDirectories = imageSearchDirectories
         self.now = now
+        let memProvider = availableMemoryMBProvider ?? { Self.currentJetsamLimitMB() }
+        self.availableMemoryMBProvider = memProvider
         self.snapshot = UnkernelSnapshot(
             isSupported: true,
             state: .cold,
@@ -148,7 +155,7 @@ public actor UnkernelEngine {
             cpus: 1,
             ramMB: 0,
             memoryCapMB: profile.defaultMemoryCapMB,
-            jetsamLimitMB: Self.currentJetsamLimitMB()
+            jetsamLimitMB: memProvider()
         )
         if autoRegisterLifecycle && !RunningTests.now {
             Task { [weak self] in
@@ -180,7 +187,7 @@ public actor UnkernelEngine {
         guard !lifecycleRegistered else { return }
         lifecycleRegistered = true
 
-        let adapter = await MainActor.run {
+        let (adapter, initialPhase) = await MainActor.run {
             let target = lifecycle ?? AppLifecycle.shared
             let bridge = UnkernelLifecycleAdapter(
                 onLifecycle: { [weak self] event, snap in
@@ -192,9 +199,10 @@ public actor UnkernelEngine {
             )
             target.register(bridge, order: .work)
             target.register(purgeable: bridge)
-            return bridge
+            return (bridge, target.snapshot.phase)
         }
         self.lifecycleAdapter = adapter
+        self.lastLifecyclePhase = initialPhase
     }
 
     // MARK: - Streams & Snapshots (Rule 2)
@@ -771,7 +779,23 @@ public actor UnkernelEngine {
                 closeReason: closeReason
             )
         }
+        let acpShutdownNotice: String?
+        switch reason {
+        case .backgroundSleep("memory_warning"):
+            acpShutdownNotice = "Linux VM paused due to low memory — send your prompt again to resume."
+        case .backgroundSleep("throttled"):
+            acpShutdownNotice = "Linux VM paused due to thermal throttling."
+        case .backgroundSleep:
+            acpShutdownNotice = "Linux VM went to sleep in the background — send your prompt again to resume."
+        case .idleSleep:
+            acpShutdownNotice = "Linux VM went to sleep while idle — send your prompt again to resume."
+        case .shutdown, .restart:
+            acpShutdownNotice = nil
+        }
         for sessionId in dyingACP {
+            if let acpShutdownNotice {
+                publishACPEvent(.stderr(sessionId: sessionId, line: acpShutdownNotice))
+            }
             publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
         }
 
@@ -2270,10 +2294,35 @@ public actor UnkernelEngine {
     }
 
     /// Reclaims 100% of guest RAM by cleanly tearing down the `WKWebView` runtime while preserving `/mnt/io` on disk.
+    ///
+    /// When the app is in the foreground with an active interactive session (open `fx acp`, PTY, or running command)
+    /// and live Jetsam headroom is comfortably above `activeMemoryWarningShutdownThresholdMB`, a system-wide memory
+    /// warning (often fired by out-of-process Apple Foundation Models / WebContent spikes) is deferred rather than
+    /// killing the user's in-flight session mid-turn.
     public func purge(_ level: PurgeLevel) async {
         switch level {
         case .memoryWarning:
             cancelBackgroundGrace()
+            let isVMRunningOrBooting = snapshot.state.isReady || snapshot.state == .booting
+            let hasInteractiveSession = hasActiveACP() || hasOpenPTY() || activeWorkCount > 0
+            let isForeground = lastLifecyclePhase != .background
+            if isVMRunningOrBooting,
+               isForeground,
+               hasInteractiveSession,
+               let availableMB = availableMemoryMBProvider(),
+               availableMB >= Self.activeMemoryWarningShutdownThresholdMB
+            {
+                UnkernelTelemetry.capture("unkernel_vm", [
+                    "stage": .string("memory_warning_deferred"),
+                    "profile": .string(snapshot.profile.rawValue),
+                    "memory_cap_mb": .int(snapshot.memoryCapMB),
+                    "ram_mb": .int(snapshot.ramMB),
+                    "active_ptys": .int(openPTYCount()),
+                    "active_acp": .int(activeACPSessions.count),
+                    "os_available_mb": .int(availableMB),
+                ])
+                return
+            }
             await shutdown(nextState: .suspended, reason: .backgroundSleep("memory_warning"), graceful: false)
         case .background:
             lastLifecyclePhase = .background
