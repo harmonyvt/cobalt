@@ -7,10 +7,11 @@ import Testing
 // MARK: - Deterministic Test Doubles
 
 private final class FakeManifestFetcher: LocalModelManifestFetcher, @unchecked Sendable {
-    let manifest: LocalModelResolvedManifest
-    init(manifest: LocalModelResolvedManifest) { self.manifest = manifest }
+    let result: Result<LocalModelResolvedManifest, Error>
+    init(manifest: LocalModelResolvedManifest) { self.result = .success(manifest) }
+    init(error: Error) { self.result = .failure(error) }
     func fetchManifest(repoID: String, revision: String) async throws -> LocalModelResolvedManifest {
-        manifest
+        try result.get()
     }
 }
 
@@ -118,22 +119,45 @@ private final class FakeDownloadSession: LocalModelDownloadSession, @unchecked S
         }
     }
 
-    func deliverFailure(taskID: Int, label: String, status: Int?, domain: String = NSURLErrorDomain, code: Int = NSURLErrorNetworkConnectionLost, resumeData: Data? = nil) {
+    func deliverFailure(
+        taskID: Int,
+        label: String,
+        status: Int? = nil,
+        domain: String = NSURLErrorDomain,
+        code: Int = NSURLErrorNetworkConnectionLost,
+        networkUnavailableReason: String? = nil,
+        backgroundTaskCancelledReason: String? = nil,
+        resumeData: Data? = nil
+    ) {
         state.withLock { _ = $0.live.removeValue(forKey: taskID) }
         events?.failed(
             sessionID: identifier,
             taskID: taskID,
             label: label,
-            status: status,
-            domain: domain,
-            code: code,
-            resumeData: resumeData
+            failure: LocalModelDownloadFailure(
+                status: status,
+                domain: domain,
+                code: code,
+                networkUnavailableReason: networkUnavailableReason,
+                backgroundTaskCancelledReason: backgroundTaskCancelledReason,
+                resumeData: resumeData
+            )
         )
     }
 }
 
 private final class FakeDownloadTransport: LocalModelDownloadTransport, @unchecked Sendable {
-    private let sessions = Mutex<[String: FakeDownloadSession]>([:])
+    struct SessionConfig: Equatable {
+        let identifier: String
+        let allowsCellular: Bool
+        let discretionary: Bool
+    }
+
+    private struct State {
+        var sessions: [String: FakeDownloadSession] = [:]
+        var configs: [String: SessionConfig] = [:]
+    }
+    private let state = Mutex<State>(State())
 
     func session(
         identifier: String,
@@ -141,16 +165,25 @@ private final class FakeDownloadTransport: LocalModelDownloadTransport, @uncheck
         discretionary: Bool,
         events: any LocalModelDownloadEvents
     ) -> any LocalModelDownloadSession {
-        sessions.withLock { map in
-            if let existing = map[identifier] { return existing }
+        state.withLock { s in
+            if let existing = s.sessions[identifier] { return existing }
             let created = FakeDownloadSession(identifier: identifier, events: events)
-            map[identifier] = created
+            s.sessions[identifier] = created
+            s.configs[identifier] = SessionConfig(
+                identifier: identifier,
+                allowsCellular: allowsCellular,
+                discretionary: discretionary
+            )
             return created
         }
     }
 
     func fakeSession(_ identifier: String) -> FakeDownloadSession? {
-        sessions.withLock { $0[identifier] }
+        state.withLock { $0.sessions[identifier] }
+    }
+
+    func sessionConfig(_ identifier: String) -> SessionConfig? {
+        state.withLock { $0.configs[identifier] }
     }
 }
 
@@ -259,7 +292,7 @@ struct LocalModelsTests {
             diskAvailableProvider: { _ in 20_000_000_000 }
         )
 
-        try await manager.startDownload(modelID: "ternary-bonsai-2-4b", allowsCellular: false, waitForWiFi: false)
+        try await manager.startDownload(modelID: "ternary-bonsai-2-4b", allowsCellular: true, waitForWiFi: false)
         let session = try #require(transport.fakeSession(LocalModelDownloadManager.immediateSessionID))
         #expect(session.startedTasks.count == 2)
 
@@ -316,7 +349,8 @@ struct LocalModelsTests {
             transport: transport,
             manifestFetcher: FakeManifestFetcher(manifest: manifest),
             backgroundExecution: FakeBackgroundExecution(),
-            diskAvailableProvider: { _ in 20_000_000_000 }
+            diskAvailableProvider: { _ in 20_000_000_000 },
+            retrySleep: { _ in }
         )
 
         try await manager.startDownload(modelID: "lfm3-1.7b")
@@ -346,6 +380,363 @@ struct LocalModelsTests {
         }
         #expect(session.startedTasks.count == 3)
         #expect(session.startedTasks[2].usedResumeData == false)
+    }
+
+    @Test("Background URLSession config allows constrained networks and keeps Wi-Fi session non-discretionary")
+    func backgroundSessionConfigurationAndWifiRouting() async throws {
+        let immediateCfg = URLSessionLocalModelTransport.backgroundConfiguration(
+            identifier: LocalModelDownloadManager.immediateSessionID,
+            allowsCellular: true,
+            discretionary: false
+        )
+        #expect(immediateCfg.allowsConstrainedNetworkAccess == true)
+        #expect(immediateCfg.allowsCellularAccess == true)
+        #expect(immediateCfg.allowsExpensiveNetworkAccess == true)
+        #expect(immediateCfg.isDiscretionary == false)
+        #expect(immediateCfg.sessionSendsLaunchEvents == true)
+
+        let wifiCfg = URLSessionLocalModelTransport.backgroundConfiguration(
+            identifier: LocalModelDownloadManager.wifiOnlySessionID,
+            allowsCellular: false,
+            discretionary: false
+        )
+        #expect(wifiCfg.allowsConstrainedNetworkAccess == true)
+        #expect(wifiCfg.allowsCellularAccess == false)
+        #expect(wifiCfg.allowsExpensiveNetworkAccess == false)
+        #expect(wifiCfg.isDiscretionary == false)
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-localmodels-wifi-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let manifest = LocalModelResolvedManifest(
+            repoID: "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit",
+            revision: "rev-wifi",
+            files: [
+                LocalModelRemoteFile(
+                    path: "config.json",
+                    url: URL(string: "https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit/resolve/rev-wifi/config.json")!,
+                    expectedBytes: 128,
+                    expectedSHA256: nil
+                ),
+            ]
+        )
+
+        let transport = FakeDownloadTransport()
+        let manager = LocalModelDownloadManager(
+            rootDirectory: root,
+            transport: transport,
+            manifestFetcher: FakeManifestFetcher(manifest: manifest),
+            backgroundExecution: FakeBackgroundExecution(),
+            diskAvailableProvider: { _ in 20_000_000_000 }
+        )
+
+        // Wait-for-Wi-Fi must route to the non-discretionary Wi-Fi-only session.
+        try await manager.startDownload(modelID: "ternary-bonsai-2-4b", allowsCellular: false, waitForWiFi: true)
+        let wifiConfig = try #require(transport.sessionConfig(LocalModelDownloadManager.wifiOnlySessionID))
+        #expect(wifiConfig.allowsCellular == false)
+        #expect(wifiConfig.discretionary == false)
+
+        let immediateConfig = try #require(transport.sessionConfig(LocalModelDownloadManager.immediateSessionID))
+        #expect(immediateConfig.allowsCellular == true)
+        #expect(immediateConfig.discretionary == false)
+
+        let wifiSession = try #require(transport.fakeSession(LocalModelDownloadManager.wifiOnlySessionID))
+        let immediateSession = try #require(transport.fakeSession(LocalModelDownloadManager.immediateSessionID))
+        #expect(wifiSession.startedTasks.count == 1)
+        #expect(immediateSession.startedTasks.isEmpty)
+
+        // Explicitly disabling cellular without waitForWiFi also respects the user's choice via wifiSession.
+        try await manager.startDownload(modelID: "qwen35-2b", allowsCellular: false, waitForWiFi: false)
+        #expect(wifiSession.startedTasks.count == 2)
+        #expect(immediateSession.startedTasks.isEmpty)
+
+        // Allowing cellular routes to immediateSession.
+        try await manager.startDownload(modelID: "lfm3-1.7b", allowsCellular: true, waitForWiFi: false)
+        #expect(immediateSession.startedTasks.count == 1)
+    }
+
+    @Test("Bounded exponential backoff retries and discards stale resumeData after a failed resume or non-recoverable transport error")
+    func boundedBackoffAndStaleResumeDataFallback() async throws {
+        // Verify default backoff curve: 2s, 4s, 8s, 16s, 30s, 30s (bounded).
+        let expectedCurve: [Double] = [2, 4, 8, 16, 30, 30]
+        for (i, expectedSec) in expectedCurve.enumerated() {
+            let d = LocalModelDownloadManager.defaultRetryDelay(attempt: i + 1)
+            #expect(d == .seconds(expectedSec))
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-localmodels-backoff-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shard = Data(repeating: 0xEF, count: 4_096)
+        let manifest = LocalModelResolvedManifest(
+            repoID: "LiquidAI/LFM3-1.7B-MLX-4bit",
+            revision: "rev-backoff",
+            files: [
+                LocalModelRemoteFile(
+                    path: "model.safetensors",
+                    url: URL(string: "https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit/resolve/rev-backoff/model.safetensors")!,
+                    expectedBytes: Int64(shard.count),
+                    expectedSHA256: sha256Hex(shard)
+                ),
+            ]
+        )
+
+        let recordedDelays = Mutex<[Duration]>([])
+        let transport = FakeDownloadTransport()
+        let manager = LocalModelDownloadManager(
+            rootDirectory: root,
+            transport: transport,
+            manifestFetcher: FakeManifestFetcher(manifest: manifest),
+            backgroundExecution: FakeBackgroundExecution(),
+            diskAvailableProvider: { _ in 20_000_000_000 },
+            retrySleep: { duration in
+                recordedDelays.withLock { $0.append(duration) }
+            }
+        )
+
+        try await manager.startDownload(modelID: "lfm3-1.7b", allowsCellular: true, waitForWiFi: false)
+        let session = try #require(transport.fakeSession(LocalModelDownloadManager.immediateSessionID))
+        #expect(session.startedTasks.count == 1)
+        #expect(session.startedTasks[0].usedResumeData == false)
+
+        // 1. Fresh request drops connection with resumeData -> retry #1 (2s backoff) tries resumeData.
+        session.deliverFailure(
+            taskID: session.startedTasks[0].id,
+            label: session.startedTasks[0].label,
+            code: NSURLErrorNetworkConnectionLost,
+            resumeData: Data("resume-v1".utf8)
+        )
+        for _ in 0..<40 {
+            if session.startedTasks.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(session.startedTasks.count == 2)
+        #expect(session.startedTasks[1].usedResumeData == true)
+
+        // 2. Resumed task fails even with a transient error & new resumeData -> MUST discard stale resumeData
+        //    and fall back to a fresh canonical Hugging Face resolve/ URL on retry #2 (4s backoff).
+        session.deliverFailure(
+            taskID: session.startedTasks[1].id,
+            label: session.startedTasks[1].label,
+            code: NSURLErrorNetworkConnectionLost,
+            resumeData: Data("stale-signed-cdn-resume".utf8)
+        )
+        for _ in 0..<40 {
+            if session.startedTasks.count >= 3 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(session.startedTasks.count == 3)
+        #expect(session.startedTasks[2].usedResumeData == false)
+        #expect(session.startedTasks[2].url?.absoluteString.contains("huggingface.co/") == true)
+
+        // 3. Fresh request fails with a non-recoverable error (NSURLErrorBadServerResponse) carrying resumeData ->
+        //    MUST discard resumeData immediately on retry #3 (8s backoff).
+        session.deliverFailure(
+            taskID: session.startedTasks[2].id,
+            label: session.startedTasks[2].label,
+            code: NSURLErrorBadServerResponse,
+            resumeData: Data("corrupt-resume".utf8)
+        )
+        for _ in 0..<40 {
+            if session.startedTasks.count >= 4 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(session.startedTasks.count == 4)
+        #expect(session.startedTasks[3].usedResumeData == false)
+
+        // 4. Stale failure from task #1 must be ignored while task #4 is in flight.
+        session.deliverFailure(
+            taskID: session.startedTasks[0].id,
+            label: session.startedTasks[0].label,
+            code: NSURLErrorTimedOut
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(session.startedTasks.count == 4)
+
+        // 5. HTTP 429 on didFinishDownloadingTo backs off and retries fresh on retry #4 (16s backoff).
+        try session.deliverFile(taskID: session.startedTasks[3].id, label: session.startedTasks[3].label, bytes: Data("rate limited".utf8), status: 429)
+        for _ in 0..<40 {
+            if session.startedTasks.count >= 5 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(session.startedTasks.count == 5)
+        #expect(session.startedTasks[4].usedResumeData == false)
+
+        let sleeps = recordedDelays.withLock { $0 }
+        #expect(sleeps == [.seconds(2), .seconds(4), .seconds(8), .seconds(16)])
+    }
+
+    @Test("Actionable error reporting and local_model_download telemetry capture manifest, shard, retry, and completion events")
+    func errorReportingAndTelemetry() async throws {
+        // Verify URLError metadata extraction & actionable user-facing copy.
+        let constrainedErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet,
+            userInfo: [NSURLErrorNetworkUnavailableReasonKey: URLError.NetworkUnavailableReason.constrained.rawValue]
+        )
+        let constrainedFailure = LocalModelDownloadFailure.from(error: constrainedErr)
+        #expect(constrainedFailure.networkUnavailableReason == "constrained")
+        let constrainedCopy = LocalModelDownloadManager.userFacingErrorMessage(path: "model.safetensors", failure: constrainedFailure)
+        #expect(constrainedCopy.lowercased().contains("low data mode"))
+
+        let bgDisabledErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCancelled,
+            userInfo: [NSURLErrorBackgroundTaskCancelledReasonKey: URLError.BackgroundTaskCancelledReason.backgroundUpdatesDisabled.rawValue]
+        )
+        let bgDisabledFailure = LocalModelDownloadFailure.from(error: bgDisabledErr)
+        #expect(bgDisabledFailure.backgroundTaskCancelledReason == "background_updates_disabled")
+        let bgDisabledCopy = LocalModelDownloadManager.userFacingErrorMessage(path: "model.safetensors", failure: bgDisabledFailure)
+        #expect(bgDisabledCopy.lowercased().contains("background app refresh"))
+
+        // Observe PostHog telemetry events via UnkernelTelemetry (scoped to a dedicated model ID so parallel tests don't collide).
+        let telemetryModelID = "qwen35-0.8b"
+        let captured = Mutex<[(String, [String: TelemetryValue])]>([])
+        let observerID = UnkernelTelemetry.addTestObserver { name, values in
+            guard name == "local_model_download",
+                  values["model_id"] == .string(telemetryModelID)
+            else { return }
+            captured.withLock { $0.append((name, values)) }
+        }
+        defer { UnkernelTelemetry.removeTestObserver(observerID) }
+
+        // 1. Manifest failure emits `manifest_error` and stores actionable text.
+        let root1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-localmodels-manifest-err-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root1) }
+        let failingManager = LocalModelDownloadManager(
+            rootDirectory: root1,
+            transport: FakeDownloadTransport(),
+            manifestFetcher: FakeManifestFetcher(error: constrainedErr),
+            backgroundExecution: FakeBackgroundExecution(),
+            diskAvailableProvider: { _ in 20_000_000_000 }
+        )
+        do {
+            try await failingManager.startDownload(modelID: telemetryModelID)
+            Issue.record("Expected manifest error")
+        } catch {}
+        let failedSnap = await failingManager.currentSnapshot().item(for: telemetryModelID)
+        #expect(failedSnap?.phase == .failed)
+        #expect(failedSnap?.errorMessage?.lowercased().contains("low data mode") == true)
+
+        // 2. Permanent shard failure (Background App Refresh disabled) fails immediately with `shard_error`.
+        let root2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-localmodels-shard-err-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let shardData = Data(repeating: 0x33, count: 1024)
+        let manifest = LocalModelResolvedManifest(
+            repoID: "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+            revision: "rev-tel",
+            files: [
+                LocalModelRemoteFile(
+                    path: "model.safetensors",
+                    url: URL(string: "https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit/resolve/rev-tel/model.safetensors")!,
+                    expectedBytes: Int64(shardData.count),
+                    expectedSHA256: sha256Hex(shardData)
+                ),
+            ]
+        )
+        let transport2 = FakeDownloadTransport()
+        let manager2 = LocalModelDownloadManager(
+            rootDirectory: root2,
+            transport: transport2,
+            manifestFetcher: FakeManifestFetcher(manifest: manifest),
+            backgroundExecution: FakeBackgroundExecution(),
+            diskAvailableProvider: { _ in 20_000_000_000 },
+            retrySleep: { _ in }
+        )
+        try await manager2.startDownload(modelID: telemetryModelID)
+        let session2 = try #require(transport2.fakeSession(LocalModelDownloadManager.immediateSessionID))
+        session2.deliverFailure(
+            taskID: session2.startedTasks[0].id,
+            label: session2.startedTasks[0].label,
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCancelled,
+            backgroundTaskCancelledReason: "background_updates_disabled"
+        )
+        for _ in 0..<40 {
+            if await manager2.currentSnapshot().item(for: telemetryModelID)?.phase == .failed { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let item2 = try #require(await manager2.currentSnapshot().item(for: telemetryModelID))
+        #expect(item2.phase == .failed)
+        #expect(item2.errorMessage?.lowercased().contains("background app refresh") == true)
+
+        // 3. Resume -> transient retry -> complete emits `shard_retry` and `complete`.
+        try await manager2.resumeDownload(modelID: telemetryModelID)
+        #expect(session2.startedTasks.count == 2)
+        session2.deliverFailure(
+            taskID: session2.startedTasks[1].id,
+            label: session2.startedTasks[1].label,
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet,
+            networkUnavailableReason: "constrained"
+        )
+        for _ in 0..<40 {
+            if session2.startedTasks.count >= 3 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try session2.deliverFile(taskID: session2.startedTasks[2].id, label: session2.startedTasks[2].label, bytes: shardData)
+        for _ in 0..<40 {
+            if await manager2.currentSnapshot().item(for: telemetryModelID)?.phase == .installed { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        let events = captured.withLock { $0 }
+        let stages = events.compactMap { entry -> String? in
+            if case let .string(s) = entry.1["stage"] { return s }
+            return nil
+        }
+        #expect(stages.contains("manifest_error"))
+        #expect(stages.contains("start"))
+        #expect(stages.contains("shard_error"))
+        #expect(stages.contains("shard_retry"))
+        #expect(stages.contains("complete"))
+
+        let retryEvent = try #require(events.first {
+            if case .string("shard_retry") = $0.1["stage"] { return true }
+            return false
+        })
+        #expect(retryEvent.1["model_id"] == .string(telemetryModelID))
+        #expect(retryEvent.1["file_path"] == .string("model.safetensors"))
+        #expect(retryEvent.1["network_unavailable_reason"] == .string("constrained"))
+    }
+
+    @Test("BGTaskScheduler verification registration guard registers each identifier at most once per process")
+    func bgTaskRegistrationGuard() {
+        let registrar = LocalModelVerificationTaskRegistrar()
+        var registerCalls: [String] = []
+        let idA = SystemLocalModelBackgroundExecution.verificationTaskIdentifier(for: "ternary-bonsai-2-4b")
+        let idB = SystemLocalModelBackgroundExecution.verificationTaskIdentifier(for: "qwen35-2b")
+        #expect(idA == "com.capybaraharmony.cobalt.models.verify.ternary-bonsai-2-4b")
+        #expect(idB == "com.capybaraharmony.cobalt.models.verify.qwen35-2b")
+
+        // First call fails -> not cached, so a subsequent call can still register.
+        #expect(registrar.ensureRegistered(taskID: idA) {
+            registerCalls.append("fail:\(idA)")
+            return false
+        } == false)
+        #expect(registrar.isRegistered(taskID: idA) == false)
+
+        // Second call succeeds -> cached; third call must NOT invoke closure again.
+        #expect(registrar.ensureRegistered(taskID: idA) {
+            registerCalls.append("ok:\(idA)")
+            return true
+        } == true)
+        #expect(registrar.ensureRegistered(taskID: idA) {
+            registerCalls.append("duplicate:\(idA)")
+            return true
+        } == true)
+
+        // Distinct identifier registers independently once.
+        #expect(registrar.ensureRegistered(taskID: idB) {
+            registerCalls.append("ok:\(idB)")
+            return true
+        } == true)
+
+        #expect(registerCalls == ["fail:\(idA)", "ok:\(idA)", "ok:\(idB)"])
     }
 
     @Test("Preflight disk space check rejects downloads without 1 GB headroom")

@@ -152,6 +152,25 @@ public enum UnkernelTelemetry {
             }
         }
 
+        if let localModelError = error as? LocalModelDownloadError {
+            switch localModelError {
+            case .invalidRepository:
+                return "invalid_repository"
+            case .modelNotFound:
+                return "model_not_found"
+            case .insufficientDiskSpace:
+                return "insufficient_disk_space"
+            case let .httpError(status, _):
+                return "http_\(status)"
+            case .manifestFailed:
+                return "manifest_failed"
+            case .checksumMismatch:
+                return "checksum_mismatch"
+            case .cancelled:
+                return "cancelled"
+            }
+        }
+
         if let acpError = error as? UnkernelACPError {
             switch acpError {
             case .notConnected:

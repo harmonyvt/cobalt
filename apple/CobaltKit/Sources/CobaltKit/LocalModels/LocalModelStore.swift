@@ -70,7 +70,7 @@ public final class LocalModelStore {
 
     public func startDownload(
         modelID: String,
-        allowsCellular: Bool = false,
+        allowsCellular: Bool = true,
         waitForWiFi: Bool = false
     ) async {
         lastActionError = nil
@@ -82,8 +82,8 @@ public final class LocalModelStore {
             )
             await refresh()
         } catch {
-            lastActionError = error.localizedDescription
             await refresh()
+            lastActionError = snapshot.item(for: modelID)?.errorMessage ?? error.localizedDescription
         }
     }
 
@@ -107,8 +107,8 @@ public final class LocalModelStore {
             )
             await refresh()
         } catch {
-            lastActionError = error.localizedDescription
             await refresh()
+            lastActionError = snapshot.item(for: modelID)?.errorMessage ?? error.localizedDescription
         }
     }
 

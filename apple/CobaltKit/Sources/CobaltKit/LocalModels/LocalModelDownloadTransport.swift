@@ -77,6 +77,7 @@ public struct HuggingFaceManifestFetcher: LocalModelManifestFetcher {
            let metaURL = URL(string: "https://huggingface.co/api/models/\(encodedRepo)") {
             var metaReq = URLRequest(url: metaURL)
             metaReq.timeoutInterval = 20
+            metaReq.setValue("Cobalt/1.0 (Apple; MLX)", forHTTPHeaderField: "User-Agent")
             if let (data, resp) = try? await session.data(for: metaReq),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
@@ -153,13 +154,98 @@ public struct HuggingFaceManifestFetcher: LocalModelManifestFetcher {
 
 // MARK: - Background URLSession Transport Seam
 
+/// Structured transport failure metadata extracted from `URLSessionTask` / `NSError` on the delegate queue.
+public struct LocalModelDownloadFailure: Sendable, Equatable {
+    public let status: Int?
+    public let domain: String
+    public let code: Int
+    /// `"cellular"`, `"expensive"`, or `"constrained"` when `URLError.networkUnavailableReason` is set.
+    public let networkUnavailableReason: String?
+    /// `"user_force_quit"`, `"background_updates_disabled"`, or `"insufficient_system_resources"`
+    /// when `URLError.backgroundTaskCancelledReason` is set.
+    public let backgroundTaskCancelledReason: String?
+    public let resumeData: Data?
+
+    public init(
+        status: Int? = nil,
+        domain: String,
+        code: Int,
+        networkUnavailableReason: String? = nil,
+        backgroundTaskCancelledReason: String? = nil,
+        resumeData: Data? = nil
+    ) {
+        self.status = status
+        self.domain = domain
+        self.code = code
+        self.networkUnavailableReason = networkUnavailableReason
+        self.backgroundTaskCancelledReason = backgroundTaskCancelledReason
+        self.resumeData = resumeData
+    }
+
+    public static func from(error: any Error, status: Int? = nil) -> LocalModelDownloadFailure {
+        let nsError = error as NSError
+        let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        return LocalModelDownloadFailure(
+            status: status,
+            domain: nsError.domain,
+            code: nsError.code,
+            networkUnavailableReason: networkUnavailableReasonName(from: error),
+            backgroundTaskCancelledReason: backgroundTaskCancelledReasonName(from: error),
+            resumeData: resumeData
+        )
+    }
+
+    public static func networkUnavailableReasonName(from error: any Error) -> String? {
+        if let urlError = error as? URLError, let reason = urlError.networkUnavailableReason {
+            return networkUnavailableReasonName(reason)
+        }
+        let nsError = error as NSError
+        if let raw = nsError.userInfo[NSURLErrorNetworkUnavailableReasonKey] as? Int,
+           let reason = URLError.NetworkUnavailableReason(rawValue: raw) {
+            return networkUnavailableReasonName(reason)
+        }
+        return nil
+    }
+
+    public static func backgroundTaskCancelledReasonName(from error: any Error) -> String? {
+        if let urlError = error as? URLError, let reason = urlError.backgroundTaskCancelledReason {
+            return backgroundTaskCancelledReasonName(reason)
+        }
+        let nsError = error as NSError
+        if let raw = nsError.userInfo[NSURLErrorBackgroundTaskCancelledReasonKey] as? Int,
+           let reason = URLError.BackgroundTaskCancelledReason(rawValue: raw) {
+            return backgroundTaskCancelledReasonName(reason)
+        }
+        return nil
+    }
+
+    private static func networkUnavailableReasonName(_ reason: URLError.NetworkUnavailableReason) -> String {
+        switch reason {
+        case .cellular: return "cellular"
+        case .expensive: return "expensive"
+        case .constrained: return "constrained"
+        case .ultraConstrained: return "ultra_constrained"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func backgroundTaskCancelledReasonName(_ reason: URLError.BackgroundTaskCancelledReason) -> String {
+        switch reason {
+        case .userForceQuitApplication: return "user_force_quit"
+        case .backgroundUpdatesDisabled: return "background_updates_disabled"
+        case .insufficientSystemResources: return "insufficient_system_resources"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 /// Events delivered on the background `URLSession`'s delegate queue (never main).
 public protocol LocalModelDownloadEvents: AnyObject, Sendable {
     func progress(sessionID: String, taskID: Int, label: String, bytesWritten: Int64, totalExpected: Int64)
     /// Called synchronously inside `urlSession(_:downloadTask:didFinishDownloadingTo:)`.
     /// MUST synchronously move `tempFile` before returning because iOS deletes it immediately.
     func finished(sessionID: String, taskID: Int, label: String, status: Int, tempFile: URL)
-    func failed(sessionID: String, taskID: Int, label: String, status: Int?, domain: String, code: Int, resumeData: Data?)
+    func failed(sessionID: String, taskID: Int, label: String, failure: LocalModelDownloadFailure)
     func eventsFinished(sessionID: String)
 }
 
@@ -194,11 +280,16 @@ public struct URLSessionLocalModelTransport: LocalModelDownloadTransport {
         discretionary: Bool
     ) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.background(withIdentifier: identifier)
+        // Main-app-only session (never created in an extension) and model weights live under the app's
+        // Application Support/LocalModels directory, so leave `sharedContainerIdentifier` nil (matching
+        // `BackgroundUploads`) to keep `nsurlsessiond` temp files in the same app sandbox container.
         config.isDiscretionary = discretionary
         config.sessionSendsLaunchEvents = true
         config.allowsCellularAccess = allowsCellular
         config.allowsExpensiveNetworkAccess = allowsCellular
-        config.allowsConstrainedNetworkAccess = false
+        // Match the rest of CobaltKit (OfflineTransport, OriginalFetcher, InstantSave, BackgroundUploads):
+        // the user explicitly tapped Download, so iOS Low Data Mode must not immediately reject shards.
+        config.allowsConstrainedNetworkAccess = true
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 7 * 24 * 60 * 60
         config.httpMaximumConnectionsPerHost = 2
@@ -303,9 +394,10 @@ private final class LocalModelURLDelegate: NSObject, URLSessionDownloadDelegate,
 
     private struct WaitState {
         var signaled = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     }
     private let waitState = Mutex<WaitState>(WaitState())
+    private let finishedTaskIDs = Mutex<Set<Int>>([])
 
     init(sessionID: String, events: any LocalModelDownloadEvents) {
         self.sessionID = sessionID
@@ -313,18 +405,29 @@ private final class LocalModelURLDelegate: NSObject, URLSessionDownloadDelegate,
     }
 
     func waitForEventsFinish() async {
-        await withCheckedContinuation { cont in
-            let shouldResumeNow = waitState.withLock { state -> Bool in
-                if state.signaled {
-                    state.signaled = false
-                    return true
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let shouldResumeNow = waitState.withLock { state -> Bool in
+                    if state.signaled {
+                        state.signaled = false
+                        return true
+                    }
+                    if Task.isCancelled {
+                        return true
+                    }
+                    state.waiters[waiterID] = cont
+                    return false
                 }
-                state.waiters.append(cont)
-                return false
+                if shouldResumeNow {
+                    cont.resume()
+                }
             }
-            if shouldResumeNow {
-                cont.resume()
+        } onCancel: {
+            let cancelled = waitState.withLock { state in
+                state.waiters.removeValue(forKey: waiterID)
             }
+            cancelled?.resume()
         }
     }
 
@@ -352,6 +455,7 @@ private final class LocalModelURLDelegate: NSObject, URLSessionDownloadDelegate,
     ) {
         guard let label = downloadTask.taskDescription else { return }
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
+        finishedTaskIDs.withLock { _ = $0.insert(downloadTask.taskIdentifier) }
         events?.finished(
             sessionID: sessionID,
             taskID: downloadTask.taskIdentifier,
@@ -362,18 +466,15 @@ private final class LocalModelURLDelegate: NSObject, URLSessionDownloadDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        guard let error, let label = task.taskDescription else { return }
-        let nsError = error as NSError
-        let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        let alreadyFinished = finishedTaskIDs.withLock { $0.remove(task.taskIdentifier) != nil }
+        guard !alreadyFinished, let error, let label = task.taskDescription else { return }
         let status = (task.response as? HTTPURLResponse)?.statusCode
+        let failure = LocalModelDownloadFailure.from(error: error, status: status)
         events?.failed(
             sessionID: sessionID,
             taskID: task.taskIdentifier,
             label: label,
-            status: status,
-            domain: nsError.domain,
-            code: nsError.code,
-            resumeData: resumeData
+            failure: failure
         )
     }
 
@@ -384,7 +485,7 @@ private final class LocalModelURLDelegate: NSObject, URLSessionDownloadDelegate,
                 state.signaled = true
                 return []
             }
-            let out = state.waiters
+            let out = Array(state.waiters.values)
             state.waiters.removeAll()
             return out
         }
@@ -408,6 +509,35 @@ public protocol LocalModelBackgroundExecution: Sendable {
     func notifyDownloadReady(modelID: String, displayName: String) async
 }
 
+/// Process-wide once-per-identifier registration guard for `BGTaskScheduler.register(forTaskWithIdentifier:)`.
+/// `BGTaskScheduler` forbids duplicate registrations for the same identifier within one process.
+public final class LocalModelVerificationTaskRegistrar: Sendable {
+    public static let shared = LocalModelVerificationTaskRegistrar()
+
+    private let registeredIDs = Mutex<Set<String>>([])
+
+    public init() {}
+
+    /// Ensures `register` runs at most once per `taskID` (unless an earlier registration returned `false`).
+    /// Returns `true` when `taskID` is registered (now or previously) and safe to submit.
+    public func ensureRegistered(taskID: String, register: () -> Bool) -> Bool {
+        registeredIDs.withLock { ids in
+            if ids.contains(taskID) {
+                return true
+            }
+            let ok = register()
+            if ok {
+                ids.insert(taskID)
+            }
+            return ok
+        }
+    }
+
+    public func isRegistered(taskID: String) -> Bool {
+        registeredIDs.withLock { $0.contains(taskID) }
+    }
+}
+
 #if os(iOS)
 private final class UncheckedBGContinuedTaskBox: @unchecked Sendable {
     let task: BGContinuedProcessingTask
@@ -419,7 +549,18 @@ private final class UncheckedBGContinuedTaskBox: @unchecked Sendable {
 public struct SystemLocalModelBackgroundExecution: LocalModelBackgroundExecution {
     public static let identifierPrefix = "com.capybaraharmony.cobalt.models.verify."
 
+    #if os(iOS)
+    private static let activeTasks = Mutex<[String: UncheckedBGContinuedTaskBox]>([:])
+    #endif
+
     public init() {}
+
+    public static func verificationTaskIdentifier(for modelID: String) -> String {
+        let sanitized = modelID
+            .replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        return identifierPrefix + (sanitized.isEmpty ? "model" : sanitized)
+    }
 
     public func runProtectedVerification(
         modelID: String,
@@ -427,45 +568,47 @@ public struct SystemLocalModelBackgroundExecution: LocalModelBackgroundExecution
         work: @escaping @Sendable (@Sendable (Int64, Int64) -> Void) async throws -> Void
     ) async throws {
         #if os(iOS)
-        let sanitized = modelID.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "-", options: .regularExpression)
-        let taskID = Self.identifierPrefix + sanitized
-        let req = BGContinuedProcessingTaskRequest(
-            identifier: taskID,
-            title: "verifying \(displayName)",
-            subtitle: "checking sha-256 integrity…"
-        )
-        req.strategy = .queue
-
-        let taskBox = Mutex<UncheckedBGContinuedTaskBox?>(nil)
-        _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: nil) { @Sendable bgTask in
-            guard let continued = bgTask as? BGContinuedProcessingTask else {
-                bgTask.setTaskCompleted(success: false)
-                return
+        let taskID = Self.verificationTaskIdentifier(for: modelID)
+        let registered = LocalModelVerificationTaskRegistrar.shared.ensureRegistered(taskID: taskID) {
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: nil) { @Sendable bgTask in
+                guard let continued = bgTask as? BGContinuedProcessingTask else {
+                    bgTask.setTaskCompleted(success: false)
+                    return
+                }
+                let wrapped = UncheckedBGContinuedTaskBox(continued)
+                continued.expirationHandler = { @Sendable in
+                    let expired = Self.activeTasks.withLock { $0.removeValue(forKey: taskID) }
+                    expired?.task.setTaskCompleted(success: false)
+                }
+                Self.activeTasks.withLock { $0[taskID] = wrapped }
             }
-            let wrapped = UncheckedBGContinuedTaskBox(continued)
-            taskBox.withLock { $0 = wrapped }
         }
-        // Best-effort submission; if the system declines (e.g. simulator or background wake),
+        // Only submit when registration succeeded (`BGTaskScheduler.submit` raises an uncatchable ObjC exception
+        // if the concrete identifier was not registered). If submission declines (simulator / background wake),
         // we still run the fast streaming hash directly.
-        try? BGTaskScheduler.shared.submit(req)
+        if registered {
+            let req = BGContinuedProcessingTaskRequest(
+                identifier: taskID,
+                title: "verifying \(displayName)",
+                subtitle: "checking sha-256 integrity…"
+            )
+            req.strategy = .queue
+            try? BGTaskScheduler.shared.submit(req)
+        }
 
         do {
             try await work { completed, total in
-                taskBox.withLock { wrapped in
-                    guard let task = wrapped?.task else { return }
+                Self.activeTasks.withLock { map in
+                    guard let task = map[taskID]?.task else { return }
                     task.progress.totalUnitCount = max(1, total)
                     task.progress.completedUnitCount = min(max(0, completed), max(1, total))
                 }
             }
-            taskBox.withLock { wrapped in
-                wrapped?.task.setTaskCompleted(success: true)
-                wrapped = nil
-            }
+            let finished = Self.activeTasks.withLock { $0.removeValue(forKey: taskID) }
+            finished?.task.setTaskCompleted(success: true)
         } catch {
-            taskBox.withLock { wrapped in
-                wrapped?.task.setTaskCompleted(success: false)
-                wrapped = nil
-            }
+            let failed = Self.activeTasks.withLock { $0.removeValue(forKey: taskID) }
+            failed?.task.setTaskCompleted(success: false)
             throw error
         }
         #else
@@ -566,12 +709,16 @@ public enum LocalModelDiskHelper: Sendable {
     }
 
     public static func availableDiskBytes(at directory: URL) -> Int64? {
-        guard let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-              let bytes = values.volumeAvailableCapacityForImportantUsage
-        else {
-            return nil
+        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let bytes = values.volumeAvailableCapacityForImportantUsage,
+           bytes > 0 {
+            return bytes
         }
-        return bytes
+        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let bytes = values.volumeAvailableCapacity {
+            return Int64(bytes)
+        }
+        return nil
     }
 
     public static func directorySizeBytes(at directory: URL) -> Int64 {
