@@ -92,9 +92,15 @@ extension OriginalFetcher {
     /// Foreground: the server's list of what this key shared from a share sheet. Skips what the ledger or
     /// the store already has, what failed (Hark said so), and everything when "keep videos" is off.
     @MainActor
-    func discoverShares() async {
+    func discoverShares(sessions: [StudioSession]? = nil) async {
         guard discoversShares, keepsOriginals() else { return }
-        for session in await recentShares() {
+        let list: [StudioSession]
+        if let sessions {
+            list = sessions
+        } else {
+            list = await recentShares()
+        }
+        for session in list {
             if session.status == .error { continue }
             adoptShared(id: session.id, link: session.link.flatMap(URL.init(string:)), info: session)
         }

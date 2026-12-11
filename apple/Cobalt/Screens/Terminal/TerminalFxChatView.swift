@@ -16,6 +16,7 @@ struct TerminalFxChatView: View {
     @State private var draft = ""
     @State private var sending = false
     @State private var localError: String?
+    @State private var lastStreamScroll: ContinuousClock.Instant?
 
     private static let starterPrompts: [String] = [
         "check cobalt services",
@@ -210,10 +211,19 @@ struct TerminalFxChatView: View {
                 .padding(.bottom, 16)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: scrollTriggerKey) { _, _ in
+            .onChange(of: discreteScrollKey) { _, _ in
+                lastStreamScroll = ContinuousClock.now
                 withAnimation(Motion.card) {
                     proxy.scrollTo("fx-chat-bottom", anchor: .bottom)
                 }
+            }
+            .onChange(of: streamScrollKey) { _, _ in
+                let now = ContinuousClock.now
+                if let last = lastStreamScroll, now - last < .milliseconds(250) {
+                    return
+                }
+                lastStreamScroll = now
+                proxy.scrollTo("fx-chat-bottom", anchor: .bottom)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -227,9 +237,14 @@ struct TerminalFxChatView: View {
         }
     }
 
-    private var scrollTriggerKey: String {
+    private var discreteScrollKey: String {
         let last = acpSnap.messages.last
-        return "\(acpSnap.messages.count)|\(last?.id ?? "")|\(last?.text.count ?? 0)|\(last?.thought.count ?? 0)|\(last?.toolCalls.count ?? 0)|\(last?.plan.count ?? 0)|\(last?.artifactPaths.count ?? 0)|\(acpSnap.pendingPermission?.id ?? "")"
+        return "\(acpSnap.messages.count)|\(last?.id ?? "")|\(last?.toolCalls.count ?? 0)|\(last?.plan.count ?? 0)|\(last?.artifactPaths.count ?? 0)|\(acpSnap.pendingPermission?.id ?? "")"
+    }
+
+    private var streamScrollKey: String {
+        let last = acpSnap.messages.last
+        return "\(last?.text.count ?? 0)|\(last?.thought.count ?? 0)"
     }
 
     private var emptyWelcome: some View {
@@ -414,16 +429,22 @@ struct TerminalFxChatView: View {
     }
 
     private func saveToLibrary(_ hostURL: URL, mediaKind: TerminalMediaKind, bytes: Int64?) {
-        _ = model.importFile(hostURL)
+        let startedAt = ContinuousClock.now
+        let queued = model.importFile(hostURL) != nil
+        let d = startedAt.duration(to: .now)
+        let elapsedMs = max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
         Analytics.event("unkernel_file_action", values: [
             "action": .string("save_to_library"),
             "mount": .string(UnkernelMount.io.rawValue),
             "media_kind": .string(mediaKind.telemetryName),
             "bytes": .bytes(bytes ?? 0),
-            "ok": .bool(true),
+            "ms": .int(elapsedMs),
+            "ok": .bool(queued),
             "source": .string("fx_chat"),
         ])
-        shell.showStatus("queued for library")
+        if queued {
+            shell.showStatus("queued for library")
+        }
     }
 }
 
@@ -869,8 +890,8 @@ private struct FxArtifactCard: View {
         .task(id: guestPath) {
             let resolved = try? await store.hostFileURL(mount: .io, path: relativePath)
             hostURL = resolved
-            if let read = try? await store.readFile(mount: .io, path: relativePath, offset: 0, maxBytes: 1) {
-                fileSize = Int64(read.totalSize)
+            if let stat = try? await store.statFile(mount: .io, path: relativePath) {
+                fileSize = stat.size
             }
         }
     }

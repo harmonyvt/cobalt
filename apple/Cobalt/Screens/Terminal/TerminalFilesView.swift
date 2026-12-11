@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// via `UnkernelStore` (ARCHITECTURE.md Rule 1). Any media preview wears `.mediaMask()` for replay privacy.
 struct TerminalFilesView: View {
     let store: UnkernelStore
-    let onSaveToLibrary: (URL) -> Void
+    let onSaveToLibrary: (URL) -> Bool
 
     private struct PreviewItem: Identifiable {
         let id = UUID()
@@ -331,18 +331,13 @@ struct TerminalFilesView: View {
         errorMessage = nil
         defer { loading = false }
         do {
-            let list = try await store.listFiles(mount: mount, path: currentPath)
-            entries = list
-            var urls: [String: URL] = [:]
-            for entry in list where !entry.isDirectory {
-                if let resolved = try? await store.hostFileURL(mount: mount, path: entry.path) {
-                    urls[entry.path] = resolved
-                }
-            }
-            hostURLCache = urls
+            let result = try await store.listFilesWithHostURLs(mount: mount, path: currentPath)
+            entries = result.entries
+            hostURLCache = result.hostURLs
         } catch {
             errorMessage = error.localizedDescription.lowercased()
             entries = []
+            hostURLCache = [:]
         }
     }
 
@@ -350,17 +345,19 @@ struct TerminalFilesView: View {
         importing = true
         errorMessage = nil
         defer { importing = false }
+        let startedAt = ContinuousClock.now
+        let rawName = url.lastPathComponent
+        let sanitized = rawName.replacingOccurrences(of: "/", with: "_")
+        let targetPath = currentPath == "/" ? "/\(sanitized)" : "\(currentPath)/\(sanitized)"
+        let kind = TerminalMediaKind.of(filename: rawName)
         do {
-            let file = try await Self.readSecurityScopedFile(from: url)
-            let sanitized = file.name.replacingOccurrences(of: "/", with: "_")
-            let targetPath = currentPath == "/" ? "/\(sanitized)" : "\(currentPath)/\(sanitized)"
-            _ = try await store.writeFile(path: targetPath, data: file.data)
-            let kind = TerminalMediaKind.of(filename: file.name)
+            let bytes = try await store.importFile(from: url, to: targetPath)
             Analytics.event("unkernel_file_action", values: [
                 "action": .string("import_to_io"),
                 "mount": .string(UnkernelMount.io.rawValue),
                 "media_kind": .string(kind.telemetryName),
-                "bytes": .int(file.data.count),
+                "bytes": .bytes(bytes),
+                "ms": .int(Self.elapsedMs(since: startedAt)),
                 "ok": .bool(true),
                 "source": .string("files"),
             ])
@@ -370,8 +367,9 @@ struct TerminalFilesView: View {
             Analytics.event("unkernel_file_action", values: [
                 "action": .string("import_to_io"),
                 "mount": .string(UnkernelMount.io.rawValue),
-                "media_kind": .string("other"),
+                "media_kind": .string(kind.telemetryName),
                 "bytes": .int(0),
+                "ms": .int(Self.elapsedMs(since: startedAt)),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
                 "source": .string("files"),
@@ -380,29 +378,23 @@ struct TerminalFilesView: View {
         }
     }
 
-    @concurrent
-    nonisolated private static func readSecurityScopedFile(from url: URL) async throws -> (name: String, data: Data) {
-        MainThreadGuard.assertOffMain()
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        return (url.lastPathComponent, data)
-    }
-
     private func performSaveToLibrary(url: URL, entry: UnkernelFileEntry) {
-        onSaveToLibrary(url)
+        let startedAt = ContinuousClock.now
+        let queued = onSaveToLibrary(url)
         let kind = TerminalMediaKind.of(filename: entry.name)
         Analytics.event("unkernel_file_action", values: [
             "action": .string("save_to_library"),
             "mount": .string(mount.rawValue),
             "media_kind": .string(kind.telemetryName),
             "bytes": .bytes(entry.size),
-            "ok": .bool(true),
+            "ms": .int(Self.elapsedMs(since: startedAt)),
+            "ok": .bool(queued),
             "source": .string("files"),
         ])
     }
 
     private func deleteEntry(_ entry: UnkernelFileEntry) async {
+        let startedAt = ContinuousClock.now
         let kind = entry.isDirectory ? "folder" : TerminalMediaKind.of(filename: entry.name).telemetryName
         do {
             try await store.deleteFile(mount: mount, path: entry.path, isDirectory: entry.isDirectory)
@@ -411,6 +403,7 @@ struct TerminalFilesView: View {
                 "mount": .string(mount.rawValue),
                 "media_kind": .string(kind),
                 "bytes": .bytes(entry.size),
+                "ms": .int(Self.elapsedMs(since: startedAt)),
                 "ok": .bool(true),
                 "source": .string("files"),
             ])
@@ -421,6 +414,7 @@ struct TerminalFilesView: View {
                 "mount": .string(mount.rawValue),
                 "media_kind": .string(kind),
                 "bytes": .bytes(entry.size),
+                "ms": .int(Self.elapsedMs(since: startedAt)),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
                 "source": .string("files"),
@@ -430,24 +424,45 @@ struct TerminalFilesView: View {
     }
 
     private func openPreview(_ entry: UnkernelFileEntry) async {
-        let hostURL = try? await store.hostFileURL(mount: mount, path: entry.path)
+        let startedAt = ContinuousClock.now
+        let hostURL: URL?
+        if let cached = hostURLCache[entry.path] {
+            hostURL = cached
+        } else {
+            hostURL = try? await store.hostFileURL(mount: mount, path: entry.path)
+        }
         let kind = TerminalMediaKind.of(filename: entry.name)
 
         var text: String?
+        var readSucceeded = false
         if kind == .other {
-            if let result = try? await store.readFile(mount: mount, path: entry.path, offset: 0, maxBytes: 64 * 1024) {
-                text = String(data: result.data, encoding: .utf8)
+            do {
+                let result = try await store.readFile(mount: mount, path: entry.path, offset: 0, maxBytes: 64 * 1024)
+                readSucceeded = true
+                text = UnkernelTextPreview.decodeUTF8(result.data, eof: result.eof)
+            } catch {
+                readSucceeded = false
             }
         }
-        Analytics.event("unkernel_file_action", values: [
+        var values: [String: TelemetryValue] = [
             "action": .string("preview"),
             "mount": .string(mount.rawValue),
             "media_kind": .string(kind.telemetryName),
             "bytes": .bytes(entry.size),
-            "ok": .bool(hostURL != nil || text != nil),
+            "ms": .int(Self.elapsedMs(since: startedAt)),
+            "ok": .bool(kind == .other ? (hostURL != nil && readSucceeded) : hostURL != nil),
             "source": .string("files"),
-        ])
+        ]
+        if kind == .other {
+            values["is_text"] = .bool(text != nil)
+        }
+        Analytics.event("unkernel_file_action", values: values)
         previewItem = PreviewItem(entry: entry, hostURL: hostURL, textPreview: text, mediaKind: kind)
+    }
+
+    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let d = start.duration(to: .now)
+        return max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
     }
 }
 

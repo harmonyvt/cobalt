@@ -235,7 +235,7 @@ public actor UnkernelMcpServer {
         }
 
         activeClients.removeAll()
-        await engine.setMCPAttachedCount(0)
+        await engine.setLocalMCPAttachedCount(0)
 
         status.running = false
         status.port = 0
@@ -602,7 +602,7 @@ public actor UnkernelMcpServer {
 
     private func syncAttachedClientCount() async {
         pruneExpiredClients()
-        await engine.setMCPAttachedCount(activeClients.count)
+        await engine.setLocalMCPAttachedCount(activeClients.count)
     }
 
     private func startPruneLoopIfNeeded() {

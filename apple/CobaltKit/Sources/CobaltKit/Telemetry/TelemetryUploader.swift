@@ -18,6 +18,14 @@ public struct TelemetryHTTPResponse: Sendable, Equatable {
 public protocol TelemetryTransport: Sendable {
     /// Sends one request body. Throws only when there was no HTTP answer (the network).
     func send(_ body: Data) async throws -> TelemetryHTTPResponse
+    /// Sends one request body with an explicit resolved session ID (`nil` omits `x-capy-session`).
+    func send(_ body: Data, sessionID: String?) async throws -> TelemetryHTTPResponse
+}
+
+public extension TelemetryTransport {
+    func send(_ body: Data, sessionID: String?) async throws -> TelemetryHTTPResponse {
+        try await send(body)
+    }
 }
 
 /// `POST <server>/telemetry` with the client key (`Authorization: Api-Key <key>`), JSON in, JSON out.
@@ -25,22 +33,60 @@ public struct HTTPTelemetryTransport: TelemetryTransport {
     let endpoint: URL
     let apiKey: String
     let session: URLSession
+    let headers: @Sendable () -> [(String, String)]
 
-    public init(baseURL: URL, apiKey: String, session: URLSession = .shared) {
+    public init(
+        baseURL: URL,
+        apiKey: String,
+        session: URLSession = .shared,
+        headers: @escaping @Sendable () -> [(String, String)] = { AnalyticsContext.headers() }
+    ) {
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         let base = (comps?.path ?? "").hasSuffix("/") ? String((comps?.path ?? "").dropLast()) : (comps?.path ?? "")
         comps?.percentEncodedPath = base + "/telemetry"
         self.endpoint = comps?.url ?? baseURL.appendingPathComponent("telemetry")
         self.apiKey = apiKey
         self.session = session
+        self.headers = headers
     }
 
     public func send(_ body: Data) async throws -> TelemetryHTTPResponse {
+        let liveSession = headers().first {
+            $0.0.caseInsensitiveCompare(AnalyticsContext.sessionHeader) == .orderedSame
+        }?.1
+        return try await send(body, sessionID: liveSession)
+    }
+
+    public func send(_ body: Data, sessionID: String?) async throws -> TelemetryHTTPResponse {
         var request = URLRequest(url: endpoint, timeoutInterval: 20)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Api-Key \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        var hasClient = false
+        var hasInstall = false
+        for (name, value) in headers() {
+            if name.caseInsensitiveCompare(AnalyticsContext.sessionHeader) == .orderedSame {
+                continue
+            }
+            if name.caseInsensitiveCompare(AnalyticsContext.clientHeader) == .orderedSame {
+                hasClient = true
+            } else if name.caseInsensitiveCompare(AnalyticsContext.installHeader) == .orderedSame {
+                hasInstall = true
+            }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if !hasClient {
+            request.setValue(AnalyticsContext.client, forHTTPHeaderField: AnalyticsContext.clientHeader)
+        }
+        if !hasInstall {
+            request.setValue(TelemetryInstall.id(), forHTTPHeaderField: AnalyticsContext.installHeader)
+        }
+        if let sid = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            request.setValue(sid.lowercased(), forHTTPHeaderField: AnalyticsContext.sessionHeader)
+        }
+
         request.httpBody = body
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { return TelemetryHTTPResponse(status: 0) }
@@ -104,6 +150,7 @@ actor TelemetryUploader {
     private let install: @Sendable () -> String
     private let gate: @Sendable () async -> TelemetryGate
     private let now: @Sendable () -> Date
+    private let liveSessionID: @Sendable () -> String?
     private var state: TelemetryUploadState
     private var running: Task<TelemetrySendResult, Never>?
 
@@ -112,7 +159,12 @@ actor TelemetryUploader {
         app: @escaping @Sendable () -> TelemetryAppInfo,
         install: @escaping @Sendable () -> String,
         gate: @escaping @Sendable () async -> TelemetryGate,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        sessionID: @escaping @Sendable () -> String? = {
+            AnalyticsContext.headers().first {
+                $0.0.caseInsensitiveCompare(AnalyticsContext.sessionHeader) == .orderedSame
+            }?.1
+        }
     ) {
         self.log = log
         self.crashes = crashes
@@ -121,6 +173,7 @@ actor TelemetryUploader {
         self.install = install
         self.gate = gate
         self.now = now
+        self.liveSessionID = sessionID
         self.state = (try? Data(contentsOf: stateURL)).flatMap { try? JSONDecoder().decode(TelemetryUploadState.self, from: $0) } ?? TelemetryUploadState()
     }
 
@@ -177,8 +230,9 @@ actor TelemetryUploader {
                 continue
             }
             let response: TelemetryHTTPResponse
+            let batchSessionID = resolvedSessionID(for: batch)
             do {
-                response = try await transport.send(body)
+                response = try await transport.send(body, sessionID: batchSessionID)
             } catch {
                 persist(sentIDs)
                 return fail(code: "network", counts: (sentEvents, sentCrashes), retryAfter: nil)
@@ -224,6 +278,25 @@ actor TelemetryUploader {
         }
         persist(sentIDs)
         return TelemetrySendResult(.done, events: sentEvents, crashes: sentCrashes)
+    }
+
+    /// Resolves the `x-capy-session` header for a single batch so prior crashes and extension events never
+    /// pollute the current launch's session.
+    private func resolvedSessionID(for batch: TelemetryBatch) -> String? {
+        if !batch.crashes.isEmpty {
+            let sessions = Set(batch.crashes.map(\.record.sessionID))
+            if sessions.count == 1, let only = sessions.first {
+                return only
+            }
+            return nil
+        }
+        guard batch.process == log.process,
+              !batch.events.isEmpty,
+              batch.events.allSatisfy({ $0.run == log.runTag })
+        else {
+            return nil
+        }
+        return liveSessionID()
     }
 
     /// An accepted batch is done with; a refused one is dropped (never to be retried) the same way.

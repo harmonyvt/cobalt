@@ -402,6 +402,158 @@ import Testing
         #expect(try Data(contentsOf: resumedURL) == payload)
         #expect(!FileManager.default.fileExists(atPath: partURL.path))
     }
+
+    @Test func rangeResumePersistsStrongETagSendsIfRangeAndHandlesStale200Restart() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let v1Payload = Data((0..<48_000).map { UInt8(($0 * 3) & 0xFF) })
+        let v2Payload = Data((0..<48_000).map { UInt8(($0 * 11 + 5) & 0xFF) })
+        let v1Sha = sha256Hex(v1Payload)
+        let v2Sha = sha256Hex(v2Payload)
+
+        let v1Image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(v1Payload.count),
+            sha256: v1Sha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+
+        // 1. Interrupted download persists strong ETag in `.part.etag`
+        let interruptedTransport = MockRootfsDownloadTransport(
+            assetPayload: v1Payload,
+            assetETag: "\"etag-v1\"",
+            chunkSize: 16_000,
+            throwAfterChunkIndex: 1,
+            thrownError: CancellationError()
+        )
+        let downloader1 = UnkernelRootfsDownloader(transport: interruptedTransport)
+        do {
+            _ = try await downloader1.downloadImage(v1Image, apiBaseURL: apiBaseURL, apiKey: apiKey, destinationDir: dir) { _ in }
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {}
+
+        let partURL = dir.appendingPathComponent("alpine-cobalt.erofs.part")
+        let etagURL = UnkernelRootfsDownloader.partETagURL(forPartAt: partURL)
+        #expect(FileManager.default.fileExists(atPath: etagURL.path))
+        let savedETag = try String(contentsOf: etagURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(savedETag == "\"etag-v1\"")
+
+        // 2. Resume with matching ETag sends `If-Range: "etag-v1"` and receives 206;
+        //    here server has rotated to `"etag-v2"` so `If-Range` mismatches and server returns 200 full v2Payload.
+        let v2Image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(v2Payload.count),
+            sha256: v2Sha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+        let rotatedTransport = MockRootfsDownloadTransport(
+            assetPayload: v2Payload,
+            assetETag: "\"etag-v2\"",
+            chunkSize: 16_000
+        )
+        let downloader2 = UnkernelRootfsDownloader(transport: rotatedTransport)
+        let installed = try await downloader2.downloadImage(v2Image, apiBaseURL: apiBaseURL, apiKey: apiKey, destinationDir: dir) { _ in }
+
+        let resumeReq = try #require(rotatedTransport.recordedRequests.first)
+        #expect(resumeReq.value(forHTTPHeaderField: "Range") == "bytes=16000-")
+        #expect(resumeReq.value(forHTTPHeaderField: "If-Range") == "\"etag-v1\"")
+        #expect(try Data(contentsOf: installed) == v2Payload)
+        #expect(!FileManager.default.fileExists(atPath: etagURL.path))
+    }
+
+    @Test func precompletedPartSkipsDuplicateVerifyPassAndManifestUses304ETagCache() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data((0..<32_000).map { UInt8(($0 * 5) & 0xFF) })
+        let expectedSha = sha256Hex(payload)
+        let partURL = dir.appendingPathComponent("alpine-workbench.erofs.part")
+        try payload.write(to: partURL)
+
+        let image = UnkernelRemoteImage(
+            name: "alpine-workbench.erofs",
+            profile: .workbench,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-workbench.erofs"
+        )
+
+        let manifestJSON = """
+        {"version":"2026.12.5","images":[{"name":"alpine-workbench.erofs","profile":"workbench","bytes":\(payload.count),"sha256":"\(expectedSha)","url":"/unkernel/assets/alpine-workbench.erofs"}]}
+        """
+        let transport = MockRootfsDownloadTransport(
+            manifestData: Data(manifestJSON.utf8),
+            manifestETag: "\"manifest-v5\"",
+            assetPayload: payload
+        )
+        let downloader = UnkernelRootfsDownloader(transport: transport)
+
+        // 1. Pre-completed `.part` runs `.verifying` exactly ONCE and performs zero network requests
+        let verifyingCount = Mutex<Int>(0)
+        let installed = try await downloader.downloadImage(
+            image,
+            apiBaseURL: apiBaseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { state in
+            if state.phase == .verifying {
+                verifyingCount.withLock { $0 += 1 }
+            }
+        }
+        #expect(try Data(contentsOf: installed) == payload)
+        #expect(verifyingCount.withLock { $0 } == 1)
+        #expect(transport.recordedRequests.isEmpty)
+
+        // 2. Manifest fetch caches ETag and sends `If-None-Match` -> HTTP 304 returns cached manifest
+        let m1 = try await downloader.fetchManifest(apiBaseURL: apiBaseURL, apiKey: apiKey)
+        let m2 = try await downloader.fetchManifest(apiBaseURL: apiBaseURL, apiKey: apiKey)
+        #expect(m1 == m2)
+        #expect(m1.version == "2026.12.5")
+        let reqs = transport.recordedRequests
+        #expect(reqs.count == 2)
+        #expect(reqs[0].value(forHTTPHeaderField: "If-None-Match") == nil)
+        #expect(reqs[1].value(forHTTPHeaderField: "If-None-Match") == "\"manifest-v5\"")
+    }
+
+    @Test func realCFNetworkLoopbackHandlesBackpressureAboveFourMiB() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 5 MiB payload exercises `StreamTaskDelegate` high-water suspend (>= 4 MiB) and low-water resume (<= 1 MiB)
+        let totalCount = 5 * 1024 * 1024
+        var rawBytes = [UInt8](repeating: 0, count: totalCount)
+        for i in 0..<totalCount {
+            rawBytes[i] = UInt8((i &* 17 &+ 3) & 0xFF)
+        }
+        let payload = Data(rawBytes)
+        let expectedSha = sha256Hex(payload)
+
+        let server = try LoopbackRootfsTestServer(payload: payload)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let baseURL = try #require(URL(string: "http://127.0.0.1:\(port)"))
+        let image = UnkernelRemoteImage(
+            name: "alpine-cobalt.erofs",
+            profile: .full,
+            bytes: Int64(payload.count),
+            sha256: expectedSha,
+            url: "/unkernel/assets/alpine-cobalt.erofs"
+        )
+
+        let downloader = UnkernelRootfsDownloader()
+        let installed = try await downloader.downloadImage(
+            image,
+            apiBaseURL: baseURL,
+            apiKey: apiKey,
+            destinationDir: dir
+        ) { _ in }
+        #expect(try Data(contentsOf: installed) == payload)
+        #expect(UnkernelRootfsDownloader.readSidecarSHA256(forImageAt: installed) == expectedSha)
+    }
 }
 
 // MARK: - Real Loopback HTTP Server (CFNetwork End-to-End Test)
@@ -497,7 +649,9 @@ private final class LoopbackRootfsTestServer: @unchecked Sendable {
 private final class MockRootfsDownloadTransport: UnkernelDownloadTransport, Sendable {
     private let manifestData: Data
     private let manifestStatus: Int
+    private let manifestETag: String?
     private let assetPayload: Data
+    private let assetETag: String?
     private let chunkSize: Int
     private let throwAfterChunkIndex: Int?
     private let thrownError: (any Error)?
@@ -506,14 +660,18 @@ private final class MockRootfsDownloadTransport: UnkernelDownloadTransport, Send
     init(
         manifestData: Data = Data(),
         manifestStatus: Int = 200,
+        manifestETag: String? = nil,
         assetPayload: Data = Data(),
+        assetETag: String? = nil,
         chunkSize: Int = 4096,
         throwAfterChunkIndex: Int? = nil,
         thrownError: (any Error)? = nil
     ) {
         self.manifestData = manifestData
         self.manifestStatus = manifestStatus
+        self.manifestETag = manifestETag
         self.assetPayload = assetPayload
+        self.assetETag = assetETag
         self.chunkSize = max(1, chunkSize)
         self.throwAfterChunkIndex = throwAfterChunkIndex
         self.thrownError = thrownError
@@ -526,11 +684,26 @@ private final class MockRootfsDownloadTransport: UnkernelDownloadTransport, Send
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.withLock { $0.append(request) }
         let url = request.url ?? URL(string: "https://api.example.test/unkernel/manifest")!
+        if let manifestETag,
+           request.value(forHTTPHeaderField: "If-None-Match") == manifestETag
+        {
+            let http = HTTPURLResponse(
+                url: url,
+                statusCode: 304,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["ETag": manifestETag]
+            )!
+            return (Data(), http)
+        }
+        var headerFields = ["Content-Type": "application/json"]
+        if let manifestETag {
+            headerFields["ETag"] = manifestETag
+        }
         let http = HTTPURLResponse(
             url: url,
             statusCode: manifestStatus,
             httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "application/json"]
+            headerFields: headerFields
         )!
         return (manifestData, http)
     }
@@ -541,8 +714,19 @@ private final class MockRootfsDownloadTransport: UnkernelDownloadTransport, Send
         var startOffset = 0
         var status = 200
         var headers: [String: String] = ["content-type": "application/octet-stream"]
+        if let assetETag {
+            headers["etag"] = assetETag
+        }
 
-        if let range = request.value(forHTTPHeaderField: "Range"),
+        let ifRangeMatches: Bool
+        if let ifRange = request.value(forHTTPHeaderField: "If-Range"), let assetETag {
+            ifRangeMatches = (ifRange == assetETag)
+        } else {
+            ifRangeMatches = true
+        }
+
+        if ifRangeMatches,
+           let range = request.value(forHTTPHeaderField: "Range"),
            range.lowercased().hasPrefix("bytes=")
         {
             let spec = range.dropFirst(6)

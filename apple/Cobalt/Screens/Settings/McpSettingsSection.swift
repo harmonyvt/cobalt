@@ -330,7 +330,7 @@ struct UnkernelMcpBridgeSection: View {
                     model.settings.unkernelLocalMcpEnabled = enabled
                     Analytics.event("unkernel_settings_changed", values: [
                         "setting": .string("local_mcp_enabled"),
-                        "value": .bool(enabled),
+                        "value_str": .string(enabled ? "true" : "false"),
                     ])
                     Task { await syncBridge() }
                 }
@@ -347,7 +347,7 @@ struct UnkernelMcpBridgeSection: View {
                         model.settings.unkernelLocalMcpAllowLan = allowLan
                         Analytics.event("unkernel_settings_changed", values: [
                             "setting": .string("local_mcp_allow_lan"),
-                            "value": .bool(allowLan),
+                            "value_str": .string(allowLan ? "true" : "false"),
                         ])
                         Task { await syncBridge() }
                     }
@@ -393,7 +393,7 @@ struct UnkernelMcpBridgeSection: View {
                     model.settings.unkernelRelayEnabled = enabled
                     Analytics.event("unkernel_settings_changed", values: [
                         "setting": .string("relay_enabled"),
-                        "value": .bool(enabled),
+                        "value_str": .string(enabled ? "true" : "false"),
                     ])
                     Task { await syncBridge() }
                 }
@@ -410,7 +410,7 @@ struct UnkernelMcpBridgeSection: View {
                         model.settings.unkernelRelayAllowRemoteBox = allow
                         Analytics.event("unkernel_settings_changed", values: [
                             "setting": .string("relay_allow_remote_box"),
-                            "value": .bool(allow),
+                            "value_str": .string(allow ? "true" : "false"),
                         ])
                         Task { await syncBridge() }
                     }

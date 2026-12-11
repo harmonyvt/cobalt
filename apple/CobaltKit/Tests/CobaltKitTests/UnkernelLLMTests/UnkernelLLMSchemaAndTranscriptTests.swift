@@ -420,7 +420,7 @@ struct UnkernelLLMSchemaAndTranscriptTests {
         )
         #expect(
             FoundationModelsChannelEventDecoder.decode(usageEv)
-                == .usage(inputTokens: 120, outputTokens: 45)
+                == .usage(inputTokens: 120, cachedInputTokens: 10, outputTokens: 45)
         )
 
         let reasoningEv = LanguageModelExecutorGenerationChannel.Event.reasoning(
@@ -431,6 +431,206 @@ struct UnkernelLLMSchemaAndTranscriptTests {
             FoundationModelsChannelEventDecoder.decode(reasoningEv)
                 == .reasoningAppendText(entryID: "e3", segmentID: "r1", text: "checking files")
         )
+    }
+
+    @Test func activeTurn13ToolLoopTrimsEarlierStepsWithoutOrphansAndPreservesCoreToolsAndNewestStep() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let toolDefs = try OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: Self.fxTools)
+        var messages: [OpenAIMessage] = [
+            .system("You are fx running inside Cobalt Linux. Use tools to inspect and edit files cleanly."),
+            .user("Inspect all 13 modules and fix the failing test in module 13."),
+        ]
+
+        // Simulate Turn 1 with 13 sequential tool steps inside the active turn (no intervening user messages).
+        for step in 1...13 {
+            let callID = "call_turn1_\(step)"
+            let toolName = step % 2 == 0 ? "read" : "shell"
+            messages.append(
+                .assistant(
+                    step % 3 == 0 ? "Checking step \(step)..." : nil,
+                    toolCalls: [
+                        OpenAIToolCall(
+                            id: callID,
+                            type: "function",
+                            function: OpenAIFunctionCall(name: toolName, arguments: "{\"step\":\(step)}")
+                        ),
+                    ]
+                )
+            )
+            let outputPayload = "STEP_\(step)_MARKER " + String(repeating: "module \(step) diagnostic output line 0123456789\n", count: 40)
+            messages.append(.tool(callId: callID, name: toolName, content: outputPayload))
+        }
+
+        let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: toolDefs,
+            rawTools: nil,
+            contextSize: 8192,
+            reserveResponseTokens: 2048
+        )
+
+        #expect(built.trimmedEntryCount > 0)
+        #expect(built.estimatedInputTokens <= 6144)
+
+        // Core tools must survive when active-turn history trimming fits the budget
+        let keptToolNames = Set(built.toolDefinitions.map(\.name))
+        #expect(keptToolNames.contains("shell"))
+        #expect(keptToolNames.contains("read"))
+
+        // Verify structure: leading instructions, preserved user prompt, preserved newest step (step 13),
+        // and ZERO orphaned toolCalls or toolOutput entries.
+        let entries = Array(built.transcript)
+        #expect(entries.count >= 4)
+
+        if case .instructions = entries[0] {
+            // OK
+        } else {
+            Issue.record("Expected leading .instructions to survive")
+        }
+
+        let promptIndex = entries.firstIndex {
+            if case let .prompt(p) = $0 {
+                return p.description.contains("Inspect all 13 modules")
+            }
+            return false
+        }
+        #expect(promptIndex == 1)
+
+        // Newest step (step 13) must survive at the tail
+        var sawNewestToolOutput = false
+        if case let .toolOutput(lastOutput) = entries.last {
+            sawNewestToolOutput = lastOutput.description.contains("STEP_13_MARKER")
+        }
+        #expect(sawNewestToolOutput)
+
+        // Validate pairing invariant: every .toolCalls is immediately followed by at least one .toolOutput,
+        // and every .toolOutput is preceded by .toolCalls or .toolOutput (zero orphans).
+        var expectedToolCallIDs: Set<String> = []
+        var openToolGroup = false
+        for (idx, entry) in entries.enumerated() {
+            switch entry {
+            case let .toolCalls(calls):
+                #expect(!openToolGroup || expectedToolCallIDs.isEmpty)
+                openToolGroup = true
+                expectedToolCallIDs = Set(calls.map(\.id))
+                // Must have a following .toolOutput
+                #expect(idx + 1 < entries.count)
+                if idx + 1 < entries.count {
+                    if case .toolOutput = entries[idx + 1] {
+                        // OK
+                    } else {
+                        Issue.record("Orphaned .toolCalls at index \(idx) not followed by .toolOutput")
+                    }
+                }
+            case let .toolOutput(out):
+                #expect(openToolGroup, "Orphaned .toolOutput at index \(idx) without preceding .toolCalls")
+                expectedToolCallIDs.remove(out.id)
+            default:
+                #expect(expectedToolCallIDs.isEmpty, "Unmatched .toolCalls IDs before entry at index \(idx)")
+                openToolGroup = false
+            }
+        }
+        #expect(expectedToolCallIDs.isEmpty)
+    }
+
+    @Test func oversizedNewestToolOutputUsesHeadTailTruncationBeforeSheddingTools() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let toolDefs = try OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: Self.fxTools)
+        let headMarker = "HEAD_BEGIN_MARKER_" + String(repeating: "A", count: 1000)
+        let middleBulk = String(repeating: "MIDDLE_NOISE_1234567890_", count: 500)
+        let tailMarker = String(repeating: "Z", count: 380) + "_TAIL_END_MARKER"
+        let hugeNewestOutput = headMarker + middleBulk + tailMarker
+
+        let messages: [OpenAIMessage] = [
+            .system("Concise system prompt."),
+            .user("Read the giant log file."),
+            .assistant(nil, toolCalls: [
+                OpenAIToolCall(
+                    id: "call_big_1",
+                    type: "function",
+                    function: OpenAIFunctionCall(name: "read", arguments: "{\"path\":\"/mnt/io/big.log\"}")
+                ),
+            ]),
+            .tool(callId: "call_big_1", name: "read", content: hugeNewestOutput),
+        ]
+
+        let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: toolDefs,
+            rawTools: nil,
+            contextSize: 4096,
+            reserveResponseTokens: 1024
+        )
+
+        #expect(built.trimmedEntryCount > 0)
+        #expect(built.estimatedInputTokens <= 3072)
+        // Tools should NOT have been shed because Phase 2c head+tail truncation fit the budget
+        #expect(built.toolDefinitions.count == toolDefs.count)
+
+        let lastEntry = try #require(built.transcript.last)
+        guard case let .toolOutput(out) = lastEntry else {
+            Issue.record("Expected trailing .toolOutput to be preserved")
+            return
+        }
+        let text = out.description
+        #expect(text.contains("HEAD_BEGIN_MARKER_"))
+        #expect(text.contains("_TAIL_END_MARKER"))
+        #expect(text.contains("[... truncated "))
+    }
+
+    @Test func calibratedTokenCounterPerformsAtMostThreeExactCallsAcrossHeavyTrimming() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        actor CallCounter {
+            var count = 0
+            func record() -> Int {
+                count += 1
+                return count
+            }
+            func total() -> Int { count }
+        }
+        let counter = CallCounter()
+
+        let toolDefs = try OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: Self.fxTools)
+        var messages: [OpenAIMessage] = [
+            .system("You are fx inside Cobalt Linux."),
+            .user("Run multi-step diagnostics."),
+        ]
+        for step in 1...13 {
+            let callID = "call_cal_\(step)"
+            messages.append(
+                .assistant(nil, toolCalls: [
+                    OpenAIToolCall(
+                        id: callID,
+                        type: "function",
+                        function: OpenAIFunctionCall(name: "shell", arguments: "{\"command\":\"echo \(step)\"}")
+                    ),
+                ])
+            )
+            messages.append(.tool(callId: callID, name: "shell", content: String(repeating: "step \(step) line 0123456789\n", count: 45)))
+        }
+
+        // Simulate real tokenizer returning ~1.25x the deterministic heuristic
+        let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: toolDefs,
+            rawTools: nil,
+            contextSize: 8192,
+            reserveResponseTokens: 2048,
+            tokenCounter: { entries in
+                _ = await counter.record()
+                let est = OpenAITranscriptBuilder.estimateTokens(for: entries)
+                return Int(ceil(Double(est) * 1.25))
+            }
+        )
+
+        let totalCalls = await counter.total()
+        #expect(totalCalls >= 2)
+        #expect(totalCalls <= 3)
+        #expect(built.estimatedInputTokens <= 6144)
+        #expect(built.trimmedEntryCount > 0)
     }
 
     @Test func liveFoundationModelsBackendStatusCheck() async {

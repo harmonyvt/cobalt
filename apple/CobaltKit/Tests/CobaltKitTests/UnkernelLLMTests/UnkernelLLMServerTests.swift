@@ -12,6 +12,7 @@ struct UnkernelLLMServerTests {
         private var script: [OpenAIStreamEvent]
         private var scriptedError: Error?
         private(set) var lastRequest: OpenAIChatCompletionRequest?
+        private(set) var resetSessionCount = 0
 
         init(
             status: UnkernelAppleModelStatus = UnkernelAppleModelStatus(
@@ -37,6 +38,10 @@ struct UnkernelLLMServerTests {
 
         func status() async -> UnkernelAppleModelStatus {
             currentStatus
+        }
+
+        func resetSession() async {
+            resetSessionCount += 1
         }
 
         nonisolated func streamCompletion(_ request: OpenAIChatCompletionRequest) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
@@ -450,5 +455,198 @@ struct UnkernelLLMServerTests {
         let stopped = await server.currentStatus()
         #expect(stopped.running == false)
         #expect(stopped.port == 0)
+    }
+
+    @Test func serverStopResetsAppleBackendSession() async throws {
+        let backend = MockAppleBackend()
+        let server = UnkernelLLMServer(appleBackend: backend)
+        _ = try await server.start()
+        #expect(await backend.resetSessionCount == 0)
+
+        await server.stop()
+        #expect(await backend.resetSessionCount == 1)
+    }
+
+    @Test func timeoutErrorReturnsHTTP504AndMapsToLLMTimeoutCode() async throws {
+        let timeoutErr = UnkernelLLMError.timeout("FoundationModels generation timed out after 60s")
+        #expect(timeoutErr.httpStatus == 504)
+        #expect(timeoutErr.openAIErrorEnvelope.error.code == "timeout")
+        #expect(UnkernelTelemetry.errorCode(timeoutErr) == "llm_timeout")
+
+        let backend = MockAppleBackend(error: timeoutErr)
+        let server = UnkernelLLMServer(appleBackend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        for isStreaming in [true, false] {
+            var req = URLRequest(url: try #require(URL(string: "http://127.0.0.1:\(port)/apple/v1/chat/completions")))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(
+                OpenAIChatCompletionRequest(
+                    model: "apple-on-device-advanced",
+                    messages: [.user("Hello")],
+                    stream: isStreaming
+                )
+            )
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let http = try #require(response as? HTTPURLResponse)
+            #expect(http.statusCode == 504)
+
+            let envelope = try JSONDecoder().decode(OpenAIErrorEnvelope.self, from: data)
+            #expect(envelope.error.code == "timeout")
+            #expect(envelope.error.message.contains("timed out"))
+        }
+    }
+
+    @Test func sequentialRequestsEmitDistinctUniqueFallbackToolCallIDs() async throws {
+        let backend = MockAppleBackend(script: [
+            .toolCallDelta(index: 0, id: nil, name: "shell", argumentsDelta: "{\"command\":\"pwd\"}"),
+            .finish(reason: "tool_calls"),
+        ])
+
+        let server = UnkernelLLMServer(appleBackend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        var emittedIDs: [String] = []
+        for _ in 0..<2 {
+            var req = URLRequest(url: try #require(URL(string: "http://127.0.0.1:\(port)/apple/v1/chat/completions")))
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(
+                OpenAIChatCompletionRequest(
+                    model: "apple-on-device-advanced",
+                    messages: [.user("Print working directory")],
+                    stream: false
+                )
+            )
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let http = try #require(response as? HTTPURLResponse)
+            #expect(http.statusCode == 200)
+            let decoded = try JSONDecoder().decode(OpenAIChatCompletionResponse.self, from: data)
+            let callID = try #require(decoded.choices.first?.message.toolCalls?.first?.id)
+            #expect(callID.hasPrefix("call_"))
+            #expect(callID.hasSuffix("_0"))
+            #expect(callID.count <= 40)
+            emittedIDs.append(callID)
+        }
+
+        #expect(emittedIDs.count == 2)
+        #expect(emittedIDs[0] != emittedIDs[1])
+    }
+
+    private actor SlowCancellableAppleBackend: UnkernelAppleModelBackend {
+        private(set) var streamTerminated = false
+
+        func status() async -> UnkernelAppleModelStatus {
+            UnkernelAppleModelStatus(
+                available: true,
+                reason: nil,
+                variantName: "AFM 3 Core Advanced",
+                contextSize: 8192,
+                supportsToolCalling: true,
+                supportsVision: true
+            )
+        }
+
+        private func markTerminated() {
+            streamTerminated = true
+        }
+
+        nonisolated func streamCompletion(_ request: OpenAIChatCompletionRequest) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+            AsyncThrowingStream { continuation in
+                let worker = Task {
+                    continuation.yield(.contentDelta("first token "))
+                    do {
+                        while !Task.isCancelled {
+                            try await Task.sleep(for: .milliseconds(50))
+                            continuation.yield(.contentDelta("chunk "))
+                        }
+                        continuation.finish(throwing: CancellationError())
+                    } catch {
+                        continuation.finish(throwing: CancellationError())
+                    }
+                }
+                continuation.onTermination = { [weak self] _ in
+                    worker.cancel()
+                    Task { await self?.markTerminated() }
+                }
+            }
+        }
+    }
+
+    @Test func clientDisconnectMidStreamCancelsBackendWithoutPollutingLastError() async throws {
+        let backend = SlowCancellableAppleBackend()
+        let server = UnkernelLLMServer(appleBackend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let bodyData = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(
+                model: "apple-on-device-advanced",
+                messages: [.user("Stream forever")],
+                stream: true
+            )
+        )
+        let rawRequest =
+            "POST /apple/v1/chat/completions HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: \(bodyData.count)\r\n\r\n"
+        var wireBytes = Data(rawRequest.utf8)
+        wireBytes.append(bodyData)
+
+        let queue = DispatchQueue(label: "com.capybaraharmony.cobalt.test.disconnect-client")
+        let nwPort = try #require(NWEndpoint.Port(rawValue: port))
+        let conn = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            final class ReadyGate: @unchecked Sendable {
+                let lock = NSLock()
+                var c: CheckedContinuation<Void, Error>?
+                init(_ c: CheckedContinuation<Void, Error>) { self.c = c }
+                func ok() { lock.lock(); let x = c; c = nil; lock.unlock(); x?.resume(returning: ()) }
+                func fail(_ e: Error) { lock.lock(); let x = c; c = nil; lock.unlock(); x?.resume(throwing: e) }
+            }
+            let gate = ReadyGate(cont)
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    gate.ok()
+                case let .failed(err):
+                    gate.fail(err)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+        }
+
+        // Send request and read the first SSE chunk, then abruptly cancel the client socket.
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: wireBytes, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume(returning: ()) }
+            })
+        }
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume(returning: data ?? Data()) }
+            }
+        }
+
+        conn.forceCancel()
+
+        // Wait up to 2s for the server to detect disconnect and cancel the backend stream
+        for _ in 0..<100 {
+            if await backend.streamTerminated { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(await backend.streamTerminated == true)
+        let status = await server.currentStatus()
+        #expect(status.lastError == nil)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 #if os(iOS)
 import os
 #endif
@@ -12,15 +13,70 @@ public actor UnkernelEngine {
     public static let maxConcurrentPTYs = 3
     /// Default idle auto-sleep window once no PTYs or active commands remain.
     public static let defaultIdleTimeout: Duration = .seconds(60)
+    /// Default background grace period before tearing down an active VM on backgrounding.
+    public static let defaultBackgroundGracePeriod: Duration = .seconds(8)
     /// Maximum number of recent activity events kept in memory for the Terminal activity tab.
     private static let maxActivityEvents = 200
     /// Maximum UTF-8 bytes captured per stdout/stderr tail in an activity event.
     private static let maxActivityTailBytes = 4096
 
+    private struct BootKey: Equatable, Sendable {
+        let profile: UnkernelProfile
+        let imageName: String
+        let allowLanEgress: Bool
+    }
+
+    private enum GuestLLMRelayState {
+        case idle
+        case starting(Task<Bool, Never>)
+        case ready
+    }
+
+    /// Extension-safe background grace gate using `ProcessInfo.performExpiringActivity`.
+    private final class BackgroundGraceGate: Sendable {
+        private let slot = Mutex<DispatchSemaphore?>(nil)
+
+        func begin(onExpire: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void) {
+            let semaphore = DispatchSemaphore(value: 0)
+            let started = slot.withLock { current -> Bool in
+                guard current == nil else { return false }
+                current = semaphore
+                return true
+            }
+            guard started else { return }
+            #if os(iOS)
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "unkernel background grace") { expired in
+                if expired {
+                    let cleanupDone = DispatchSemaphore(value: 0)
+                    onExpire {
+                        cleanupDone.signal()
+                    }
+                    // Give non-graceful teardown a bounded window to destroy WKWebView before releasing the assertion.
+                    _ = cleanupDone.wait(timeout: .now() + .milliseconds(1500))
+                    semaphore.signal()
+                } else {
+                    semaphore.wait()
+                }
+            }
+            #else
+            _ = onExpire
+            #endif
+        }
+
+        func end() {
+            let semaphore = slot.withLock { current -> DispatchSemaphore? in
+                defer { current = nil }
+                return current
+            }
+            semaphore?.signal()
+        }
+    }
+
     public let runtime: any UnkernelRuntime
     public let nineP: UnkernelNinePBridge
 
     private var idleTimeout: Duration?
+    private let backgroundGracePeriod: Duration
     private let now: @Sendable () -> Date
 
     private var snapshot: UnkernelSnapshot
@@ -49,6 +105,23 @@ public actor UnkernelEngine {
     private var activeImageName: String?
     private var extraImageSearchDirectories: [URL]
 
+    private var inFlightBoot: (id: UUID, key: BootKey, task: Task<UnkernelSnapshot, Error>)?
+    private var bootGeneration: UInt64 = 0
+    private var inFlightShutdownTask: Task<Void, Never>?
+    private var pendingShutdownNextState: UnkernelVMState?
+
+    private var cachedPositiveSupport: UnkernelSupportReport?
+
+    private var guestLLMRelayState: GuestLLMRelayState = .idle
+    private var guestLLMRelayWarmupTask: Task<Void, Never>?
+
+    private var lastLifecyclePhase: AppPhase = .launching
+    private var backgroundGraceTask: Task<Void, Never>?
+    private var backgroundGraceGate: BackgroundGraceGate?
+
+    private var localMCPAttachedCount = 0
+    private var relayMCPAttached = false
+
     private var lifecycleRegistered = false
     private var lifecycleAdapter: UnkernelLifecycleAdapter?
 
@@ -57,6 +130,7 @@ public actor UnkernelEngine {
         nineP: UnkernelNinePBridge,
         profile: UnkernelProfile = .full,
         idleTimeout: Duration = UnkernelEngine.defaultIdleTimeout,
+        backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod,
         imageSearchDirectories: [URL] = [],
         autoRegisterLifecycle: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() }
@@ -64,6 +138,7 @@ public actor UnkernelEngine {
         self.runtime = runtime
         self.nineP = nineP
         self.idleTimeout = idleTimeout
+        self.backgroundGracePeriod = backgroundGracePeriod
         self.extraImageSearchDirectories = imageSearchDirectories
         self.now = now
         self.snapshot = UnkernelSnapshot(
@@ -84,6 +159,13 @@ public actor UnkernelEngine {
 
     deinit {
         idleSleepTask?.cancel()
+        backgroundGraceTask?.cancel()
+        backgroundGraceGate?.end()
+        guestLLMRelayWarmupTask?.cancel()
+        if case let .starting(task) = guestLLMRelayState {
+            task.cancel()
+        }
+        inFlightBoot?.task.cancel()
         eventLoopTask?.cancel()
         for task in nonInteractiveTasks.values {
             task.cancel()
@@ -224,10 +306,15 @@ public actor UnkernelEngine {
 
     public func checkSupport() async throws -> UnkernelSupportReport {
         MainThreadGuard.assertOffMain()
+        if let cached = cachedPositiveSupport {
+            return cached
+        }
         startEventLoopIfNeeded()
         let report = try await runtime.checkSupport()
         snapshot.isSupported = report.supported
-        if !report.supported {
+        if report.supported {
+            cachedPositiveSupport = report
+        } else {
             snapshot.state = .unsupported
             snapshot.lastError = report.problems.joined(separator: "; ")
         }
@@ -248,7 +335,7 @@ public actor UnkernelEngine {
         imageName: String? = nil,
         allowLanEgress: Bool? = nil
     ) async throws -> UnkernelSnapshot {
-        try await bootImpl(
+        try await coalescedBoot(
             profile: profile,
             imageName: imageName,
             allowLanEgress: allowLanEgress,
@@ -256,15 +343,122 @@ public actor UnkernelEngine {
         )
     }
 
-    private func bootImpl(
+    private func coalescedBoot(
         profile: UnkernelProfile?,
         imageName: String?,
         allowLanEgress: Bool?,
         successStage: String
     ) async throws -> UnkernelSnapshot {
         MainThreadGuard.assertOffMain()
+        cancelBackgroundGrace()
+
+        if let shuttingDown = inFlightShutdownTask {
+            await shuttingDown.value
+        }
+
+        let chosenProfile = profile ?? snapshot.profile
+        let chosenAllowLan = allowLanEgress ?? self.allowLanEgress
+        let chosenImage: String
+        if let imageName {
+            chosenImage = imageName
+        } else if let profile, profile != snapshot.profile {
+            chosenImage = chosenProfile.defaultImageName
+        } else {
+            chosenImage = activeImageName ?? chosenProfile.defaultImageName
+        }
+        let key = BootKey(profile: chosenProfile, imageName: chosenImage, allowLanEgress: chosenAllowLan)
+
+        while let current = inFlightBoot {
+            if current.key == key {
+                return try await awaitWithoutCancelling(current.task)
+            }
+            _ = try? await awaitWithoutCancelling(current.task)
+        }
+
+        let expectedGen = bootGeneration
+        let bootID = UUID()
+        let task = Task<UnkernelSnapshot, Error> {
+            defer {
+                self.clearInFlightBoot(id: bootID)
+            }
+            return try await self.bootImpl(
+                profile: profile,
+                imageName: imageName,
+                allowLanEgress: allowLanEgress,
+                successStage: successStage,
+                expectedGeneration: expectedGen
+            )
+        }
+        inFlightBoot = (id: bootID, key: key, task: task)
+        return try await awaitWithoutCancelling(task)
+    }
+
+    private func clearInFlightBoot(id: UUID) {
+        if inFlightBoot?.id == id {
+            inFlightBoot = nil
+        }
+    }
+
+    private final class BootWaiterGate: @unchecked Sendable {
+        let lock = Mutex<(cont: CheckedContinuation<UnkernelSnapshot, Error>?, cancelled: Bool)>((nil, false))
+    }
+
+    private func awaitWithoutCancelling(_ task: Task<UnkernelSnapshot, Error>) async throws -> UnkernelSnapshot {
+        try Task.checkCancellation()
+        let gate = BootWaiterGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<UnkernelSnapshot, Error>) in
+                let alreadyCancelled = gate.lock.withLock { s -> Bool in
+                    if s.cancelled { return true }
+                    s.cont = cont
+                    return false
+                }
+                if alreadyCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                Task {
+                    do {
+                        let value = try await task.value
+                        gate.lock.withLock { s -> CheckedContinuation<UnkernelSnapshot, Error>? in
+                            let c = s.cont
+                            s.cont = nil
+                            return c
+                        }?.resume(returning: value)
+                    } catch {
+                        gate.lock.withLock { s -> CheckedContinuation<UnkernelSnapshot, Error>? in
+                            let c = s.cont
+                            s.cont = nil
+                            return c
+                        }?.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            let cont = gate.lock.withLock { s -> CheckedContinuation<UnkernelSnapshot, Error>? in
+                s.cancelled = true
+                let c = s.cont
+                s.cont = nil
+                return c
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func bootImpl(
+        profile: UnkernelProfile?,
+        imageName: String?,
+        allowLanEgress: Bool?,
+        successStage: String,
+        expectedGeneration: UInt64
+    ) async throws -> UnkernelSnapshot {
+        MainThreadGuard.assertOffMain()
         startEventLoopIfNeeded()
         await attachLoopbackPTYHandlerIfAvailable()
+
+        guard bootGeneration == expectedGeneration else {
+            throw UnkernelError.cancelled
+        }
 
         let chosenProfile = profile ?? snapshot.profile
         if let allowLanEgress {
@@ -284,13 +478,16 @@ public actor UnkernelEngine {
         activeImageName = chosenImage
 
         if snapshot.state.isReady, snapshot.profile == chosenProfile {
-            await ensureGuestLLMRelay()
+            scheduleGuestLLMRelayWarmup()
             return snapshot
         }
 
         // Verify the required `.erofs` rootfs image exists on disk BEFORE spawning WebKit or hitting a 404.
         if runtime.requiresInstalledRootfsImage {
             let available = await installedImageDetails()
+            guard bootGeneration == expectedGeneration else {
+                throw UnkernelError.cancelled
+            }
             if !available.contains(where: { $0.name == chosenImage }) {
                 let err = UnkernelError.imageNotInstalled(name: chosenImage)
                 snapshot.profile = chosenProfile
@@ -309,6 +506,7 @@ public actor UnkernelEngine {
             }
         }
 
+        let priorState = snapshot.state
         cancelIdleSleepTimer()
         snapshot.profile = chosenProfile
         snapshot.memoryCapMB = chosenProfile.defaultMemoryCapMB
@@ -318,6 +516,7 @@ public actor UnkernelEngine {
         publishSnapshot()
 
         if let server = runtime.loopbackServer {
+            await server.resetSessionTelemetryCounters()
             await server.setLLMProxyPort(llmProxyPort)
         }
 
@@ -332,11 +531,24 @@ public actor UnkernelEngine {
 
         do {
             let result = try await EngineClock.measure("unkernel.boot") {
-                let support = try await self.runtime.checkSupport()
+                let support: UnkernelSupportReport
+                if let cached = self.cachedPositiveSupport {
+                    support = cached
+                } else {
+                    let probed = try await self.runtime.checkSupport()
+                    if probed.supported {
+                        self.cachedPositiveSupport = probed
+                    }
+                    support = probed
+                }
                 guard support.supported else {
                     throw UnkernelError.unsupported(support.problems.joined(separator: "; "))
                 }
                 return try await self.runtime.boot(options)
+            }
+
+            guard bootGeneration == expectedGeneration else {
+                throw UnkernelError.cancelled
             }
 
             snapshot.isSupported = true
@@ -351,6 +563,9 @@ public actor UnkernelEngine {
             snapshot.lastError = nil
 
             if let liveStats = try? await runtime.stats() {
+                guard bootGeneration == expectedGeneration else {
+                    throw UnkernelError.cancelled
+                }
                 snapshot.jitStats = liveStats.jit
                 if liveStats.ramMB > 0 {
                     snapshot.ramMB = liveStats.ramMB
@@ -360,25 +575,39 @@ public actor UnkernelEngine {
                 }
             }
 
+            guard bootGeneration == expectedGeneration else {
+                throw UnkernelError.cancelled
+            }
+
             publishSnapshot()
-            let bootMs = result.bootMs > 0
-                ? Int(result.bootMs.rounded())
-                : UnkernelTelemetry.elapsedMs(since: bootStart)
-            UnkernelTelemetry.capture("unkernel_vm", [
+            let hostBootMs = UnkernelTelemetry.elapsedMs(since: bootStart)
+            var bootValues: [String: TelemetryValue] = [
                 "stage": .string(successStage),
                 "profile": .string(snapshot.profile.rawValue),
                 "memory_cap_mb": .int(snapshot.memoryCapMB),
                 "ram_mb": .int(snapshot.ramMB),
-                "boot_ms": .int(bootMs),
+                "boot_ms": .int(hostBootMs),
+                "cold": .bool(priorState == .cold),
+                "prior_state": .string(priorState.rawValue),
                 "ok": .bool(true),
                 "allow_lan_egress": .bool(self.allowLanEgress),
                 "active_ptys": .int(openPTYCount()),
                 "services_count": .int(activeServicesCount()),
-            ])
-            await ensureGuestLLMRelay()
+            ]
+            if result.bootMs > 0 {
+                bootValues["guest_boot_ms"] = .int(Int(result.bootMs.rounded()))
+            }
+            if let availMB = snapshot.jetsamLimitMB {
+                bootValues["os_available_mb"] = .int(availMB)
+            }
+            UnkernelTelemetry.capture("unkernel_vm", bootValues)
+            scheduleGuestLLMRelayWarmup()
             scheduleIdleSleepIfEligible()
             return snapshot
         } catch let error as UnkernelError {
+            guard bootGeneration == expectedGeneration else {
+                throw error
+            }
             let bootMs = UnkernelTelemetry.elapsedMs(since: bootStart)
             switch error {
             case .unsupported:
@@ -402,6 +631,9 @@ public actor UnkernelEngine {
             publishSnapshot()
             throw error
         } catch {
+            guard bootGeneration == expectedGeneration else {
+                throw error
+            }
             let bootMs = UnkernelTelemetry.elapsedMs(since: bootStart)
             snapshot.state = .crashed
             snapshot.lastError = error.localizedDescription
@@ -434,8 +666,8 @@ public actor UnkernelEngine {
     @discardableResult
     public func restart(profile: UnkernelProfile? = nil) async throws -> UnkernelSnapshot {
         MainThreadGuard.assertOffMain()
-        await shutdown(nextState: .cold, reason: .restart)
-        return try await bootImpl(
+        await shutdown(nextState: .cold, reason: .restart, graceful: true)
+        return try await coalescedBoot(
             profile: profile,
             imageName: nil,
             allowLanEgress: nil,
@@ -446,35 +678,81 @@ public actor UnkernelEngine {
     /// Shuts down the VM cleanly, reclaims RAM, and preserves `/mnt/io` on disk.
     public func shutdown() async {
         MainThreadGuard.assertOffMain()
-        await shutdown(nextState: .cold, reason: .shutdown)
+        await shutdown(nextState: .cold, reason: .shutdown, graceful: true)
+    }
+
+    private func shutdownStatePriority(_ state: UnkernelVMState) -> Int {
+        switch state {
+        case .throttled: 3
+        case .suspended: 2
+        case .cold: 1
+        default: 0
+        }
     }
 
     private func shutdown(
         nextState: UnkernelVMState,
-        reason: ShutdownTelemetryReason = .shutdown
+        reason: ShutdownTelemetryReason = .shutdown,
+        graceful: Bool = true
     ) async {
+        cancelBackgroundGrace()
+
+        if let existing = inFlightShutdownTask {
+            if let pending = pendingShutdownNextState {
+                if shutdownStatePriority(nextState) > shutdownStatePriority(pending) {
+                    pendingShutdownNextState = nextState
+                }
+            } else {
+                pendingShutdownNextState = nextState
+            }
+            await existing.value
+            return
+        }
+
+        let wasActive = snapshot.state.isReady || snapshot.state == .booting
+        if !wasActive {
+            if snapshot.isSupported {
+                if nextState == .throttled || (nextState == .cold && (snapshot.state == .suspended || snapshot.state == .crashed)) {
+                    snapshot.state = nextState
+                    publishSnapshot()
+                }
+            } else if snapshot.state != .unsupported {
+                snapshot.state = .unsupported
+                publishSnapshot()
+            }
+            return
+        }
+
+        bootGeneration &+= 1
+        inFlightBoot?.task.cancel()
+        inFlightBoot = nil
+        cancelIdleSleepTimer()
+        resetGuestLLMRelayState()
+        abortNonInteractiveWork()
+
         let priorRamMB = snapshot.ramMB
         let priorPTYs = openPTYCount()
         let priorServices = activeServicesCount()
-
-        cancelIdleSleepTimer()
-        abortNonInteractiveWork()
-
-        if let server = runtime.loopbackServer {
-            for sessionId in ptyBuffers.keys {
-                await server.unregisterPTYBuffer(sessionId: sessionId)
-            }
+        let closeReason: String
+        switch reason {
+        case .shutdown, .restart:
+            closeReason = "vm_shutdown"
+        case .idleSleep:
+            closeReason = "vm_idle_sleep"
+        case .backgroundSleep:
+            closeReason = "vm_background_sleep"
         }
-        ptyBuffers.removeAll()
+
+        let remainingPTYs = snapshot.activePTYs
+        let remainingOpenedAt = ptyOpenedAt
         ptyOpenedAt.removeAll()
+        let ptySessionIDs = Array(ptyBuffers.keys)
+        ptyBuffers.removeAll()
+
         let dyingACP = activeACPSessions
         activeACPSessions.removeAll()
-        for sessionId in dyingACP {
-            publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
-        }
 
-        await runtime.shutdown()
-
+        pendingShutdownNextState = nextState
         snapshot.state = snapshot.isSupported ? nextState : .unsupported
         snapshot.ramMB = 0
         snapshot.jitStats = .empty
@@ -483,25 +761,104 @@ public actor UnkernelEngine {
         snapshot.loopbackPort = nil
         publishSnapshot()
 
+        for (sessionId, openedAt) in remainingOpenedAt {
+            let caller = remainingPTYs.first(where: { $0.id == sessionId })?.origin ?? .user
+            emitPTYClosed(
+                sessionId: sessionId,
+                caller: caller,
+                openedAt: openedAt,
+                exitCode: nil,
+                closeReason: closeReason
+            )
+        }
+        for sessionId in dyingACP {
+            publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
+        }
+
+        let task = Task<Void, Never> {
+            await self.performShutdownTeardown(
+                ptySessionIDs: ptySessionIDs,
+                priorRamMB: priorRamMB,
+                priorPTYs: priorPTYs,
+                priorServices: priorServices,
+                reason: reason,
+                graceful: graceful
+            )
+        }
+        inFlightShutdownTask = task
+        await task.value
+        if inFlightShutdownTask == task {
+            inFlightShutdownTask = nil
+        }
+        if let finalTarget = pendingShutdownNextState {
+            pendingShutdownNextState = nil
+            let resolved = snapshot.isSupported ? finalTarget : .unsupported
+            if !snapshot.state.isReady && snapshot.state != .booting && snapshot.state != resolved {
+                snapshot.state = resolved
+                publishSnapshot()
+            }
+        }
+    }
+
+    private func performShutdownTeardown(
+        ptySessionIDs: [String],
+        priorRamMB: Int,
+        priorPTYs: Int,
+        priorServices: Int,
+        reason: ShutdownTelemetryReason,
+        graceful: Bool
+    ) async {
+        var wispMetrics: UnkernelWispMetrics?
+        var ninePErrors: Int?
+        if let server = runtime.loopbackServer {
+            for sessionId in ptySessionIDs {
+                await server.unregisterPTYBuffer(sessionId: sessionId)
+            }
+            wispMetrics = await server.latestWispMetrics()
+            ninePErrors = await server.unexpectedNinePErrorCount()
+        }
+
+        await runtime.shutdown(graceful: graceful)
+
+        func attachTeardownFields(_ values: inout [String: TelemetryValue]) {
+            if let availMB = Self.currentJetsamLimitMB() {
+                values["os_available_mb"] = .int(availMB)
+            }
+            if let wisp = wispMetrics {
+                values["wisp_conns"] = .int(wisp.totalConnections)
+                values["wisp_blocked"] = .int(wisp.blockedConnections)
+                values["wisp_failed"] = .int(wisp.failedConnections)
+                values["wisp_tx_bytes"] = .bytes(wisp.bytesSentToRemote)
+                values["wisp_rx_bytes"] = .bytes(wisp.bytesReceivedFromRemote)
+            }
+            if let ninePErrors {
+                values["ninep_errors"] = .int(ninePErrors)
+            }
+        }
+
         switch reason {
         case .shutdown:
-            UnkernelTelemetry.capture("unkernel_vm", [
+            var values: [String: TelemetryValue] = [
                 "stage": .string("shutdown"),
                 "profile": .string(snapshot.profile.rawValue),
                 "memory_cap_mb": .int(snapshot.memoryCapMB),
                 "ram_mb": .int(priorRamMB),
                 "active_ptys": .int(priorPTYs),
                 "services_count": .int(priorServices),
-            ])
+            ]
+            attachTeardownFields(&values)
+            UnkernelTelemetry.capture("unkernel_vm", values)
         case .idleSleep:
-            UnkernelTelemetry.capture("unkernel_vm", [
+            var values: [String: TelemetryValue] = [
                 "stage": .string("idle_sleep"),
                 "profile": .string(snapshot.profile.rawValue),
                 "memory_cap_mb": .int(snapshot.memoryCapMB),
                 "ram_mb": .int(priorRamMB),
                 "active_ptys": .int(priorPTYs),
                 "services_count": .int(priorServices),
-            ])
+            ]
+            attachTeardownFields(&values)
+            UnkernelTelemetry.capture("unkernel_vm", values)
         case let .backgroundSleep(errorCode):
             var values: [String: TelemetryValue] = [
                 "stage": .string("background_sleep"),
@@ -514,6 +871,7 @@ public actor UnkernelEngine {
             if let errorCode {
                 values["error_code"] = .string(errorCode)
             }
+            attachTeardownFields(&values)
             UnkernelTelemetry.capture("unkernel_vm", values)
         case .restart:
             break
@@ -595,9 +953,42 @@ public actor UnkernelEngine {
                 stderrTail: Self.tail(result.stderr),
                 running: false
             ))
+            if result.timedOut {
+                Telemetry.log(.warn, .app, "unkernel exec failed", data: [
+                    "caller": .string(caller.rawValue),
+                    "tool": .string(tool),
+                    "error_code": .string("timeout"),
+                    "ms": .int(elapsed),
+                ])
+                UnkernelTelemetry.capture("unkernel_vm", [
+                    "stage": .string("exec_failed"),
+                    "profile": .string(snapshot.profile.rawValue),
+                    "caller": .string(caller.rawValue),
+                    "tool": .string(tool),
+                    "error_code": .string("timeout"),
+                    "ms": .int(elapsed),
+                    "ok": .bool(false),
+                ])
+            }
             return result
         } catch {
             let elapsed = max(0, Int((now().timeIntervalSince(startedAt) * 1000).rounded()))
+            let errorCode = UnkernelTelemetry.errorCode(error)
+            Telemetry.log(.warn, .app, "unkernel exec failed", data: [
+                "caller": .string(caller.rawValue),
+                "tool": .string(tool),
+                "error_code": .string(errorCode),
+                "ms": .int(elapsed),
+            ])
+            UnkernelTelemetry.capture("unkernel_vm", [
+                "stage": .string("exec_failed"),
+                "profile": .string(snapshot.profile.rawValue),
+                "caller": .string(caller.rawValue),
+                "tool": .string(tool),
+                "error_code": .string(errorCode),
+                "ms": .int(elapsed),
+                "ok": .bool(false),
+            ])
             upsertActivity(UnkernelActivityEvent(
                 id: eventID,
                 caller: caller,
@@ -642,6 +1033,7 @@ public actor UnkernelEngine {
             ? name!
             : "shell-\(snapshot.activePTYs.count + 1)"
 
+        let openStart = ContinuousClock.now
         let info = try await runtime.ptyOpen(
             name: displayName,
             shell: shell,
@@ -651,6 +1043,7 @@ public actor UnkernelEngine {
             env: env,
             origin: origin
         )
+        let openMs = UnkernelTelemetry.elapsedMs(since: openStart)
 
         let buffer = ptyBuffers[info.id] ?? UnkernelPTYBuffer()
         ptyBuffers[info.id] = buffer
@@ -666,6 +1059,8 @@ public actor UnkernelEngine {
         UnkernelTelemetry.capture("unkernel_pty", [
             "stage": .string("opened"),
             "caller": .string(origin.rawValue),
+            "pty_id": .string(info.id),
+            "open_ms": .int(openMs),
             "active_ptys": .int(openPTYCount()),
         ])
 
@@ -753,6 +1148,7 @@ public actor UnkernelEngine {
         guard let existing = snapshot.activePTYs.first(where: { $0.id == sessionId }) else {
             throw UnkernelError.ptyNotFound(sessionId)
         }
+        let openedAt = ptyOpenedAt.removeValue(forKey: sessionId)
         try? await runtime.ptyClose(sessionId: sessionId)
         snapshot.activePTYs.removeAll { $0.id == sessionId }
         ptyBuffers.removeValue(forKey: sessionId)
@@ -760,8 +1156,14 @@ public actor UnkernelEngine {
             await server.unregisterPTYBuffer(sessionId: sessionId)
         }
         publishSnapshot()
-        if let openedAt = ptyOpenedAt.removeValue(forKey: sessionId) {
-            emitPTYClosed(caller: existing.origin, openedAt: openedAt, exitCode: existing.exitCode)
+        if let openedAt {
+            emitPTYClosed(
+                sessionId: sessionId,
+                caller: existing.origin,
+                openedAt: openedAt,
+                exitCode: existing.exitCode,
+                closeReason: "user_close"
+            )
         }
         scheduleIdleSleepIfEligible()
     }
@@ -871,7 +1273,9 @@ public actor UnkernelEngine {
         if let server = runtime.loopbackServer {
             await server.setLLMProxyPort(normalized)
         }
-        if normalized != nil, snapshot.state.isReady {
+        if normalized == nil {
+            resetGuestLLMRelayState()
+        } else if snapshot.state.isReady {
             await ensureGuestLLMRelay()
         }
     }
@@ -881,21 +1285,137 @@ public actor UnkernelEngine {
         llmProxyPort
     }
 
-    /// Best-effort, idempotent guest relay starter (`127.0.0.1:11435` → `cobalt-llm.internal:80`).
+    private func resetGuestLLMRelayState() {
+        guestLLMRelayWarmupTask?.cancel()
+        guestLLMRelayWarmupTask = nil
+        if case let .starting(task) = guestLLMRelayState {
+            task.cancel()
+        }
+        guestLLMRelayState = .idle
+    }
+
+    private func scheduleGuestLLMRelayWarmup() {
+        guard let port = llmProxyPort, port > 0, snapshot.state.isReady else { return }
+        switch guestLLMRelayState {
+        case .ready, .starting:
+            return
+        case .idle:
+            break
+        }
+        guestLLMRelayWarmupTask?.cancel()
+        let expectedGen = bootGeneration
+        guestLLMRelayWarmupTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            await self?.runWarmupRelayIfCurrent(generation: expectedGen)
+        }
+    }
+
+    private func runWarmupRelayIfCurrent(generation expectedGen: UInt64) async {
+        guestLLMRelayWarmupTask = nil
+        guard bootGeneration == expectedGen, snapshot.state.isReady else { return }
+        await ensureGuestLLMRelay()
+    }
+
+    /// Coalesced, idempotent guest relay starter (`127.0.0.1:11435` → `cobalt-llm.internal:80`).
     /// `fx` v0.0.20 strictly requires plain-HTTP provider `base_url` hosts to be `localhost`, `127.0.0.1`,
     /// or `[::1]`. Runs a minimal `python3 -S` `socket`+`select` forwarder (~9 MB RSS, ~250 ms startup,
     /// zero `asyncio` import overhead) and waits until the listening socket is bound before returning.
     public func ensureGuestLLMRelay() async {
         MainThreadGuard.assertOffMain()
+        guestLLMRelayWarmupTask?.cancel()
+        guestLLMRelayWarmupTask = nil
         guard let port = llmProxyPort, port > 0, snapshot.state.isReady else {
             return
         }
-        _ = try? await runtime.exec(
-            command: Self.guestLLMRelayBootstrapCommand,
-            cwd: "/tmp",
-            env: nil,
-            timeoutMs: 8_000
-        )
+        switch guestLLMRelayState {
+        case .ready:
+            return
+        case let .starting(existing):
+            _ = await existing.value
+            return
+        case .idle:
+            break
+        }
+
+        let expectedGen = bootGeneration
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            return await self.startGuestLLMRelayImpl(generation: expectedGen)
+        }
+        guestLLMRelayState = .starting(task)
+        _ = await task.value
+    }
+
+    private func startGuestLLMRelayImpl(generation expectedGen: UInt64) async -> Bool {
+        let startedAt = ContinuousClock.now
+        do {
+            let result = try await runtime.exec(
+                command: Self.guestLLMRelayBootstrapCommand,
+                cwd: "/tmp",
+                env: nil,
+                timeoutMs: 8_000
+            )
+            guard bootGeneration == expectedGen, snapshot.state.isReady else {
+                return false
+            }
+            if result.exitCode == 0, !result.timedOut {
+                guestLLMRelayState = .ready
+                return true
+            }
+            guestLLMRelayState = .idle
+            let elapsedMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+            let errorCode: String
+            if result.timedOut {
+                errorCode = "relay_exec_timeout"
+            } else {
+                let token = result.stderr
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: { $0.isWhitespace || $0 == ":" })
+                    .first
+                    .map(String.init) ?? ""
+                switch token {
+                case "python3_missing", "relay_exited", "relay_timeout":
+                    errorCode = token
+                default:
+                    errorCode = "relay_exit_\(result.exitCode)"
+                }
+            }
+            Telemetry.log(.warn, .app, "unkernel llm relay failed", data: [
+                "error_code": .string(errorCode),
+                "exit_code": .int(Int(result.exitCode)),
+                "ms": .int(elapsedMs),
+            ])
+            UnkernelTelemetry.capture("unkernel_vm", [
+                "stage": .string("llm_relay_failed"),
+                "profile": .string(snapshot.profile.rawValue),
+                "ok": .bool(false),
+                "error_code": .string(errorCode),
+                "exit_code": .int(Int(result.exitCode)),
+                "ms": .int(elapsedMs),
+            ])
+            return false
+        } catch {
+            guard bootGeneration == expectedGen else { return false }
+            guestLLMRelayState = .idle
+            let elapsedMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+            let errorCode = UnkernelTelemetry.errorCode(error)
+            Telemetry.log(.warn, .app, "unkernel llm relay failed", data: [
+                "error_code": .string(errorCode),
+                "ms": .int(elapsedMs),
+            ])
+            UnkernelTelemetry.capture("unkernel_vm", [
+                "stage": .string("llm_relay_failed"),
+                "profile": .string(snapshot.profile.rawValue),
+                "ok": .bool(false),
+                "error_code": .string(errorCode),
+                "ms": .int(elapsedMs),
+            ])
+            return false
+        }
     }
 
     /// Writes/merges `/mnt/io/.fx/settings.json` strictly off-main, preserving existing cloud API keys and providers.
@@ -918,10 +1438,10 @@ public actor UnkernelEngine {
 
     private static let guestLLMRelayBootstrapCommand = """
     if [ -f /tmp/cobalt-llm-relay.pid ] && [ -f /tmp/cobalt-llm-relay.ready ] && kill -0 "$(cat /tmp/cobalt-llm-relay.pid 2>/dev/null)" 2>/dev/null; then exit 0; fi
-    command -v python3 >/dev/null 2>&1 || exit 0
+    if ! command -v python3 >/dev/null 2>&1; then echo python3_missing >&2; exit 1; fi
     rm -f /tmp/cobalt-llm-relay.ready
     cat <<'PY' >/tmp/cobalt-llm-relay.py
-    import os, select, signal, socket, sys
+    import errno, os, select, signal, socket, struct, sys, time
 
     LISTEN_HOST = "127.0.0.1"
     LISTEN_PORT = 11435
@@ -929,6 +1449,7 @@ public actor UnkernelEngine {
     TARGET_PORT = 80
     PID_FILE = "/tmp/cobalt-llm-relay.pid"
     READY_FILE = "/tmp/cobalt-llm-relay.ready"
+    CONNECT_TIMEOUT = 10.0
 
     def main():
         if hasattr(signal, "SIGHUP"):
@@ -947,12 +1468,45 @@ public actor UnkernelEngine {
         bufs = {}
         eof_in = set()
         shut_out = set()
+        clients = set()
+        connecting = {}
+        connecting_clients = {}
+        pending_out = {}
+        cached_addr = None
 
-        def close_pair(s):
+        def resolve_target():
+            nonlocal cached_addr
+            if cached_addr is not None:
+                return cached_addr
+            infos = socket.getaddrinfo(TARGET_HOST, TARGET_PORT, socket.AF_INET, socket.SOCK_STREAM)
+            if not infos:
+                infos = socket.getaddrinfo(TARGET_HOST, TARGET_PORT, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            af, socktype, proto, _, sa = infos[0]
+            cached_addr = (af, socktype, proto, sa)
+            return cached_addr
+
+        def abort_connecting(u_sock):
+            entry = connecting.pop(u_sock, None)
+            pending_out.pop(u_sock, None)
+            try:
+                u_sock.close()
+            except Exception:
+                pass
+            if entry is not None:
+                c_sock, _ = entry
+                connecting_clients.pop(c_sock, None)
+                clients.discard(c_sock)
+                try:
+                    c_sock.close()
+                except Exception:
+                    pass
+
+        def close_pair(s, abort_peer=False):
             p = peers.pop(s, None)
             bufs.pop(s, None)
             eof_in.discard(s)
             shut_out.discard(s)
+            clients.discard(s)
             try:
                 s.close()
             except Exception:
@@ -962,6 +1516,12 @@ public actor UnkernelEngine {
                 bufs.pop(p, None)
                 eof_in.discard(p)
                 shut_out.discard(p)
+                clients.discard(p)
+                if abort_peer:
+                    try:
+                        p.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    except Exception:
+                        pass
                 try:
                     p.close()
                 except Exception:
@@ -982,55 +1542,125 @@ public actor UnkernelEngine {
                     close_pair(dst)
 
         while True:
-            rlist = [srv] + [s for s in peers if s not in eof_in]
-            wlist = [s for s, b in bufs.items() if b and s in peers]
+            rlist = [srv] + [s for s in peers if s not in eof_in] + list(connecting_clients.keys())
+            wlist = [s for s, b in bufs.items() if b and s in peers] + list(connecting.keys())
+            timeout = 30.0
+            if connecting:
+                now = time.monotonic()
+                soonest = min(dl for _, dl in connecting.values())
+                timeout = max(0.05, min(1.0, soonest - now))
             try:
-                rs, ws, _ = select.select(rlist, wlist, [], 30.0)
+                rs, ws, _ = select.select(rlist, wlist, [], timeout)
             except Exception:
                 continue
             for s in rs:
                 if s is srv:
                     c = None
+                    u = None
                     try:
                         c, _ = srv.accept()
                         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        u = socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=10)
-                        u.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         c.setblocking(False)
+                        af, socktype, proto, sa = resolve_target()
+                        u = socket.socket(af, socktype, proto)
+                        u.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         u.setblocking(False)
-                        peers[c] = u
-                        peers[u] = c
-                        bufs[c] = bytearray()
-                        bufs[u] = bytearray()
+                        err = u.connect_ex(sa)
+                        if err == 0:
+                            clients.add(c)
+                            peers[c] = u
+                            peers[u] = c
+                            bufs[c] = bytearray()
+                            bufs[u] = bytearray()
+                        elif err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                            clients.add(c)
+                            connecting[u] = (c, time.monotonic() + CONNECT_TIMEOUT)
+                            connecting_clients[c] = u
+                            pending_out[u] = bytearray()
+                        else:
+                            cached_addr = None
+                            u.close()
+                            c.close()
                     except Exception:
+                        cached_addr = None
+                        if u is not None:
+                            try:
+                                u.close()
+                            except Exception:
+                                pass
                         if c is not None:
+                            clients.discard(c)
                             try:
                                 c.close()
                             except Exception:
                                 pass
-                elif s in peers:
+                elif s in connecting_clients:
+                    u = connecting_clients.get(s)
+                    if u is None:
+                        continue
                     try:
                         data = s.recv(65536)
                     except BlockingIOError:
                         continue
                     except Exception:
-                        close_pair(s)
+                        abort_connecting(u)
                         continue
+                    if not data:
+                        abort_connecting(u)
+                    else:
+                        pending_out[u].extend(data)
+                elif s in peers:
                     p = peers.get(s)
+                    try:
+                        data = s.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except Exception:
+                        close_pair(s, abort_peer=(s in clients and p is not None and p not in eof_in))
+                        continue
                     if p is None:
                         continue
                     if not data:
-                        eof_in.add(s)
-                        maybe_finish_half_close(p)
+                        if s in clients and p not in eof_in:
+                            close_pair(s, abort_peer=True)
+                        else:
+                            eof_in.add(s)
+                            maybe_finish_half_close(p)
                     else:
                         bufs[p].extend(data)
             for s in ws:
+                if s in connecting:
+                    c, _ = connecting.pop(s)
+                    connecting_clients.pop(c, None)
+                    queued = pending_out.pop(s, bytearray())
+                    try:
+                        so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    except Exception:
+                        so_err = errno.EIO
+                    if so_err != 0:
+                        cached_addr = None
+                        clients.discard(c)
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                    else:
+                        peers[c] = s
+                        peers[s] = c
+                        bufs[c] = bytearray()
+                        bufs[s] = queued
+                    continue
                 if s not in peers:
                     continue
                 b = bufs.get(s)
                 if not b:
                     maybe_finish_half_close(s)
                     continue
+                p = peers.get(s)
                 try:
                     n = s.send(b)
                     if n > 0:
@@ -1038,26 +1668,42 @@ public actor UnkernelEngine {
                 except BlockingIOError:
                     pass
                 except Exception:
-                    close_pair(s)
+                    close_pair(s, abort_peer=(s in clients and p is not None and p not in eof_in))
                     continue
                 maybe_finish_half_close(s)
+            if connecting:
+                now = time.monotonic()
+                expired = [u_sock for u_sock, (_, dl) in connecting.items() if now >= dl]
+                for u_sock in expired:
+                    cached_addr = None
+                    abort_connecting(u_sock)
 
     if __name__ == "__main__":
         try:
             main()
-        except Exception:
-            sys.exit(0)
+        except Exception as exc:
+            try:
+                sys.stderr.write(type(exc).__name__ + "\\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.exit(1)
     PY
-    python3 -S /tmp/cobalt-llm-relay.py </dev/null >/dev/null 2>&1 &
+    python3 -S /tmp/cobalt-llm-relay.py </dev/null >/dev/null 2>/tmp/cobalt-llm-relay.log &
     PID=$!
     echo "$PID" >/tmp/cobalt-llm-relay.pid
     i=0
     while [ "$i" -lt 40 ]; do
         [ -f /tmp/cobalt-llm-relay.ready ] && exit 0
-        kill -0 "$PID" 2>/dev/null || exit 0
+        if ! kill -0 "$PID" 2>/dev/null; then
+            echo relay_exited >&2
+            exit 1
+        fi
         i=$((i + 1))
         sleep 0.05
     done
+    echo relay_timeout >&2
+    exit 1
     """
 
     // MARK: - Guest HTTP & Services
@@ -1092,7 +1738,26 @@ public actor UnkernelEngine {
         }
     }
 
-    /// Ensures a named guest service (e.g. `.helper`, `.ytdlp`, `.ffmpeg`) is booted and ready.
+    private struct ManagedServiceSpec {
+        let port: UInt16
+        let healthPath: String
+        let acceptedStatuses: Set<Int>
+    }
+
+    private static func managedServiceSpec(for service: UnkernelService) -> ManagedServiceSpec? {
+        switch service.rawValue {
+        case "cobalt":
+            ManagedServiceSpec(port: 9000, healthPath: "/", acceptedStatuses: [200])
+        case "helper":
+            ManagedServiceSpec(port: 9100, healthPath: "/", acceptedStatuses: [200, 403])
+        case "ytdlp":
+            ManagedServiceSpec(port: 9300, healthPath: "/health", acceptedStatuses: [200])
+        default:
+            nil
+        }
+    }
+
+    /// Ensures a named guest service (e.g. `.cobalt`, `.helper`, `.ytdlp`, `.ffmpeg`) is booted and ready.
     @discardableResult
     public func ensureService(_ service: UnkernelService) async throws -> UnkernelServiceStatus {
         MainThreadGuard.assertOffMain()
@@ -1114,74 +1779,151 @@ public actor UnkernelEngine {
             }
         }
 
-        // Probe or start via guest command when not yet marked running.
         let serviceStart = ContinuousClock.now
-        let probeCmd: String
-        switch service {
-        case .helper:
-            probeCmd = "pgrep -f unkernel-helper >/dev/null 2>&1 || (/usr/local/bin/unkernel-helper &)"
-        case .ytdlp:
-            probeCmd = "command -v yt-dlp"
-        case .ffmpeg:
-            probeCmd = "command -v ffmpeg"
-        case .python:
-            probeCmd = "command -v python3"
-        case .node:
-            probeCmd = "command -v node"
-        default:
-            probeCmd = "command -v \(service.rawValue)"
+        func emitServiceResult(ok: Bool, error: (any Error)? = nil) {
+            var values: [String: TelemetryValue] = [
+                "stage": .string("service_started"),
+                "service": .string(service.rawValue),
+                "ok": .bool(ok),
+                "ms": .int(UnkernelTelemetry.elapsedMs(since: serviceStart)),
+            ]
+            if let error {
+                values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
+            }
+            UnkernelTelemetry.capture("unkernel_pty", values)
         }
+
         do {
+            if let spec = Self.managedServiceSpec(for: service) {
+                let hasSvc = try await exec(
+                    "[ -x /usr/local/bin/cobalt-svc ]",
+                    timeoutMs: 5_000,
+                    caller: .helper,
+                    tool: "ensure_service"
+                )
+                guard hasSvc.exitCode == 0 else {
+                    let err = UnkernelError.rpcError(
+                        code: "SERVICE_UNAVAILABLE",
+                        message: "Service '\(service.rawValue)' requires full cobalt profile"
+                    )
+                    emitServiceResult(ok: false, error: err)
+                    throw err
+                }
+
+                let startRes = try await exec(
+                    "/usr/local/bin/cobalt-svc start \(service.rawValue)",
+                    timeoutMs: 25_000,
+                    caller: .helper,
+                    tool: "ensure_service"
+                )
+                guard startRes.exitCode == 0 else {
+                    let detail = startRes.stderr.isEmpty ? startRes.stdout : startRes.stderr
+                    let err = UnkernelError.rpcError(
+                        code: "SERVICE_UNAVAILABLE",
+                        message: "Failed to start service '\(service.rawValue)': \(detail)"
+                    )
+                    emitServiceResult(ok: false, error: err)
+                    throw err
+                }
+
+                let deadline = ContinuousClock.now + .seconds(15)
+                var ready = false
+                while true {
+                    try Task.checkCancellation()
+                    if let resp = try? await runtime.guestFetch(
+                        port: spec.port,
+                        method: "GET",
+                        path: spec.healthPath,
+                        headers: [:],
+                        body: nil,
+                        timeoutMs: 2_000
+                    ), spec.acceptedStatuses.contains(resp.status) {
+                        ready = true
+                        break
+                    }
+
+                    let statusRes = try await exec(
+                        "/usr/local/bin/cobalt-svc status \(service.rawValue)",
+                        timeoutMs: 5_000,
+                        caller: .helper,
+                        tool: "ensure_service"
+                    )
+                    if statusRes.exitCode != 0 {
+                        let detail = statusRes.stderr.isEmpty ? statusRes.stdout : statusRes.stderr
+                        let err = UnkernelError.rpcError(
+                            code: "SERVICE_UNAVAILABLE",
+                            message: "Service '\(service.rawValue)' exited before becoming ready: \(detail)"
+                        )
+                        emitServiceResult(ok: false, error: err)
+                        throw err
+                    }
+
+                    if ContinuousClock.now >= deadline {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+
+                guard ready else {
+                    let err = UnkernelError.rpcError(
+                        code: "SERVICE_UNAVAILABLE",
+                        message: "Service '\(service.rawValue)' did not become ready on port \(spec.port)"
+                    )
+                    emitServiceResult(ok: false, error: err)
+                    throw err
+                }
+
+                if !snapshot.services.runningServices.contains(service.rawValue) {
+                    snapshot.services.runningServices.append(service.rawValue)
+                    snapshot.services.runningServices.sort()
+                }
+                snapshot.services.servicePorts[service.rawValue] = spec.port
+                if service == .helper {
+                    snapshot.services.helperReady = true
+                    snapshot.services.helperPort = spec.port
+                }
+                publishSnapshot()
+                emitServiceResult(ok: true)
+                return snapshot.services
+            }
+
+            // Probe CLI tools via `command -v`.
+            let probeCmd: String
+            switch service {
+            case .ffmpeg:
+                probeCmd = "command -v ffmpeg"
+            case .python:
+                probeCmd = "command -v python3"
+            case .node:
+                probeCmd = "command -v node"
+            default:
+                probeCmd = "command -v \(service.rawValue)"
+            }
+
             let result = try await exec(probeCmd, caller: .helper, tool: "ensure_service")
             guard result.exitCode == 0 else {
                 let err = UnkernelError.rpcError(
                     code: "SERVICE_UNAVAILABLE",
                     message: "Service '\(service.rawValue)' unavailable: \(result.stderr.isEmpty ? result.stdout : result.stderr)"
                 )
-                UnkernelTelemetry.capture("unkernel_pty", [
-                    "stage": .string("service_started"),
-                    "service": .string(service.rawValue),
-                    "ok": .bool(false),
-                    "ms": .int(UnkernelTelemetry.elapsedMs(since: serviceStart)),
-                    "error_code": .string(UnkernelTelemetry.errorCode(err)),
-                ])
+                emitServiceResult(ok: false, error: err)
                 throw err
             }
             if !snapshot.services.runningServices.contains(service.rawValue) {
                 snapshot.services.runningServices.append(service.rawValue)
                 snapshot.services.runningServices.sort()
             }
-            if service == .helper {
-                snapshot.services.helperReady = true
-            }
             publishSnapshot()
-            UnkernelTelemetry.capture("unkernel_pty", [
-                "stage": .string("service_started"),
-                "service": .string(service.rawValue),
-                "ok": .bool(true),
-                "ms": .int(UnkernelTelemetry.elapsedMs(since: serviceStart)),
-            ])
+            emitServiceResult(ok: true)
             return snapshot.services
         } catch let err as UnkernelError {
             if case .rpcError(let code, _) = err, code == "SERVICE_UNAVAILABLE" {
                 throw err
             }
-            UnkernelTelemetry.capture("unkernel_pty", [
-                "stage": .string("service_started"),
-                "service": .string(service.rawValue),
-                "ok": .bool(false),
-                "ms": .int(UnkernelTelemetry.elapsedMs(since: serviceStart)),
-                "error_code": .string(UnkernelTelemetry.errorCode(err)),
-            ])
+            emitServiceResult(ok: false, error: err)
             throw err
         } catch {
-            UnkernelTelemetry.capture("unkernel_pty", [
-                "stage": .string("service_started"),
-                "service": .string(service.rawValue),
-                "ok": .bool(false),
-                "ms": .int(UnkernelTelemetry.elapsedMs(since: serviceStart)),
-                "error_code": .string(UnkernelTelemetry.errorCode(error)),
-            ])
+            emitServiceResult(ok: false, error: error)
             throw error
         }
     }
@@ -1459,15 +2201,29 @@ public actor UnkernelEngine {
         publishSnapshot()
         UnkernelTelemetry.capture("unkernel_mcp", [
             "event": .string("paused_changed"),
-            "transport": .string("local_http"),
+            "transport": .string("all"),
             "paused": .bool(paused),
         ])
     }
 
+    public func setLocalMCPAttachedCount(_ count: Int) {
+        localMCPAttachedCount = max(0, count)
+        recomputeMCPAttachedCount()
+    }
+
+    public func setRelayMCPAttached(_ attached: Bool) {
+        relayMCPAttached = attached
+        recomputeMCPAttachedCount()
+    }
+
     public func setMCPAttachedCount(_ count: Int) {
-        let clamped = max(0, count)
-        guard snapshot.mcpAttachedCount != clamped else { return }
-        snapshot.mcpAttachedCount = clamped
+        setLocalMCPAttachedCount(count)
+    }
+
+    private func recomputeMCPAttachedCount() {
+        let total = localMCPAttachedCount + (relayMCPAttached ? 1 : 0)
+        guard snapshot.mcpAttachedCount != total else { return }
+        snapshot.mcpAttachedCount = total
         publishSnapshot()
     }
 
@@ -1484,14 +2240,19 @@ public actor UnkernelEngine {
     // MARK: - AppLifecycle & Purgeable Handlers
 
     public func handleLifecycle(_ event: LifecycleEvent, snapshot lifecycleSnapshot: LifecycleSnapshot) async {
-        _ = lifecycleSnapshot
+        lastLifecyclePhase = lifecycleSnapshot.phase
         switch event {
-        case .memoryWarning:
-            await shutdown(nextState: .suspended, reason: .backgroundSleep("memory_warning"))
+        case .willEnterForeground, .becameActive, .unhidden:
+            cancelBackgroundGrace()
 
         case let .thermalChanged(state):
             if state == .critical {
-                await shutdown(nextState: .throttled, reason: .backgroundSleep("throttled"))
+                if snapshot.state.isReady || snapshot.state == .booting {
+                    await shutdown(nextState: .throttled, reason: .backgroundSleep("throttled"), graceful: false)
+                } else if snapshot.state != .throttled {
+                    snapshot.state = snapshot.isSupported ? .throttled : .unsupported
+                    publishSnapshot()
+                }
             } else if snapshot.state == .throttled {
                 snapshot.state = .cold
                 snapshot.lastError = nil
@@ -1499,7 +2260,7 @@ public actor UnkernelEngine {
             }
 
         case .willTerminate:
-            await shutdown(nextState: .cold, reason: .shutdown)
+            await shutdown(nextState: .cold, reason: .shutdown, graceful: false)
 
         default:
             break
@@ -1510,12 +2271,72 @@ public actor UnkernelEngine {
     public func purge(_ level: PurgeLevel) async {
         switch level {
         case .memoryWarning:
-            await shutdown(nextState: .suspended, reason: .backgroundSleep("memory_warning"))
+            cancelBackgroundGrace()
+            await shutdown(nextState: .suspended, reason: .backgroundSleep("memory_warning"), graceful: false)
         case .background:
+            lastLifecyclePhase = .background
             if snapshot.state.isReady || snapshot.state == .booting {
-                await shutdown(nextState: .suspended, reason: .backgroundSleep(nil))
+                startBackgroundGrace()
             }
         }
+    }
+
+    private func startBackgroundGrace() {
+        guard backgroundGraceTask == nil else { return }
+        let delay = backgroundGracePeriod
+        let gate = BackgroundGraceGate()
+        backgroundGraceGate = gate
+        gate.begin { [weak self] done in
+            guard let self else {
+                done()
+                return
+            }
+            Task {
+                await self.handleBackgroundGraceExpired()
+                done()
+            }
+        }
+        backgroundGraceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            await self?.finishBackgroundGraceTimer()
+        }
+    }
+
+    private func finishBackgroundGraceTimer() async {
+        backgroundGraceTask = nil
+        defer {
+            backgroundGraceGate?.end()
+            backgroundGraceGate = nil
+        }
+        guard !Task.isCancelled,
+              lastLifecyclePhase == .background,
+              snapshot.state.isReady || snapshot.state == .booting
+        else {
+            return
+        }
+        await shutdown(nextState: .suspended, reason: .backgroundSleep(nil), graceful: false)
+    }
+
+    private func handleBackgroundGraceExpired() async {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        defer {
+            backgroundGraceGate?.end()
+            backgroundGraceGate = nil
+        }
+        guard snapshot.state.isReady || snapshot.state == .booting else { return }
+        await shutdown(nextState: .suspended, reason: .backgroundSleep(nil), graceful: false)
+    }
+
+    private func cancelBackgroundGrace() {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        backgroundGraceGate?.end()
+        backgroundGraceGate = nil
     }
 
     // MARK: - Runtime Event Processing
@@ -1574,7 +2395,13 @@ public actor UnkernelEngine {
                 snapshot.activePTYs[idx].exitCode = exitCode
                 publishSnapshot()
                 if let openedAt = ptyOpenedAt.removeValue(forKey: sessionId) {
-                    emitPTYClosed(caller: caller, openedAt: openedAt, exitCode: exitCode)
+                    emitPTYClosed(
+                        sessionId: sessionId,
+                        caller: caller,
+                        openedAt: openedAt,
+                        exitCode: exitCode,
+                        closeReason: "process_exit"
+                    )
                 }
             }
             if let server = runtime.loopbackServer {
@@ -1601,31 +2428,59 @@ public actor UnkernelEngine {
             publishSnapshot()
 
         case let .webContentTerminated(reason):
+            bootGeneration &+= 1
+            inFlightBoot?.task.cancel()
+            inFlightBoot = nil
+            cancelIdleSleepTimer()
+            cancelBackgroundGrace()
+            resetGuestLLMRelayState()
+            abortNonInteractiveWork()
+
             let priorRamMB = snapshot.ramMB
             let priorPTYs = openPTYCount()
             let priorServices = activeServicesCount()
-            cancelIdleSleepTimer()
-            abortNonInteractiveWork()
-            if let server = runtime.loopbackServer {
-                for sessionId in ptyBuffers.keys {
-                    await server.unregisterPTYBuffer(sessionId: sessionId)
-                }
-            }
-            ptyBuffers.removeAll()
+            let remainingPTYs = snapshot.activePTYs
+            let remainingOpenedAt = ptyOpenedAt
             ptyOpenedAt.removeAll()
+            let ptySessionIDs = Array(ptyBuffers.keys)
+            ptyBuffers.removeAll()
             let dyingACP = activeACPSessions
             activeACPSessions.removeAll()
-            for sessionId in dyingACP {
-                publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
-            }
+
             snapshot.state = .crashed
             snapshot.ramMB = 0
             snapshot.jitStats = .empty
             snapshot.activePTYs = []
             snapshot.services = .empty
+            snapshot.loopbackPort = nil
             snapshot.lastError = reason
             publishSnapshot()
-            UnkernelTelemetry.capture("unkernel_vm", [
+
+            for (sessionId, openedAt) in remainingOpenedAt {
+                let caller = remainingPTYs.first(where: { $0.id == sessionId })?.origin ?? .user
+                emitPTYClosed(
+                    sessionId: sessionId,
+                    caller: caller,
+                    openedAt: openedAt,
+                    exitCode: nil,
+                    closeReason: "vm_crashed"
+                )
+            }
+            for sessionId in dyingACP {
+                publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
+            }
+
+            var wispMetrics: UnkernelWispMetrics?
+            var ninePErrors: Int?
+            if let server = runtime.loopbackServer {
+                for sessionId in ptySessionIDs {
+                    await server.unregisterPTYBuffer(sessionId: sessionId)
+                }
+                wispMetrics = await server.latestWispMetrics()
+                ninePErrors = await server.unexpectedNinePErrorCount()
+            }
+
+            var crashValues: [String: TelemetryValue] = [
                 "stage": .string("crashed"),
                 "profile": .string(snapshot.profile.rawValue),
                 "memory_cap_mb": .int(snapshot.memoryCapMB),
@@ -1634,13 +2489,110 @@ public actor UnkernelEngine {
                 "error_code": .string("web_content_terminated"),
                 "active_ptys": .int(priorPTYs),
                 "services_count": .int(priorServices),
-            ])
+            ]
+            if let availMB = Self.currentJetsamLimitMB() {
+                crashValues["os_available_mb"] = .int(availMB)
+            }
+            if let wisp = wispMetrics {
+                crashValues["wisp_conns"] = .int(wisp.totalConnections)
+                crashValues["wisp_blocked"] = .int(wisp.blockedConnections)
+                crashValues["wisp_failed"] = .int(wisp.failedConnections)
+                crashValues["wisp_tx_bytes"] = .bytes(wisp.bytesSentToRemote)
+                crashValues["wisp_rx_bytes"] = .bytes(wisp.bytesReceivedFromRemote)
+            }
+            if let ninePErrors {
+                crashValues["ninep_errors"] = .int(ninePErrors)
+            }
+            UnkernelTelemetry.capture("unkernel_vm", crashValues)
             Telemetry.log(.error, .app, "unkernel vm crashed", data: [
                 "profile": .string(snapshot.profile.rawValue),
                 "ram_mb": .int(priorRamMB),
                 "active_ptys": .int(priorPTYs),
                 "error_code": .string("web_content_terminated"),
             ])
+
+        case let .vmExit(code, reason):
+            bootGeneration &+= 1
+            inFlightBoot?.task.cancel()
+            inFlightBoot = nil
+            cancelIdleSleepTimer()
+            cancelBackgroundGrace()
+            resetGuestLLMRelayState()
+            abortNonInteractiveWork()
+
+            let priorRamMB = snapshot.ramMB
+            let priorPTYs = openPTYCount()
+            let priorServices = activeServicesCount()
+            let remainingPTYs = snapshot.activePTYs
+            let remainingOpenedAt = ptyOpenedAt
+            ptyOpenedAt.removeAll()
+            let ptySessionIDs = Array(ptyBuffers.keys)
+            ptyBuffers.removeAll()
+            let dyingACP = activeACPSessions
+            activeACPSessions.removeAll()
+
+            let isCleanExit = (code == 0)
+            snapshot.state = isCleanExit ? .cold : .crashed
+            snapshot.ramMB = 0
+            snapshot.jitStats = .empty
+            snapshot.activePTYs = []
+            snapshot.services = .empty
+            snapshot.loopbackPort = nil
+            snapshot.lastError = isCleanExit ? nil : reason
+            publishSnapshot()
+
+            for (sessionId, openedAt) in remainingOpenedAt {
+                let caller = remainingPTYs.first(where: { $0.id == sessionId })?.origin ?? .user
+                emitPTYClosed(
+                    sessionId: sessionId,
+                    caller: caller,
+                    openedAt: openedAt,
+                    exitCode: nil,
+                    closeReason: "vm_exit"
+                )
+            }
+            for sessionId in dyingACP {
+                publishACPEvent(.exit(sessionId: sessionId, exitCode: -1))
+            }
+
+            var wispMetrics: UnkernelWispMetrics?
+            var ninePErrors: Int?
+            if let server = runtime.loopbackServer {
+                for sessionId in ptySessionIDs {
+                    await server.unregisterPTYBuffer(sessionId: sessionId)
+                }
+                wispMetrics = await server.latestWispMetrics()
+                ninePErrors = await server.unexpectedNinePErrorCount()
+            }
+
+            await runtime.shutdown(graceful: false)
+
+            var exitValues: [String: TelemetryValue] = [
+                "stage": .string(isCleanExit ? "shutdown" : "crashed"),
+                "profile": .string(snapshot.profile.rawValue),
+                "memory_cap_mb": .int(snapshot.memoryCapMB),
+                "ram_mb": .int(priorRamMB),
+                "ok": .bool(isCleanExit),
+                "active_ptys": .int(priorPTYs),
+                "services_count": .int(priorServices),
+            ]
+            if !isCleanExit {
+                exitValues["error_code"] = .string("vm_exit_\(code ?? -1)")
+            }
+            if let availMB = Self.currentJetsamLimitMB() {
+                exitValues["os_available_mb"] = .int(availMB)
+            }
+            if let wisp = wispMetrics {
+                exitValues["wisp_conns"] = .int(wisp.totalConnections)
+                exitValues["wisp_blocked"] = .int(wisp.blockedConnections)
+                exitValues["wisp_failed"] = .int(wisp.failedConnections)
+                exitValues["wisp_tx_bytes"] = .bytes(wisp.bytesSentToRemote)
+                exitValues["wisp_rx_bytes"] = .bytes(wisp.bytesReceivedFromRemote)
+            }
+            if let ninePErrors {
+                exitValues["ninep_errors"] = .int(ninePErrors)
+            }
+            UnkernelTelemetry.capture("unkernel_vm", exitValues)
         }
     }
 
@@ -1672,13 +2624,22 @@ public actor UnkernelEngine {
         return count
     }
 
-    private func emitPTYClosed(caller: UnkernelCaller, openedAt: ContinuousClock.Instant, exitCode: Int32?) {
+    private func emitPTYClosed(
+        sessionId: String,
+        caller: UnkernelCaller,
+        openedAt: ContinuousClock.Instant,
+        exitCode: Int32?,
+        closeReason: String
+    ) {
         let elapsedMs = UnkernelTelemetry.elapsedMs(since: openedAt)
         let durationS = ((Double(elapsedMs) / 1000.0) * 10.0).rounded() / 10.0
         var values: [String: TelemetryValue] = [
             "stage": .string("closed"),
             "caller": .string(caller.rawValue),
+            "pty_id": .string(sessionId),
             "duration_s": .double(durationS),
+            "ms": .int(elapsedMs),
+            "close_reason": .string(closeReason),
             "active_ptys": .int(openPTYCount()),
         ]
         if let exitCode {

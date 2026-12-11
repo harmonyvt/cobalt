@@ -409,7 +409,10 @@ struct TelemetryUploaderTests {
         // the server check lands (`AppModel.refreshServer` applies the capabilities, then asks for an upload)
         caps.withLock { $0 = fork }
         service.uploadSoon()
-        for _ in 0..<200 where transport.calls == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<200 {
+            if transport.calls >= 1, await service.pendingCounts().events == 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(transport.calls >= 1)
         let text = transport.bodies.map { String(decoding: $0, as: UTF8.self) }.joined()
         #expect(text.contains("launch 1.7"))
@@ -472,5 +475,119 @@ struct TelemetryUploaderTests {
         #expect(caps(#""telemetry":false"#)?.telemetry == false)
         #expect(caps(#""studio":true"#)?.telemetry == false)                // an older deploy: absent means no
         #expect(Capabilities.unknown.telemetry == false)
+    }
+
+    // MARK: session attribution & headers (Telemetry #2)
+
+    @Test func theHTTPTransportAlwaysAttachesClientAndInstallAndRespectsResolvedSessionID() async throws {
+        let server = try await LoopbackServer.start { _ in
+            .json(#"{"status":"success","accepted":{"events":1,"crashes":0}}"#, status: 202)
+        }
+        defer { server.stop() }
+
+        let liveSession = "11111111-1111-4111-8111-111111111111"
+        let crashSession = "22222222-2222-4222-8222-222222222222"
+        let installID = "33333333-3333-4333-8333-333333333333"
+        let transport = HTTPTelemetryTransport(
+            baseURL: server.base,
+            apiKey: Self.key,
+            headers: {
+                [
+                    (AnalyticsContext.clientHeader, "ios"),
+                    (AnalyticsContext.installHeader, installID),
+                    (AnalyticsContext.sessionHeader, liveSession),
+                ]
+            }
+        )
+
+        // 1. Explicit nil session omits `x-capy-session` even when live headers include one (MetricKit).
+        _ = try await transport.send(Data("{}".utf8), sessionID: nil)
+        // 2. Explicit crash session overrides live session.
+        _ = try await transport.send(Data("{}".utf8), sessionID: crashSession)
+        // 3. Default 1-arg send uses live session from headers.
+        _ = try await transport.send(Data("{}".utf8))
+
+        #expect(server.requests.count == 3)
+        for req in server.requests {
+            #expect(req.headers[AnalyticsContext.clientHeader] == "ios")
+            #expect(req.headers[AnalyticsContext.installHeader] == installID)
+        }
+        #expect(server.requests[0].headers[AnalyticsContext.sessionHeader] == nil)
+        #expect(server.requests[1].headers[AnalyticsContext.sessionHeader] == crashSession)
+        #expect(server.requests[2].headers[AnalyticsContext.sessionHeader] == liveSession)
+    }
+
+    @Test func uploaderRoutesLiveSessionForCurrentRunCrashSessionForUncleanExitAndNilForMetricKit() async throws {
+        final class SessionRecordingTransport: TelemetryTransport, Sendable {
+            private let sent = Mutex<[(body: Data, sessionID: String?)]>([])
+            var recorded: [(body: Data, sessionID: String?)] { sent.withLock { $0 } }
+
+            func send(_ body: Data) async throws -> TelemetryHTTPResponse {
+                try await send(body, sessionID: nil)
+            }
+
+            func send(_ body: Data, sessionID: String?) async throws -> TelemetryHTTPResponse {
+                sent.withLock { $0.append((body, sessionID)) }
+                return TelemetryHTTPResponse(status: 202)
+            }
+        }
+
+        let dir = try makeTempDirectory()
+        let oldSession = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let liveSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+        // Simulate a prior run leaving behind a RunMarker with its persisted sessionID.
+        let priorMarker = RunMarker(
+            run: "oldrun",
+            startedAt: 1_700_000_000_000,
+            version: "1.2",
+            build: "3",
+            os: "iOS 27.0",
+            sessionID: oldSession
+        )
+        UncleanExit.write(priorMarker, in: dir)
+
+        // New launch collects the unclean exit into CrashStore (preserving oldSession),
+        // also logs a same-run event, and uploads them in separate batches.
+        let rt = TelemetryRuntime(directory: dir, process: .app, mirrorToOSLog: false)
+        let unclean = try #require(rt.collectUncleanExit())
+        #expect(unclean.sessionID == oldSession)
+
+        rt.log.log(.info, .app, "fresh launch event")
+        rt.log.flush()
+
+        let transport = SessionRecordingTransport()
+        let up = TelemetryUploader(
+            log: rt.log,
+            crashes: rt.crashes,
+            stateURL: rt.uploadStateURL,
+            app: { Self.info },
+            install: { "install-uuid" },
+            gate: { .allowed(transport: transport, secrets: [Self.key]) },
+            sessionID: { liveSession }
+        )
+        let firstResult = await up.upload()
+        #expect(firstResult.outcome == .done)
+        #expect(firstResult.crashes == 1)
+        #expect(firstResult.events >= 1)
+
+        // Batch 0: unclean_exit crash -> oldSession; Batch 1: current-run events -> liveSession.
+        #expect(transport.recorded.count == 2)
+        #expect(transport.recorded[0].sessionID == oldSession)
+        #expect(transport.recorded[1].sessionID == liveSession)
+
+        // Now ingest a MetricKit diagnostic (sessionID == nil) and verify it uploads with sessionID == nil.
+        let mkPayload = Data(#"{"diagnosticMetaData":{"signal":"11"}}"#.utf8)
+        DiagnosticIngest.ingest(mkPayload, kind: .crash, at: 1_700_000_005_000, into: rt.crashes, log: nil)
+        let secondResult = await up.upload()
+        #expect(secondResult.outcome == .done)
+        #expect(secondResult.crashes == 1)
+        #expect(transport.recorded.count == 3)
+        #expect(transport.recorded[2].sessionID == nil)
+
+        // Legacy RunMarker & CrashRecord JSON without `sessionID` still decodes cleanly.
+        let legacyMarkerJSON = Data(#"{"run":"r1","startedAt":1,"version":"1.0","build":"1","os":"iOS 26"}"#.utf8)
+        let decodedMarker = try JSONDecoder().decode(RunMarker.self, from: legacyMarkerJSON)
+        #expect(decodedMarker.sessionID == nil)
     }
 }

@@ -779,6 +779,8 @@ public enum OpenAIStreamEvent: Sendable, Equatable {
     case usage(OpenAIUsage)
     case finish(reason: String)
     case contextTrimmed(Int)
+    case prepMetrics(prepMs: Int, toolsDropped: Int)
+    case usageStats(promptTokens: Int, cachedPromptTokens: Int, completionTokens: Int)
 }
 
 /// Structured errors mapped directly to HTTP status codes and OpenAI error envelopes.
@@ -788,6 +790,7 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
     case invalidRequest(String)
     case guardrailViolation(String)
     case rateLimited(String)
+    case timeout(String)
     case lanUnconfigured
     case upstreamError(status: Int, message: String)
     case internalError(String)
@@ -800,6 +803,8 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
             return 400
         case .rateLimited:
             return 429
+        case .timeout:
+            return 504
         case let .upstreamError(status, _):
             return (400...599).contains(status) ? status : 502
         case .internalError:
@@ -847,6 +852,12 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
                 type: "rate_limit_error",
                 code: "rate_limit_exceeded"
             )
+        case let .timeout(message):
+            return OpenAIErrorEnvelope(
+                message: message.isEmpty ? "On-device model generation timed out." : message,
+                type: "server_error",
+                code: "timeout"
+            )
         case .lanUnconfigured:
             return OpenAIErrorEnvelope(
                 message: "Local LAN model server is not configured. Set a local model server URL in Cobalt Settings.",
@@ -873,4 +884,9 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
 public protocol UnkernelAppleModelBackend: Sendable {
     func status() async -> UnkernelAppleModelStatus
     func streamCompletion(_ request: OpenAIChatCompletionRequest) -> AsyncThrowingStream<OpenAIStreamEvent, Error>
+    func resetSession() async
+}
+
+public extension UnkernelAppleModelBackend {
+    func resetSession() async {}
 }

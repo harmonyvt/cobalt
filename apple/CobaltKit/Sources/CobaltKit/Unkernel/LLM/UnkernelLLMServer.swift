@@ -47,6 +47,7 @@ public actor UnkernelLLMServer {
     private var lanAPIKey: String?
 
     private var cachedAppleStatus: UnkernelAppleModelStatus
+    private var hasResolvedAppleStatus = false
     private var lastTelemetryAppleStatus: UnkernelAppleModelStatus?
     private var requestsServed: Int = 0
     private var lastError: String?
@@ -82,6 +83,7 @@ public actor UnkernelLLMServer {
         }
 
         cachedAppleStatus = await appleBackend.status()
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
 
         let tcp = NWProtocolTCP.Options()
@@ -144,6 +146,7 @@ public actor UnkernelLLMServer {
             conn.close()
         }
 
+        await appleBackend.resetSession()
         publishStatusIfChanged()
     }
 
@@ -174,6 +177,7 @@ public actor UnkernelLLMServer {
     public func currentStatus() async -> UnkernelLLMServerStatus {
         MainThreadGuard.assertOffMain()
         cachedAppleStatus = await appleBackend.status()
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
         let snapshot = makeStatusSnapshot()
         publishStatusIfChanged(snapshot)
@@ -279,6 +283,7 @@ public actor UnkernelLLMServer {
     }
 
     private func emitAppleStatusTelemetryIfChanged(_ status: UnkernelAppleModelStatus) {
+        guard UnkernelTelemetry.isEnabled else { return }
         guard lastTelemetryAppleStatus != status else { return }
         lastTelemetryAppleStatus = status
         var values: [String: TelemetryValue] = [
@@ -291,6 +296,13 @@ public actor UnkernelLLMServer {
             values["unavailable_reason"] = .string(Self.appleUnavailableReasonCode(status.reason))
         }
         UnkernelTelemetry.capture("unkernel_llm_status", values)
+    }
+
+    /// Emits `unkernel_llm_status` for the cached Apple model status once `UnkernelTelemetry.emit`
+    /// is installed, without re-querying the backend or re-emitting duplicates.
+    public func emitCachedAppleStatusTelemetryIfNeeded() {
+        guard hasResolvedAppleStatus else { return }
+        emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
     }
 
     private static func appleUnavailableReasonCode(_ reason: String?) -> String {
@@ -479,6 +491,7 @@ public actor UnkernelLLMServer {
 
     private func updateCachedAppleStatus(_ status: UnkernelAppleModelStatus) {
         cachedAppleStatus = status
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(status)
         publishStatusIfChanged()
     }
@@ -497,11 +510,17 @@ public actor UnkernelLLMServer {
         status: Int,
         ttftMs: Int? = nil,
         toolCallsReturned: Int = 0,
-        contextTrimmed: Bool = false,
+        trimmedEntries: Int = 0,
+        toolsDropped: Int = 0,
+        prepMs: Int? = nil,
+        usage: OpenAIUsage? = nil,
+        cachedPromptTokens: Int? = nil,
+        finishReason: String? = nil,
         error: (any Error)? = nil
     ) {
         var values: [String: TelemetryValue] = [
             "backend": .string("apple_foundation_models"),
+            "model": .string(meta.appleStatus.modelID),
             "stream": .bool(stream),
             "ok": .bool(ok),
             "status": .int(status),
@@ -509,17 +528,53 @@ public actor UnkernelLLMServer {
             "tools_count": .int(meta.toolsCount),
             "tool_calls_returned": .int(toolCallsReturned),
             "messages_count": .int(meta.messagesCount),
-            "context_trimmed": .bool(contextTrimmed),
+            "context_trimmed": .bool(trimmedEntries > 0),
+            "trimmed_entries": .int(trimmedEntries),
+            "tools_dropped": .int(toolsDropped),
             "context_size": .int(meta.appleStatus.contextSize),
             "apple_model_tier": .string(meta.appleStatus.modelID),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
         }
+        if let prepMs {
+            values["prep_ms"] = .int(prepMs)
+        }
+        if let usage {
+            values["prompt_tokens"] = .int(usage.promptTokens)
+            values["completion_tokens"] = .int(usage.completionTokens)
+        }
+        if let cachedPromptTokens {
+            values["cached_prompt_tokens"] = .int(cachedPromptTokens)
+        }
+        if let finishReason {
+            values["finish_reason"] = .string(finishReason)
+        }
         if let error {
             values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
         }
         UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    private nonisolated static func startStallWarningTimer(
+        backend: String,
+        messagesCount: Int,
+        toolsCount: Int,
+        delaySeconds: Double = 30
+    ) -> Task<Void, Never> {
+        Task {
+            do {
+                try await Task.sleep(for: .seconds(delaySeconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            Telemetry.log(.warn, .app, "unkernel llm request stalled", data: [
+                "backend": .string(backend),
+                "messages_count": .int(messagesCount),
+                "tools_count": .int(toolsCount),
+            ])
+        }
     }
 
     private nonisolated func handleAppleChatCompletions(
@@ -590,8 +645,20 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let stallTimer = Self.startStallWarningTimer(
+            backend: "apple_foundation_models",
+            messagesCount: meta.messagesCount,
+            toolsCount: meta.toolsCount
+        )
+        defer { stallTimer.cancel() }
+
         var iterator = stream.makeAsyncIterator()
-        var contextTrimmed = false
+        var trimmedEntriesCount = 0
+        var toolsDropped = 0
+        var prepMs: Int?
+        var telemetryUsage: OpenAIUsage?
+        var cachedPromptTokens: Int?
+        var finishReason: String?
         var ttftMs: Int?
         var toolCallIndices: Set<Int> = []
 
@@ -600,14 +667,45 @@ public actor UnkernelLLMServer {
         var firstEvent: OpenAIStreamEvent?
         do {
             while let next = try await iterator.next() {
-                if case let .contextTrimmed(count) = next {
-                    if count > 0 { contextTrimmed = true }
+                switch next {
+                case let .contextTrimmed(count):
+                    if count > 0 { trimmedEntriesCount += count }
                     continue
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
+                    continue
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
+                    continue
+                default:
+                    firstEvent = next
                 }
-                firstEvent = next
                 break
             }
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: true,
+                    ok: false,
+                    status: 499,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: finishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
@@ -616,7 +714,12 @@ public actor UnkernelLLMServer {
                 stream: true,
                 ok: false,
                 status: llmErr.httpStatus,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason,
                 error: llmErr
             )
             return
@@ -634,6 +737,7 @@ public actor UnkernelLLMServer {
                     ("X-Accel-Buffering", "no"),
                 ]
             )
+            stallTimer.cancel()
 
             var sentRole = false
             var sentFinish = false
@@ -650,7 +754,10 @@ public actor UnkernelLLMServer {
             func processEvent(_ event: OpenAIStreamEvent) async throws {
                 switch event {
                 case let .contentDelta(text):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -668,7 +775,10 @@ public actor UnkernelLLMServer {
                     try await emitSSEChunk(chunk)
 
                 case let .reasoningDelta(text):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -686,7 +796,10 @@ public actor UnkernelLLMServer {
                     try await emitSSEChunk(chunk)
 
                 case let .toolCallDelta(index, id, name, argumentsDelta):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     toolCallIndices.insert(index)
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
@@ -712,12 +825,26 @@ public actor UnkernelLLMServer {
 
                 case let .usage(usage):
                     capturedUsage = usage
+                    telemetryUsage = usage
+
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
 
                 case let .contextTrimmed(count):
-                    if count > 0 { contextTrimmed = true }
+                    if count > 0 { trimmedEntriesCount += count }
+
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
 
                 case let .finish(reason):
                     sentFinish = true
+                    finishReason = reason
                     let finishChunk = OpenAIChatCompletionChunk(
                         id: completionID,
                         created: created,
@@ -744,6 +871,7 @@ public actor UnkernelLLMServer {
             }
 
             if !sentFinish {
+                finishReason = finishReason ?? "stop"
                 let finishChunk = OpenAIChatCompletionChunk(
                     id: completionID,
                     created: created,
@@ -778,20 +906,33 @@ public actor UnkernelLLMServer {
                 status: 200,
                 ttftMs: ttftMs,
                 toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed
-            )
-        } catch is CancellationError {
-            emitAppleRequestTelemetry(
-                meta: meta,
-                stream: true,
-                ok: false,
-                status: 499,
-                ttftMs: ttftMs,
-                toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed,
-                error: CancellationError()
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason
             )
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: true,
+                    ok: false,
+                    status: 499,
+                    ttftMs: ttftMs,
+                    toolCallsReturned: toolCallIndices.count,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: finishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             if let errData = try? encoder.encode(llmErr.openAIErrorEnvelope) {
@@ -808,7 +949,12 @@ public actor UnkernelLLMServer {
                 status: llmErr.httpStatus,
                 ttftMs: ttftMs,
                 toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason,
                 error: llmErr
             )
         }
@@ -822,6 +968,13 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let stallTimer = Self.startStallWarningTimer(
+            backend: "apple_foundation_models",
+            messagesCount: meta.messagesCount,
+            toolsCount: meta.toolsCount
+        )
+        defer { stallTimer.cancel() }
+
         struct ToolAccumulator {
             var id: String
             var name: String
@@ -831,17 +984,34 @@ public actor UnkernelLLMServer {
         var contentText = ""
         var toolAccumulators: [Int: ToolAccumulator] = [:]
         var usage: OpenAIUsage?
+        var telemetryUsage: OpenAIUsage?
+        var cachedPromptTokens: Int?
         var finishReason = "stop"
-        var contextTrimmed = false
+        var explicitFinishReason: String?
+        var trimmedEntriesCount = 0
+        var toolsDropped = 0
+        var prepMs: Int?
+        var ttftMs: Int?
 
         do {
             for try await event in stream {
                 switch event {
                 case let .contentDelta(delta):
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     contentText += delta
                 case .reasoningDelta:
-                    break
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                 case let .toolCallDelta(index, id, name, argumentsDelta):
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     if var existing = toolAccumulators[index] {
                         if let id, !id.isEmpty { existing.id = id }
                         if let name, !name.isEmpty { existing.name = name }
@@ -849,20 +1019,51 @@ public actor UnkernelLLMServer {
                         toolAccumulators[index] = existing
                     } else {
                         toolAccumulators[index] = ToolAccumulator(
-                            id: id ?? "call_\(index)",
+                            id: id ?? "call_\(completionID.suffix(8))_\(index)",
                             name: name ?? "tool",
                             arguments: argumentsDelta
                         )
                     }
                 case let .usage(u):
                     usage = u
+                    telemetryUsage = u
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
                 case let .contextTrimmed(count):
-                    if count > 0 { contextTrimmed = true }
+                    if count > 0 { trimmedEntriesCount += count }
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
                 case let .finish(reason):
                     finishReason = reason
+                    explicitFinishReason = reason
                 }
             }
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: false,
+                    ok: false,
+                    status: 499,
+                    ttftMs: ttftMs,
+                    toolCallsReturned: toolAccumulators.count,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: explicitFinishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
@@ -871,8 +1072,14 @@ public actor UnkernelLLMServer {
                 stream: false,
                 ok: false,
                 status: llmErr.httpStatus,
+                ttftMs: ttftMs,
                 toolCallsReturned: toolAccumulators.count,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: explicitFinishReason,
                 error: llmErr
             )
             return
@@ -908,14 +1115,21 @@ public actor UnkernelLLMServer {
             usage: usage
         )
 
+        stallTimer.cancel()
         await writer.sendEncodableJSON(status: 200, value: response)
         emitAppleRequestTelemetry(
             meta: meta,
             stream: false,
             ok: true,
             status: 200,
+            ttftMs: ttftMs,
             toolCallsReturned: toolAccumulators.count,
-            contextTrimmed: contextTrimmed
+            trimmedEntries: trimmedEntriesCount,
+            toolsDropped: toolsDropped,
+            prepMs: prepMs,
+            usage: telemetryUsage,
+            cachedPromptTokens: cachedPromptTokens,
+            finishReason: finishReason
         )
     }
 
@@ -959,9 +1173,7 @@ public actor UnkernelLLMServer {
             "status": .int(status),
             "ms": .int(UnkernelTelemetry.elapsedMs(since: startedAt)),
             "tools_count": .int(toolsCount),
-            "tool_calls_returned": .int(0),
             "messages_count": .int(messagesCount),
-            "context_trimmed": .bool(false),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
@@ -1037,9 +1249,18 @@ public actor UnkernelLLMServer {
 
         var isStreamingResponse = reqStats.stream
         var ttftMs: Int?
+        let stallTimer: Task<Void, Never>? = (suffix == "/chat/completions" || suffix == "/responses")
+            ? Self.startStallWarningTimer(
+                backend: "mac_lan",
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount
+            )
+            : nil
+        defer { stallTimer?.cancel() }
 
         do {
             let (bytes, response) = try await context.urlSession.bytes(for: upstreamRequest)
+            stallTimer?.cancel()
             guard let httpResponse = response as? HTTPURLResponse else {
                 let err = UnkernelLLMError.upstreamError(status: 502, message: "Upstream LAN server returned a non-HTTP response.")
                 await recordError(err.openAIErrorEnvelope.error.message)
@@ -1103,18 +1324,21 @@ public actor UnkernelLLMServer {
                 toolsCount: reqStats.toolsCount,
                 error: ok ? nil : UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: "")
             )
-        } catch is CancellationError {
-            emitLANRequestTelemetry(
-                startedAt: startedAt,
-                stream: isStreamingResponse,
-                ok: false,
-                status: 499,
-                ttftMs: isStreamingResponse ? ttftMs : nil,
-                messagesCount: reqStats.messagesCount,
-                toolsCount: reqStats.toolsCount,
-                error: CancellationError()
-            )
         } catch {
+            stallTimer?.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitLANRequestTelemetry(
+                    startedAt: startedAt,
+                    stream: isStreamingResponse,
+                    ok: false,
+                    status: 499,
+                    ttftMs: isStreamingResponse ? ttftMs : nil,
+                    messagesCount: reqStats.messagesCount,
+                    toolsCount: reqStats.toolsCount,
+                    error: CancellationError()
+                )
+                return
+            }
             let err = UnkernelLLMError.upstreamError(
                 status: 502,
                 message: "Failed to reach local LAN model server (\(baseURL.absoluteString)): \(error.localizedDescription)"
@@ -1145,6 +1369,21 @@ public actor UnkernelLLMServer {
             combined += "?\(rawQuery)"
         }
         return URL(string: combined)
+    }
+
+    private static func isClientDisconnectError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if case let NWError.posix(code) = error {
+            switch code {
+            case .EPIPE, .ECONNRESET, .ECANCELED, .ENOTCONN, .ESHUTDOWN:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private static func asLLMError(_ error: Error) -> UnkernelLLMError {
@@ -1362,6 +1601,7 @@ private final class LLMClientConnection: @unchecked Sendable {
         guard !closed else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, !self.closed else { return }
+            let wasHandling = self.isHandlingRequest
             if let data, !data.isEmpty {
                 self.receiveBuffer.append(data)
                 self.drainHTTPOnQueue()
@@ -1371,8 +1611,11 @@ private final class LLMClientConnection: @unchecked Sendable {
                 return
             }
             if isComplete {
-                // If no request was started yet, close immediately; otherwise let the active response finish.
-                if !self.isHandlingRequest {
+                // Close immediately (cancelling any in-flight request) if no request was parsed OR
+                // a request was already being handled when the client sent FIN. Only when the request
+                // and FIN arrived together in one shot (!wasHandling && isHandlingRequest) do we let
+                // the response finish normally.
+                if !self.isHandlingRequest || wasHandling {
                     self.closeOnQueue()
                 }
                 return

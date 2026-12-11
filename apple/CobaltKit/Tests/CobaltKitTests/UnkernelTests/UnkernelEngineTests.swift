@@ -5,7 +5,8 @@ import Testing
 @Suite struct UnkernelEngineTests {
     private func makeEngine(
         runtime: PreviewUnkernelRuntime = PreviewUnkernelRuntime(),
-        idleTimeout: Duration = .seconds(60)
+        idleTimeout: Duration = .seconds(60),
+        backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod
     ) throws -> (engine: UnkernelEngine, runtime: PreviewUnkernelRuntime, bridge: UnkernelNinePBridge, baseDir: URL) {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("unkernel-engine-test-\(UUID().uuidString)", isDirectory: true)
@@ -16,6 +17,7 @@ import Testing
             runtime: runtime,
             nineP: bridge,
             idleTimeout: idleTimeout,
+            backgroundGracePeriod: backgroundGracePeriod,
             autoRegisterLifecycle: false
         )
         return (engine, runtime, bridge, base)
@@ -136,7 +138,10 @@ import Testing
         #expect(afterMem.state == .suspended)
         #expect(afterMem.ramMB == 0)
         #expect(afterMem.jitStats == .empty)
-        #expect(await runtime.shutdownCount >= 1)
+        // Bug #4: memory warning must trigger exactly ONE runtime shutdown (non-graceful).
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await runtime.shutdownCount == 1)
+        #expect(await runtime.lastShutdownGraceful == false)
 
         // Workspace file on disk is untouched
         let disk = try await engine.readFile(mount: .io, path: "/important.txt")
@@ -345,5 +350,180 @@ import Testing
         }
         #expect(store.latestRunningMCPActivity == nil)
         #expect(!store.shouldKeepScreenAwake)
+    }
+
+    @Test func backgroundGraceCancelsOnForegroundReturnAndShutsDownAfterExpiry() async throws {
+        let (engine, runtime, _, base) = try makeEngine(backgroundGracePeriod: .milliseconds(350))
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let lifecycle = await MainActor.run { AppLifecycle() }
+        await engine.registerLifecycle(with: lifecycle)
+
+        _ = try await engine.boot()
+        #expect(await engine.currentSnapshot().state == .running)
+
+        // 1. Background then return via willEnterForeground before grace expires -> VM stays warm
+        await MainActor.run { lifecycle.feed(.didEnterBackground) }
+        try await Task.sleep(for: .milliseconds(30))
+        await MainActor.run { lifecycle.feed(.willEnterForeground) }
+        try await Task.sleep(for: .milliseconds(420))
+        #expect(await engine.currentSnapshot().state == .running)
+        #expect(await runtime.shutdownCount == 0)
+
+        // 2. Background then return via unhidden -> VM stays warm
+        await MainActor.run { lifecycle.feed(.hidden) }
+        try await Task.sleep(for: .milliseconds(30))
+        await MainActor.run { lifecycle.feed(.unhidden) }
+        try await Task.sleep(for: .milliseconds(420))
+        #expect(await engine.currentSnapshot().state == .running)
+        #expect(await runtime.shutdownCount == 0)
+
+        // 3. Stay in background past grace period -> VM shuts down non-gracefully
+        await MainActor.run { lifecycle.feed(.didEnterBackground) }
+        for _ in 0..<100 {
+            if await engine.currentSnapshot().state == .suspended { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await engine.currentSnapshot().state == .suspended)
+        #expect(await runtime.shutdownCount == 1)
+        #expect(await runtime.lastShutdownGraceful == false)
+    }
+
+    @Test func concurrentBootCoalescesIntoSingleRuntimeBootAndSurvivesSingleWaiterCancel() async throws {
+        let runtime = PreviewUnkernelRuntime()
+        await runtime.setBootDelay(.milliseconds(80))
+        let (engine, _, _, base) = try makeEngine(runtime: runtime)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let t1 = Task { try await engine.boot(profile: .full) }
+        let t2 = Task { try await engine.boot(profile: .full) }
+        let t3 = Task { try await engine.boot(profile: .full) }
+
+        // Cancel one waiter mid-boot; shared boot must still succeed for remaining waiters.
+        try await Task.sleep(for: .milliseconds(20))
+        t1.cancel()
+
+        let s2 = try await t2.value
+        let s3 = try await t3.value
+        #expect(s2.state == .running)
+        #expect(s3.state == .running)
+        #expect(await runtime.bootCount == 1)
+    }
+
+    @Test func vmExitTransitionsCleanExitToColdAndNonZeroToCrashed() async throws {
+        let (engine, runtime, _, base) = try makeEngine()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        _ = try await engine.boot()
+        _ = try await engine.openPTY(name: "shell-clean")
+        await runtime.simulateVMExit(code: 0, reason: "poweroff")
+
+        for _ in 0..<50 {
+            if await engine.currentSnapshot().state == .cold { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let afterClean = await engine.currentSnapshot()
+        #expect(afterClean.state == .cold)
+        #expect(afterClean.lastError == nil)
+        #expect(afterClean.activePTYs.isEmpty)
+        #expect(await runtime.shutdownCount == 1)
+        #expect(await runtime.lastShutdownGraceful == false)
+
+        // Non-zero vmExit -> .crashed with reason preserved
+        _ = try await engine.boot()
+        await runtime.simulateVMExit(code: 1, reason: "kernel panic")
+        for _ in 0..<50 {
+            if await engine.currentSnapshot().state == .crashed { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let afterCrash = await engine.currentSnapshot()
+        #expect(afterCrash.state == .crashed)
+        #expect(afterCrash.lastError == "kernel panic")
+        #expect(await runtime.shutdownCount == 2)
+    }
+
+    @Test func ensureServiceUsesCobaltSvcAndFailsCleanlyWhenAbsent() async throws {
+        // 1. Workbench image lacking /usr/local/bin/cobalt-svc fails cleanly with SERVICE_UNAVAILABLE
+        let workbenchRuntime = PreviewUnkernelRuntime(
+            services: .empty,
+            execHandler: { cmd, _, _, _ in
+                if cmd.contains("[ -x /usr/local/bin/cobalt-svc ]") {
+                    return UnkernelExecResult(exitCode: 1, stdout: "", stderr: "", elapsedMs: 1)
+                }
+                return UnkernelExecResult(exitCode: 0, stdout: "", stderr: "", elapsedMs: 1)
+            }
+        )
+        let (wbEngine, _, _, base1) = try makeEngine(runtime: workbenchRuntime)
+        defer { try? FileManager.default.removeItem(at: base1) }
+
+        do {
+            _ = try await wbEngine.ensureService(.cobalt)
+            Issue.record("Expected SERVICE_UNAVAILABLE when cobalt-svc is absent")
+        } catch let error as UnkernelError {
+            if case let .rpcError(code, message) = error {
+                #expect(code == "SERVICE_UNAVAILABLE")
+                #expect(message.contains("requires full cobalt profile"))
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+
+        // 2. Full cobalt image starts helper (accepting HTTP 403), cobalt (200), and ytdlp (200 /health)
+        let fullRuntime = PreviewUnkernelRuntime(
+            services: .empty,
+            execHandler: { _, _, _, _ in
+                UnkernelExecResult(exitCode: 0, stdout: "started\n", stderr: "", elapsedMs: 2)
+            },
+            guestFetchHandler: { port, _, path, _, _ in
+                switch (port, path) {
+                case (9100, "/"):
+                    return UnkernelGuestHTTPResponse(status: 403, body: Data())
+                case (9000, "/"):
+                    return UnkernelGuestHTTPResponse(status: 200, body: Data("ok".utf8))
+                case (9300, "/health"):
+                    return UnkernelGuestHTTPResponse(status: 200, body: Data("ok".utf8))
+                default:
+                    return UnkernelGuestHTTPResponse(status: 503, body: Data())
+                }
+            }
+        )
+        let (fullEngine, _, _, base2) = try makeEngine(runtime: fullRuntime)
+        defer { try? FileManager.default.removeItem(at: base2) }
+
+        let helperStatus = try await fullEngine.ensureService(.helper)
+        #expect(helperStatus.helperReady == true)
+        #expect(helperStatus.helperPort == 9100)
+        #expect(helperStatus.servicePorts["helper"] == 9100)
+
+        let cobaltStatus = try await fullEngine.ensureService(.cobalt)
+        #expect(cobaltStatus.servicePorts["cobalt"] == 9000)
+
+        let ytdlpStatus = try await fullEngine.ensureService(.ytdlp)
+        #expect(ytdlpStatus.servicePorts["ytdlp"] == 9300)
+
+        let cmds = await fullRuntime.execCommands
+        #expect(cmds.contains("/usr/local/bin/cobalt-svc start helper"))
+        #expect(cmds.contains("/usr/local/bin/cobalt-svc start cobalt"))
+        #expect(cmds.contains("/usr/local/bin/cobalt-svc start ytdlp"))
+    }
+
+    @Test func checkSupportCachesOnlyPositiveResults() async throws {
+        let (engine, runtime, _, base1) = try makeEngine()
+        defer { try? FileManager.default.removeItem(at: base1) }
+
+        let r1 = try await engine.checkSupport()
+        let r2 = try await engine.checkSupport()
+        _ = try await engine.boot()
+        #expect(r1.supported && r2.supported)
+        #expect(await runtime.checkSupportCount == 1)
+
+        // Negative support report must NOT be cached
+        let unsupportedRuntime = PreviewUnkernelRuntime(supported: false)
+        let (unsupEngine, _, _, base2) = try makeEngine(runtime: unsupportedRuntime)
+        defer { try? FileManager.default.removeItem(at: base2) }
+
+        _ = try await unsupEngine.checkSupport()
+        _ = try await unsupEngine.checkSupport()
+        #expect(await unsupportedRuntime.checkSupportCount == 2)
     }
 }

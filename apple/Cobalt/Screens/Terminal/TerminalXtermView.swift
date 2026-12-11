@@ -198,7 +198,7 @@ struct TerminalXtermPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.black)
-        .task(id: selectedSessionId) {
+        .task(id: "\(selectedSessionId ?? ""):\(snap.loopbackPort ?? 0)") {
             await syncWebURL()
         }
         .onChange(of: activePTYs) { _, ptys in
@@ -386,7 +386,11 @@ struct TerminalXtermPane: View {
         }
         let resolved = await store.terminalWebURL(sessionId: sid, fontSize: fontSize)
         if let resolved {
-            if webURL == nil {
+            if webURL == nil
+                || webURL?.host != resolved.host
+                || webURL?.port != resolved.port
+                || webURL?.path != resolved.path
+            {
                 webURL = resolved
                 controller.loadedSessionId = sid
             } else if controller.loadedSessionId != sid {

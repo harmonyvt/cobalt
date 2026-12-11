@@ -98,6 +98,7 @@ final class WebKitUnkernelHost: NSObject, WKNavigationDelegate {
 
     private func attachToForegroundWindowIfPossible(_ wv: WKWebView) {
         #if os(iOS)
+        if wv.superview != nil && wv.window != nil { return }
         guard let window = activeForegroundWindow() else { return }
         if wv.superview !== window {
             wv.removeFromSuperview()
@@ -105,6 +106,7 @@ final class WebKitUnkernelHost: NSObject, WKNavigationDelegate {
             window.insertSubview(wv, at: 0)
         }
         #elseif os(macOS)
+        if wv.superview != nil && wv.window != nil { return }
         guard let contentView = activeForegroundContentView() else { return }
         if wv.superview !== contentView {
             wv.removeFromSuperview()
@@ -157,7 +159,7 @@ final class WebKitUnkernelHost: NSObject, WKNavigationDelegate {
     private func beginForegroundAssertions() {
         guard activityToken == nil else { return }
         activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "Unkernel Linux VM active"
         )
     }
@@ -169,14 +171,17 @@ final class WebKitUnkernelHost: NSObject, WKNavigationDelegate {
         }
     }
 
-    /// Lightweight 2-second heartbeat while the VM WebView is warm so WebKit never suspends
-    /// an occluded/headless WebContent process mid-turn (stopped immediately on `destroy()`).
+    /// Lightweight 10-second heartbeat while the VM WebView is warm in the foreground so WebKit
+    /// never suspends an occluded/headless WebContent process mid-turn (stopped immediately on `destroy()`).
     private func startKeepAlive() {
         keepAliveTask?.cancel()
         keepAliveTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled, let self, let wv = self.webView else { break }
+                if AppLifecycle.shared.snapshot.phase == .background {
+                    continue
+                }
                 self.attachToForegroundWindowIfPossible(wv)
                 _ = try? await wv.evaluateJavaScript("0")
             }

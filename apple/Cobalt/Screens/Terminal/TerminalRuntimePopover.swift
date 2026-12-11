@@ -68,6 +68,12 @@ struct TerminalRuntimePopover: View {
         .task {
             await store.refreshInstalledImages()
         }
+        .task {
+            while !Task.isCancelled {
+                await store.refreshStats()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
         .confirmationDialog(
             "restart linux vm?",
             isPresented: $confirmRestart,

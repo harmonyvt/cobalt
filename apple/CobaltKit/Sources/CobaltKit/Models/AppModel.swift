@@ -779,11 +779,18 @@ public final class AppModel {
         queue.appForegrounded()                    // the line's one summary opt-in is taken back: the owner is looking
         takePendingJobs()
         await queue.restoreLedger()                // links the server never answered for, from last time (once per launch)
-        await queue.adoptRecentShares()            // share-sheet saves still running or queued on the server
+        let needsForQueue = queue.trayIsShown
+        let needsForOriginals = ctx.originals.map { $0.discoversShares && $0.keepsOriginals() } ?? false
+        let sharedRecent: [StudioSession]? = if needsForQueue || needsForOriginals {
+            await (ctx.originals?.recentShares ?? ctx.recentShares)?()
+        } else {
+            nil
+        }
+        await queue.adoptRecentShares(sessions: sharedRecent)      // share-sheet saves still running or queued on the server
         if capabilities.titles { await ctx.titles.flush(client: ctx.client) }      // titles that failed to send (decision 4)
         // Then what the share sheet handed to the background download, then the photos album
         // (CONTRACT-SYNC.md): in this order, so a clip that just landed goes into Photos at once.
-        await ctx.originals?.reconcile()
+        await ctx.originals?.reconcile(recentShares: sharedRecent)
         // "keep offline" downloads: what arrived is landed, what waits is restarted, what the system lost is started
         // again (after the store's reload, which just re-read the visible folder).
         await offlineDownloads.reconcile()

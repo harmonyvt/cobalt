@@ -600,4 +600,23 @@ import Testing
         #expect(await h.engine.currentSnapshot().mcpAttachedCount == 0)
         #expect(await h.server.currentStatus().running == false)
     }
+
+    @Test func localMcpStopPreservesActiveRelayAttachedCount() async throws {
+        let h = try await makeHarness()
+        defer { Task { await h.teardown() } }
+
+        // Simulate active cloud relay attachment alongside a local HTTP MCP client
+        await h.engine.setRelayMCPAttached(true)
+        #expect(await h.engine.currentSnapshot().mcpAttachedCount == 1)
+
+        _ = try await h.callTool(id: 1, name: "kernel_status")
+        #expect(await h.engine.currentSnapshot().mcpAttachedCount == 2)
+
+        // Stopping local MCP server clears local count but preserves relay attachment
+        await h.server.stop()
+        #expect(await h.engine.currentSnapshot().mcpAttachedCount == 1)
+
+        await h.engine.setRelayMCPAttached(false)
+        #expect(await h.engine.currentSnapshot().mcpAttachedCount == 0)
+    }
 }

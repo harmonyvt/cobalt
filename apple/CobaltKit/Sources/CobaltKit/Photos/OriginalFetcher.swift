@@ -326,7 +326,7 @@ final class OriginalFetcher: BackgroundDownloadEvents, @unchecked Sendable {
     /// The app is in front: pick up what the extension (or a wake) left. An entry that has not landed
     /// and has no live task is started again from the foreground, where nothing is rate-limited.
     @MainActor
-    func reconcile() async {
+    func reconcile(recentShares: [StudioSession]? = nil) async {
         let now = clock.now()
         for entry in pending.all() {
             switch entry.state {
@@ -352,7 +352,7 @@ final class OriginalFetcher: BackgroundDownloadEvents, @unchecked Sendable {
             }
         }
         _ = now
-        await discoverShares()
+        await discoverShares(sessions: recentShares)
         pruneSaveFiles()
         clearInstantNotifications()
         await landed?()

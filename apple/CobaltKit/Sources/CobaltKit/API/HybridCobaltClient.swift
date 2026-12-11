@@ -144,6 +144,41 @@ public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileReq
         }
 
         let needsBoot = !snap.state.isReady
+        if needsBoot, !(await engine.hasInstalledImage()) {
+            let reason = "rootfs image not installed"
+            let reasonCode = "image_not_installed"
+            do {
+                let result = try await remote.resolve(link)
+                await recordRoute(
+                    origin: .cloudFallback,
+                    link: link,
+                    startedAt: startedAt,
+                    fallbackReason: reason
+                )
+                emitComputeRoute(
+                    op: "resolve",
+                    mode: mode,
+                    route: .cloudFallback,
+                    service: "cloud",
+                    startedAt: startedAt,
+                    ok: true,
+                    fallbackReason: reasonCode
+                )
+                return result
+            } catch {
+                emitComputeRoute(
+                    op: "resolve",
+                    mode: mode,
+                    route: .cloudFallback,
+                    service: "cloud",
+                    startedAt: startedAt,
+                    ok: false,
+                    fallbackReason: reasonCode,
+                    error: error
+                )
+                throw error
+            }
+        }
         do {
             let result = try await localResolve(link, needsBoot: needsBoot)
             await recordRoute(origin: .localResidential, link: link, startedAt: startedAt)
@@ -452,11 +487,13 @@ public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileReq
                 telemetryCode: Self.telemetryUnavailableReason(for: snap)
             )
         }
-        guard await engine.hasInstalledImage() else {
-            return .cloudFallback(
-                reason: "rootfs image not installed",
-                telemetryCode: "image_not_installed"
-            )
+        if !snap.state.isReady {
+            guard await engine.hasInstalledImage() else {
+                return .cloudFallback(
+                    reason: "rootfs image not installed",
+                    telemetryCode: "image_not_installed"
+                )
+            }
         }
         return .local
     }

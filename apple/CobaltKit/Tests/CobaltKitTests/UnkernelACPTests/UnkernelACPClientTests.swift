@@ -547,6 +547,221 @@ import Testing
         #expect(snap.lastError?.contains("missing fx provider key") == true)
     }
 
+    @Test func unresponsiveProcessAfterCancelForceCancelsRecyclesPipeAndTransitionsToClosed() async throws {
+        let (engine, runtime, client, base) = try makeHarness()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        await client.setCancelForceTimeoutForTesting(0.15)
+
+        await runtime.setACPSendHandler { [weak runtime] sessionId, line in
+            guard let runtime,
+                  let data = line.data(using: .utf8),
+                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = req["method"] as? String
+            else { return }
+
+            func send(_ obj: [String: Any]) async {
+                guard let d = try? JSONSerialization.data(withJSONObject: obj),
+                      let s = String(data: d, encoding: .utf8)
+                else { return }
+                await runtime.simulateACPMessage(sessionId: sessionId, line: s)
+            }
+
+            switch method {
+            case "initialize":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["protocolVersion": 1, "agentInfo": ["name": "fx", "version": "0.0.20"]]])
+            case "session/new":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["sessionId": "wedged-sess"]])
+            case "session/prompt", "session/cancel":
+                // Intentionally ignore both to simulate wedged guest process
+                break
+            default:
+                break
+            }
+        }
+
+        _ = try await client.connect()
+        #expect(await engine.activeACPSessionCount() == 1)
+
+        let promptTask = Task { try await client.sendPrompt("Hang forever") }
+        for _ in 0..<100 {
+            if await client.currentSnapshot().state == .streaming { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await client.currentSnapshot().state == .streaming)
+
+        await client.cancelPrompt()
+
+        do {
+            _ = try await promptTask.value
+            Issue.record("Expected UnkernelACPError.cancelled from force-cancel")
+        } catch let err as UnkernelACPError {
+            #expect(err == .cancelled)
+        }
+
+        // Wait briefly for closeACP call after synchronous continuation resume
+        for _ in 0..<50 {
+            if await engine.activeACPSessionCount() == 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let closedSnap = await client.currentSnapshot()
+        #expect(closedSnap.state == .closed)
+        #expect(closedSnap.acpSessionId == nil)
+        #expect(await engine.activeACPSessionCount() == 0)
+    }
+
+    @Test func firstActivityWatchdogFiresOnSilentHangAndRecyclesPipe() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unkernel-acp-watchdog-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bridge = try UnkernelNinePBridge(
+            ioRootURL: base.appendingPathComponent("io", isDirectory: true),
+            libraryRootURL: base.appendingPathComponent("library", isDirectory: true)
+        )
+        let runtime = PreviewUnkernelRuntime()
+        let engine = UnkernelEngine(runtime: runtime, nineP: bridge, autoRegisterLifecycle: false)
+        let client = UnkernelACPClient(
+            engine: engine,
+            requestTimeoutSeconds: 5,
+            promptTimeoutSeconds: 10,
+            firstActivityTimeoutSeconds: 0.2
+        )
+
+        await runtime.setACPSendHandler { [weak runtime] sessionId, line in
+            guard let runtime,
+                  let data = line.data(using: .utf8),
+                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = req["method"] as? String
+            else { return }
+
+            func send(_ obj: [String: Any]) async {
+                guard let d = try? JSONSerialization.data(withJSONObject: obj),
+                      let s = String(data: d, encoding: .utf8)
+                else { return }
+                await runtime.simulateACPMessage(sessionId: sessionId, line: s)
+            }
+
+            switch method {
+            case "initialize":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["protocolVersion": 1, "agentInfo": ["name": "fx", "version": "0.0.20"]]])
+            case "session/new":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["sessionId": "silent-sess"]])
+            case "session/prompt":
+                // Stay silent forever -> watchdog should trip at ~0.2s
+                break
+            default:
+                break
+            }
+        }
+
+        _ = try await client.connect()
+        #expect(await engine.activeACPSessionCount() == 1)
+
+        do {
+            _ = try await client.sendPrompt("Silent hang test")
+            Issue.record("Expected first-activity timeout")
+        } catch let err as UnkernelACPError {
+            #expect(err == .timeout("session/prompt (no initial activity)"))
+        }
+
+        for _ in 0..<50 {
+            if await engine.activeACPSessionCount() == 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(await engine.activeACPSessionCount() == 0)
+        let snap = await client.currentSnapshot()
+        #expect(snap.state == .errored)
+        #expect(snap.acpSessionId == nil)
+    }
+
+    @Test func firstActivityWatchdogCancelsCleanlyWhenToolCallArrives() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unkernel-acp-watchdog-ok-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bridge = try UnkernelNinePBridge(
+            ioRootURL: base.appendingPathComponent("io", isDirectory: true),
+            libraryRootURL: base.appendingPathComponent("library", isDirectory: true)
+        )
+        let runtime = PreviewUnkernelRuntime()
+        let engine = UnkernelEngine(runtime: runtime, nineP: bridge, autoRegisterLifecycle: false)
+        let client = UnkernelACPClient(
+            engine: engine,
+            requestTimeoutSeconds: 5,
+            promptTimeoutSeconds: 10,
+            firstActivityTimeoutSeconds: 0.2
+        )
+
+        await runtime.setACPSendHandler { [weak runtime] sessionId, line in
+            guard let runtime,
+                  let data = line.data(using: .utf8),
+                  let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = req["method"] as? String
+            else { return }
+
+            func send(_ obj: [String: Any]) async {
+                guard let d = try? JSONSerialization.data(withJSONObject: obj),
+                      let s = String(data: d, encoding: .utf8)
+                else { return }
+                await runtime.simulateACPMessage(sessionId: sessionId, line: s)
+            }
+
+            switch method {
+            case "initialize":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["protocolVersion": 1, "agentInfo": ["name": "fx", "version": "0.0.20"]]])
+            case "session/new":
+                await send(["jsonrpc": "2.0", "id": req["id"] as Any, "result": ["sessionId": "active-sess"]])
+            case "session/prompt":
+                let promptID = req["id"] as Any
+                Task {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    // Emit tool_call BEFORE 0.2s watchdog expires
+                    await send([
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": [
+                            "sessionId": "active-sess",
+                            "update": [
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-watchdog",
+                                "title": "Long running build",
+                                "kind": "execute",
+                                "status": "in_progress",
+                            ],
+                        ],
+                    ])
+                    // Sleep LONGER than firstActivityTimeoutSeconds (0.2s) before completing
+                    try? await Task.sleep(for: .milliseconds(320))
+                    await send([
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": [
+                            "sessionId": "active-sess",
+                            "update": [
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": ["type": "text", "text": "Finished build."],
+                            ],
+                        ],
+                    ])
+                    await send([
+                        "jsonrpc": "2.0",
+                        "id": promptID,
+                        "result": ["stopReason": "end_turn"],
+                    ])
+                }
+            default:
+                break
+            }
+        }
+
+        _ = try await client.connect()
+        let finished = try await client.sendPrompt("Run long build")
+        #expect(finished.state == .ready)
+        #expect(finished.messages.last?.text == "Finished build.")
+        await client.disconnect()
+    }
+
     // MARK: - 7. MainActor UnkernelACPStore & UnkernelStore.shouldKeepScreenAwake
 
     @MainActor
