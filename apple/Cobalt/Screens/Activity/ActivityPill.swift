@@ -1,5 +1,8 @@
 import CobaltKit
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // The activity pill (apple 03-PHASE3 3.4.1): the one way into what capystore is doing and how it is connected, on every iPhone and
 // iPad screen that has a toolbar. It replaces the queue button and its count (`QueueToolbarItem` keeps its name and init, so the
@@ -40,7 +43,7 @@ enum ActivityInk {
 struct ActivityPill: View {
     let model: AppModel
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let summary = model.activity.summary
@@ -49,7 +52,8 @@ struct ActivityPill: View {
             ActivitySheetRoute.shared.segment = state.segment
             model.showQueue()
         } label: {
-            iconBadge(state)
+            pillImage(state)
+                .foregroundStyle(ink(state))
         }
         .accessibilityIdentifier("activity.pill")
         .accessibilityLabel(Copy.Activity.pillA11yLabel)
@@ -62,92 +66,52 @@ struct ActivityPill: View {
         }
     }
 
-    /// Fixed-footprint icon + micro-badge so the toolbar item stays strictly icon-sized on both horizontal bars and
-    /// iPhone Duo's Vertical Controls side rail (variable-width animated text in `.topBarTrailing` stretches UIKit's
-    /// `FloatingBarHostingView` glass platter across the canvas and stalls `SwiftUITextAnimationProviderClass`).
-    private func iconBadge(_ state: ActivityPillState) -> some View {
-        ZStack {
-            symbol(state)
-        }
-        .foregroundStyle(ink(state))
-        .frame(width: 28, height: 28)
-        .overlay(alignment: .topTrailing) {
-            if let badge = badge(state) {
-                microBadge(badge.count, color: badge.color, ink: badge.ink)
-            }
-        }
-        .fixedSize()
-    }
-
-    @ViewBuilder
-    private func symbol(_ state: ActivityPillState) -> some View {
+    /// Always a pure fixed-size `Image` (plain SF Symbol or cached 22×22pt `@3x` rasterized `UIImage`) with zero
+    /// SwiftUI `Circle()`/`ZStack`/`.overlay` layout inside the `ToolbarItem` button. On iPhone Duo's Vertical Controls
+    /// side rail, custom SwiftUI shapes or overlay stacks inside `.topBarTrailing` cause UIKit's `FloatingBarHostingView`
+    /// Liquid Glass platter to expand across the canvas and displace the button content.
+    private func pillImage(_ state: ActivityPillState) -> Image {
+        let isDark = colorScheme == .dark
         switch state {
+        case .active(let count, let fraction?):
+            return Image(
+                uiImage: ActivityPillIconRenderer.progressRing(count: count, fraction: fraction, isDark: isDark)
+            )
+            .renderingMode(.original)
+        case .attention(let retries, _) where retries > 0:
+            return Image(
+                uiImage: ActivityPillIconRenderer.badgedSymbol(.attention, count: retries, isDark: isDark)
+            )
+            .renderingMode(.original)
+        case .offline(let pending) where pending > 0:
+            return Image(
+                uiImage: ActivityPillIconRenderer.badgedSymbol(.offline, count: pending, isDark: isDark)
+            )
+            .renderingMode(.original)
+        case .active(let count, nil) where count > 0:
+            return Image(
+                uiImage: ActivityPillIconRenderer.badgedSymbol(.active, count: count, isDark: isDark)
+            )
+            .renderingMode(.original)
+        case .syncing(let pending) where pending > 0:
+            return Image(
+                uiImage: ActivityPillIconRenderer.badgedSymbol(.syncing, count: pending, isDark: isDark)
+            )
+            .renderingMode(.original)
         case .attention:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 16, weight: .semibold))
+            return Image(systemName: "exclamationmark.triangle.fill")
         case .offline:
-            Image(systemName: "wifi.slash")
-                .font(.system(size: 15, weight: .semibold))
-        case .active(let count, let fraction):
-            if let fraction {
-                ZStack {
-                    Circle()
-                        .stroke(CobaltColor.text.opacity(0.22), lineWidth: 2.2)
-                    Circle()
-                        .trim(from: 0, to: max(0.08, min(1, fraction)))
-                        .stroke(CobaltColor.text, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    Text(count > 9 ? "9+" : "\(max(1, count))")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                }
-                .frame(width: 20, height: 20)
-            } else {
-                Image(systemName: "arrow.down.circle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-            }
+            return Image(systemName: "wifi.slash")
+        case .active:
+            return Image(systemName: "arrow.down.circle")
         case .syncing:
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 15, weight: .semibold))
-                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            return Image(systemName: "arrow.triangle.2.circlepath")
         case .waking:
-            Image(systemName: "circle.lefthalf.filled")
-                .font(.system(size: 16, weight: .semibold))
-                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            return Image(systemName: "circle.lefthalf.filled")
         case .idle:
             // zero noise: a quiet check, nothing to read
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 16, weight: .medium))
+            return Image(systemName: "checkmark.circle")
         }
-    }
-
-    private func badge(_ state: ActivityPillState) -> (count: Int, color: Color, ink: Color)? {
-        switch state {
-        case .attention(let retries, _):
-            return retries > 0 ? (retries, ActivityInk.bad, .white) : nil
-        case .offline(let pending):
-            return pending > 0 ? (pending, ActivityInk.bad, .white) : nil
-        case .active(let count, let fraction):
-            return fraction == nil && count > 0 ? (count, CobaltColor.text, CobaltColor.onText) : nil
-        case .syncing(let pending):
-            return pending > 0 ? (pending, ActivityInk.info, .white) : nil
-        case .waking, .idle:
-            return nil
-        }
-    }
-
-    private func microBadge(_ count: Int, color: Color, ink: Color) -> some View {
-        Text(count > 9 ? "9+" : "\(count)")
-            .font(.system(size: 9, weight: .bold, design: .rounded))
-            .monospacedDigit()
-            .foregroundStyle(ink)
-            .padding(.horizontal, 3.5)
-            .frame(minWidth: 14, minHeight: 14)
-            .background(color, in: Capsule())
-            .offset(x: 4, y: -3)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
     }
 
     private func ink(_ state: ActivityPillState) -> Color {
@@ -159,6 +123,233 @@ struct ActivityPill: View {
         case .waking: return ActivityInk.warn
         case .idle: return CobaltColor.caption
         }
+    }
+}
+
+/// Renders crisp 22×22pt `@3x` rasterized toolbar icons for badged and progress-ring `ActivityPill` states,
+/// cached by quantized key so UIKit's toolbar / iPhone Duo Vertical Controls rail receives a plain fixed-size `UIImage`.
+@MainActor
+enum ActivityPillIconRenderer {
+    static let iconPoints: CGFloat = 22
+    static let iconScale: CGFloat = 3
+    /// 2% quantization buckets across `0...1` so smooth progress updates reuse cached bitmaps.
+    static let progressSteps = 50
+
+    enum BadgedKind: Hashable {
+        case attention
+        case offline
+        case active
+        case syncing
+
+        var symbolName: String {
+            switch self {
+            case .attention: return "exclamationmark.triangle.fill"
+            case .offline: return "wifi.slash"
+            case .active: return "arrow.down.circle"
+            case .syncing: return "arrow.triangle.2.circlepath"
+            }
+        }
+
+        var symbolColor: Color {
+            switch self {
+            case .attention, .offline: return ActivityInk.bad
+            case .active: return CobaltColor.text
+            case .syncing: return ActivityInk.info
+            }
+        }
+
+        var badgeFill: Color {
+            switch self {
+            case .attention, .offline: return ActivityInk.bad
+            case .active: return CobaltColor.text
+            case .syncing: return ActivityInk.info
+            }
+        }
+
+        var badgeInk: Color {
+            switch self {
+            case .attention, .offline, .syncing: return .white
+            case .active: return CobaltColor.onText
+            }
+        }
+    }
+
+    private enum CacheKey: Hashable {
+        case progressRing(displayCount: Int, step: Int, isDark: Bool)
+        case badgedSymbol(kind: BadgedKind, displayCount: Int, isDark: Bool)
+    }
+
+    private static var cache: [CacheKey: UIImage] = [:]
+    private static let maxCacheEntries = 128
+
+    static func progressRing(count: Int, fraction: Double, isDark: Bool) -> UIImage {
+        let displayCount = min(10, max(1, count))
+        let clamped = max(0.08, min(1.0, fraction.isFinite ? fraction : 0.08))
+        let step = max(4, min(progressSteps, Int((clamped * Double(progressSteps)).rounded())))
+        let key = CacheKey.progressRing(displayCount: displayCount, step: step, isDark: isDark)
+        if let cached = cache[key] { return cached }
+
+        let image = renderProgressRing(
+            displayCount: displayCount,
+            fraction: Double(step) / Double(progressSteps),
+            isDark: isDark
+        )
+        store(image, for: key)
+        return image
+    }
+
+    static func badgedSymbol(_ kind: BadgedKind, count: Int, isDark: Bool) -> UIImage {
+        let displayCount = min(10, max(1, count))
+        let key = CacheKey.badgedSymbol(kind: kind, displayCount: displayCount, isDark: isDark)
+        if let cached = cache[key] { return cached }
+
+        let image = renderBadgedSymbol(kind, displayCount: displayCount, isDark: isDark)
+        store(image, for: key)
+        return image
+    }
+
+    private static func store(_ image: UIImage, for key: CacheKey) {
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = image
+    }
+
+    private static func rendererFormat() -> UIGraphicsImageRendererFormat {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = iconScale
+        format.opaque = false
+        format.preferredRange = .standard
+        return format
+    }
+
+    private static func roundedBoldFont(size: CGFloat) -> UIFont {
+        let base = UIFont.systemFont(ofSize: size, weight: .bold)
+        if let descriptor = base.fontDescriptor.withDesign(.rounded) {
+            return UIFont(descriptor: descriptor, size: size)
+        }
+        return base
+    }
+
+    private static func renderProgressRing(displayCount: Int, fraction: Double, isDark: Bool) -> UIImage {
+        let size = CGSize(width: iconPoints, height: iconPoints)
+        let traits = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+        let ink = UIColor(CobaltColor.text).resolvedColor(with: traits)
+        let track = ink.withAlphaComponent(0.22)
+        let label = displayCount > 9 ? "9+" : "\(displayCount)"
+
+        let rendered = UIGraphicsImageRenderer(size: size, format: rendererFormat()).image { _ in
+            let center = CGPoint(x: iconPoints / 2, y: iconPoints / 2)
+            let lineWidth: CGFloat = 2.2
+            let radius: CGFloat = 10.0 - lineWidth / 2
+
+            let trackPath = UIBezierPath(
+                arcCenter: center,
+                radius: radius,
+                startAngle: 0,
+                endAngle: .pi * 2,
+                clockwise: true
+            )
+            trackPath.lineWidth = lineWidth
+            track.setStroke()
+            trackPath.stroke()
+
+            let startAngle = -CGFloat.pi / 2
+            let endAngle = startAngle + .pi * 2 * CGFloat(fraction)
+            let arcPath = UIBezierPath(
+                arcCenter: center,
+                radius: radius,
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: true
+            )
+            arcPath.lineWidth = lineWidth
+            arcPath.lineCapStyle = .round
+            ink.setStroke()
+            arcPath.stroke()
+
+            let font = roundedBoldFont(size: displayCount > 9 ? 8.0 : 9.5)
+            let text = NSAttributedString(
+                string: label,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: ink,
+                ]
+            )
+            let textSize = text.size()
+            let origin = CGPoint(
+                x: (iconPoints - textSize.width) / 2,
+                y: (iconPoints - textSize.height) / 2
+            )
+            text.draw(at: origin)
+        }
+        return rendered.withRenderingMode(.alwaysOriginal)
+    }
+
+    private static func renderBadgedSymbol(_ kind: BadgedKind, displayCount: Int, isDark: Bool) -> UIImage {
+        let size = CGSize(width: iconPoints, height: iconPoints)
+        let traits = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+        let symbolColor = UIColor(kind.symbolColor).resolvedColor(with: traits)
+        let badgeFill = UIColor(kind.badgeFill).resolvedColor(with: traits)
+        let badgeInk = UIColor(kind.badgeInk).resolvedColor(with: traits)
+        let label = displayCount > 9 ? "9+" : "\(displayCount)"
+
+        let rendered = UIGraphicsImageRenderer(size: size, format: rendererFormat()).image { context in
+            let symbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            if let symbol = UIImage(systemName: kind.symbolName, withConfiguration: symbolConfig)?
+                .withTintColor(symbolColor, renderingMode: .alwaysOriginal)
+            {
+                let slot = CGRect(x: 0.5, y: 3.5, width: 17.5, height: 17.5)
+                let rawSize = symbol.size
+                let fitScale = min(1.0, min(slot.width / max(rawSize.width, 1), slot.height / max(rawSize.height, 1)))
+                let drawSize = CGSize(width: rawSize.width * fitScale, height: rawSize.height * fitScale)
+                let drawRect = CGRect(
+                    x: slot.midX - drawSize.width / 2,
+                    y: slot.midY - drawSize.height / 2,
+                    width: drawSize.width,
+                    height: drawSize.height
+                )
+                symbol.draw(in: drawRect)
+            }
+
+            let badgeFont = roundedBoldFont(size: displayCount > 9 ? 7.5 : 8.5)
+            let badgeText = NSAttributedString(
+                string: label,
+                attributes: [
+                    .font: badgeFont,
+                    .foregroundColor: badgeInk,
+                ]
+            )
+            let textSize = badgeText.size()
+            let pillHeight: CGFloat = 11.5
+            let pillWidth = min(16.5, max(pillHeight, ceil(textSize.width) + 4.5))
+            let pillRect = CGRect(
+                x: iconPoints - pillWidth - 0.5,
+                y: 0.5,
+                width: pillWidth,
+                height: pillHeight
+            )
+
+            // Punch a 1pt transparent halo behind the badge so it stays crisp over the underlying symbol on Liquid Glass.
+            let haloRect = pillRect.insetBy(dx: -1.0, dy: -1.0)
+            let haloPath = UIBezierPath(roundedRect: haloRect, cornerRadius: haloRect.height / 2)
+            context.cgContext.saveGState()
+            context.cgContext.setBlendMode(.clear)
+            UIColor.black.setFill()
+            haloPath.fill()
+            context.cgContext.restoreGState()
+
+            let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRect.height / 2)
+            badgeFill.setFill()
+            pillPath.fill()
+
+            let textOrigin = CGPoint(
+                x: pillRect.midX - textSize.width / 2,
+                y: pillRect.midY - textSize.height / 2
+            )
+            badgeText.draw(at: textOrigin)
+        }
+        return rendered.withRenderingMode(.alwaysOriginal)
     }
 }
 #endif
