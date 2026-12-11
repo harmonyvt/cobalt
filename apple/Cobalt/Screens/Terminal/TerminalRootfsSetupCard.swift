@@ -106,6 +106,12 @@ enum TerminalLLMStatusFormatter {
                 return "apple on-device · \(ctxK)k"
             }
             return "apple on-device · off"
+        case .onDeviceMLX:
+            if status.mlxStatus.ready, let name = status.mlxStatus.displayName {
+                let ctxK = max(1, status.mlxStatus.contextWindow / 1024)
+                return "\(name.lowercased()) · \(ctxK)k"
+            }
+            return "local mlx · unset"
         case .macLan:
             let shortModel = shortModelName(status.lanModelName)
             return status.lanBaseURL != nil ? "mac lan · \(shortModel)" : "mac lan · unset"
@@ -123,6 +129,13 @@ enum TerminalLLMStatusFormatter {
             }
             let reason = status.appleStatus.reason?.lowercased() ?? "unavailable"
             return "apple on-device · \(reason)"
+        case .onDeviceMLX:
+            if status.mlxStatus.ready, let name = status.mlxStatus.displayName {
+                let ctxK = max(1, status.mlxStatus.contextWindow / 1024)
+                return "\(name.lowercased()) · \(ctxK)k ctx · mlx"
+            }
+            let reason = status.mlxStatus.reason?.lowercased() ?? "no model selected"
+            return "local mlx · \(reason)"
         case .macLan:
             if let url = status.lanBaseURL {
                 let host = url.host ?? url.absoluteString
@@ -138,6 +151,8 @@ enum TerminalLLMStatusFormatter {
         switch preset {
         case .appleLocal:
             return status.appleStatus.available && status.running
+        case .onDeviceMLX:
+            return status.mlxStatus.ready && status.running
         case .macLan:
             return status.lanBaseURL != nil && status.running
         case .cloud:
@@ -360,22 +375,31 @@ struct TerminalRootfsSetupCard: View {
     private func importErofs(from url: URL) async {
         localError = nil
         importNote = nil
+        let startedAt = ContinuousClock.now
         do {
             let name = try await store.importRootfsImage(from: url)
+            let elapsed = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
             let bytes = store.installedImageList.first(where: { $0.name == name })?.bytes ?? 0
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .bytes(bytes),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(true),
             ])
             importNote = "imported \(name)"
             shell.showStatus("imported \(name)")
         } catch {
+            let elapsed = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .int(0),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
             ])

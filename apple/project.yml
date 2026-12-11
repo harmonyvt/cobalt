@@ -35,6 +35,12 @@ packages:
   PostHog:
     url: https://github.com/PostHog/posthog-ios
     from: "3.97.1"
+  MLXSwiftLM:
+    url: https://github.com/ml-explore/mlx-swift-lm
+    from: "3.33.0"
+  SwiftTransformers:
+    url: https://github.com/huggingface/swift-transformers
+    from: "1.4.0"
 
 targets:
   Cobalt:
@@ -57,6 +63,10 @@ targets:
     dependencies:
       - package: CobaltKit
       - package: PostHog
+      - package: MLXSwiftLM
+        products: [MLXLLM, MLXVLM, MLXLMCommon]
+      - package: SwiftTransformers
+        product: Tokenizers
       - target: CobaltShare
         embed: true
         platformFilter: iOS
@@ -129,6 +139,7 @@ targets:
         # is `<bundle id>.run.*`; the launch handler registers the wildcard (ContinuedProcessing.swift).
         BGTaskSchedulerPermittedIdentifiers:
           - com.capybaraharmony.cobalt.run.*
+          - com.capybaraharmony.cobalt.models.*
         # Mac: "save to capystore" in the right-click Services menu of every app (QuickSave.swift), on selected text
         # that holds a link and on video, image and sound files. NSPortName is the executable's name. Ignored on iOS.
         NSServices:

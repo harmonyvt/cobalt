@@ -639,6 +639,92 @@ public final class Settings {
 
     nonisolated static let unkernelLANLLMModelKey = "unkernel.llm.lanModel"
 
+    /// Selected downloadable on-device MLX model identifier (e.g. `"ternary-bonsai-2-4b"`). Defaults to `""` (Apple built-in).
+    public var localModelSelectedID: String {
+        get {
+            access(keyPath: \.localModelSelectedID)
+            return defaults.string(forKey: Settings.localModelSelectedIDKey) ?? ""
+        }
+        set {
+            withMutation(keyPath: \.localModelSelectedID) {
+                defaults.set(newValue, forKey: Settings.localModelSelectedIDKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelSelectedIDKey = "localModels.selectedID"
+
+    /// Clamped KV context window for on-device MLX models when running `fx` (default 8192).
+    public var localModelFxContextCap: Int {
+        get {
+            access(keyPath: \.localModelFxContextCap)
+            let raw = defaults.integer(forKey: Settings.localModelFxContextCapKey)
+            return raw > 0 ? raw : 8_192
+        }
+        set {
+            let clamped = max(4_096, min(32_768, newValue))
+            withMutation(keyPath: \.localModelFxContextCap) {
+                defaults.set(clamped, forKey: Settings.localModelFxContextCapKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelFxContextCapKey = "localModels.fxContextCap"
+
+    /// Whether thinking/reasoning tokens are disabled by default for `fx` tool loops on downloaded MLX models.
+    public var localModelFxDisableThinking: Bool {
+        get {
+            access(keyPath: \.localModelFxDisableThinking)
+            return defaults.object(forKey: Settings.localModelFxDisableThinkingKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.localModelFxDisableThinking) {
+                defaults.set(newValue, forKey: Settings.localModelFxDisableThinkingKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelFxDisableThinkingKey = "localModels.fxDisableThinking"
+
+    /// Whether GPU/unified-memory weights are unloaded when the app enters the background (weights stay on disk).
+    public var localModelEvictOnBackground: Bool {
+        get {
+            access(keyPath: \.localModelEvictOnBackground)
+            return defaults.object(forKey: Settings.localModelEvictOnBackgroundKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.localModelEvictOnBackground) {
+                defaults.set(newValue, forKey: Settings.localModelEvictOnBackgroundKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelEvictOnBackgroundKey = "localModels.evictOnBackground"
+
+    /// Whether multi-GB model downloads may proceed over cellular/5G without prompting. Defaults to `false`.
+    public var localModelAllowCellular: Bool {
+        get {
+            access(keyPath: \.localModelAllowCellular)
+            return defaults.object(forKey: Settings.localModelAllowCellularKey) as? Bool ?? false
+        }
+        set {
+            withMutation(keyPath: \.localModelAllowCellular) {
+                defaults.set(newValue, forKey: Settings.localModelAllowCellularKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelAllowCellularKey = "localModels.allowCellular"
+
+    /// Current MLX inference policy assembled from persisted settings.
+    public var localModelInferenceOptions: LocalModelInferenceOptions {
+        LocalModelInferenceOptions(
+            contextCap: localModelFxContextCap,
+            disableThinkingForFx: localModelFxDisableThinking,
+            evictOnBackground: localModelEvictOnBackground
+        )
+    }
+
     /// Whether Cobalt keeps the screen awake while an Unkernel PTY, command, ACP session, or rootfs download is active. Defaults to `true`.
     public var unkernelKeepScreenAwake: Bool {
         get {

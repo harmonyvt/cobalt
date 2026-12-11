@@ -1,0 +1,1538 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cobalt · Local Model Picker &amp; Background Download UX</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif);
+    color: var(--foreground, #f2f2f5);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    width: 100%;
+    max-width: 712px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* ── Host Controls (theme-aware) ── */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: calc(var(--radius, 10px) + 2px);
+    background: var(--secondary, rgba(128,128,140,.14));
+    border: 1px solid var(--border, rgba(128,128,140,.22));
+  }
+  .seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground, #9898a2);
+    font: 500 12px/1 var(--font-sans, -apple-system, sans-serif);
+    padding: 6px 10px;
+    border-radius: var(--radius, 8px);
+    cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--foreground, #fff); }
+  .seg button.active {
+    background: var(--card, rgba(255,255,255,.12));
+    color: var(--foreground, #fff);
+    box-shadow: 0 1px 3px rgba(0,0,0,.22);
+  }
+  .sub-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .toggle-pill {
+    appearance: none;
+    border: 1px solid var(--border, rgba(128,128,140,.26));
+    background: var(--secondary, rgba(128,128,140,.12));
+    color: var(--muted-foreground, #9898a2);
+    font: 500 11.5px/1 var(--font-sans, -apple-system, sans-serif);
+    padding: 6px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all .15s ease;
+  }
+  .toggle-pill:hover { color: var(--foreground, #fff); }
+  .toggle-pill.active {
+    background: var(--accent-surface, rgba(47,138,249,.18));
+    border-color: var(--ring, #2f8af9);
+    color: var(--foreground, #fff);
+  }
+  .toggle-pill .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: currentColor; opacity: .55;
+  }
+  .toggle-pill.active .dot { background: #30bd1b; opacity: 1; }
+
+  /* ── Stage & Device Bezel ── */
+  .stage {
+    display: flex;
+    justify-content: center;
+    width: 100%;
+  }
+
+  .device {
+    position: relative;
+    background: #000000;
+    color: #e1e1e1;
+    border-radius: 34px;
+    border: 2px solid #2b2b2f;
+    box-shadow: 0 18px 46px rgba(0,0,0,.45), inset 0 0 0 1px rgba(255,255,255,.06);
+    overflow: hidden;
+    display: flex;
+    width: 100%;
+    transition: max-width .22s ease;
+  }
+  .device.compact {
+    max-width: 418px;
+    min-height: 672px;
+  }
+  .device.unfolded {
+    max-width: 712px;
+    min-height: 620px;
+  }
+
+  /* ── Authentic iPhone Duo Right-Side Status Rail (from user's screenshots) ── */
+  .duo-rail {
+    width: 46px;
+    flex: 0 0 46px;
+    background: #050506;
+    border-left: 1px solid rgba(255,255,255,.06);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px 4px 16px;
+    gap: 10px;
+    user-select: none;
+  }
+  .island {
+    width: 26px;
+    height: 62px;
+    border-radius: 14px;
+    background: #000;
+    border: 1px solid rgba(255,255,255,.12);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 0;
+    transition: all .22s ease;
+  }
+  .island.active-dl {
+    height: 82px;
+    border-color: rgba(47,138,249,.55);
+    box-shadow: 0 0 14px rgba(47,138,249,.28);
+  }
+  .island-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #30bd1b;
+    box-shadow: 0 0 6px rgba(48,189,27,.6);
+  }
+  .island-ring {
+    width: 16px; height: 16px;
+  }
+  .rail-time {
+    font: 600 11px/1.1 var(--font-sans, -apple-system, sans-serif);
+    font-variant-numeric: tabular-nums;
+    color: #e1e1e1;
+    letter-spacing: -0.02em;
+  }
+  .rail-signal {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    font: 600 9px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #b8b8be;
+  }
+  .bars {
+    display: flex; align-items: flex-end; gap: 1.5px; height: 8px;
+  }
+  .bars span { width: 2px; border-radius: 1px; background: #e1e1e1; }
+  .rail-back {
+    margin-top: auto;
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    background: rgba(255,255,255,.09);
+    border: 1px solid rgba(255,255,255,.12);
+    color: #e1e1e1;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  /* ── App Content Area ── */
+  .app-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .split-panes {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .pane-left {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 14px 14px;
+    gap: 11px;
+  }
+  .pane-right {
+    width: 288px;
+    flex: 0 0 288px;
+    border-left: 1px solid rgba(255,255,255,.08);
+    background: #0b0b0c;
+    padding: 16px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .device.compact .pane-right { display: none; }
+
+  /* ── Header ── */
+  .nav-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .nav-title {
+    font: 650 18px/1.15 var(--font-sans, -apple-system, sans-serif);
+    letter-spacing: -0.02em;
+    color: #ffffff;
+  }
+  .nav-sub {
+    font: 400 11.5px/1.3 var(--font-sans, -apple-system, sans-serif);
+    color: #8f8f8f;
+    margin-top: 2px;
+  }
+  .device-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: #191919;
+    border: 1px solid rgba(255,255,255,.09);
+    font: 500 10.5px/1 var(--font-mono, ui-monospace, monospace);
+    color: #b8b8be;
+    white-space: nowrap;
+  }
+  .device-chip .led {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: #30bd1b;
+  }
+  .device-chip.tight .led { background: #f0b44c; }
+
+  /* ── RAM / Jetsam Meter Card ── */
+  .ram-card {
+    background: #161618;
+    border: 1px solid rgba(255,255,255,.07);
+    border-radius: 14px;
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .ram-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ram-label {
+    font: 600 11px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #b8b8be;
+  }
+  .ram-nums {
+    font: 500 10.5px/1 var(--font-mono, ui-monospace, monospace);
+    color: #8f8f8f;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .ram-nums strong { color: #e1e1e1; font-weight: 600; }
+  .ram-nums.warn strong { color: #f0b44c; }
+  .ram-nums.danger strong { color: #ff5c6c; }
+  .ram-bar {
+    height: 7px;
+    border-radius: 999px;
+    background: #26262a;
+    overflow: hidden;
+    display: flex;
+    gap: 1.5px;
+  }
+  .ram-seg { height: 100%; transition: width .24s ease; }
+  .ram-seg.app { background: #6b7280; }
+  .ram-seg.vm { background: #2f8af9; }
+  .ram-seg.weights { background: #b69cff; }
+  .ram-seg.kv { background: #f0b44c; }
+  .ram-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font: 400 10px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #8f8f8f;
+  }
+  .ram-legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .ram-legend i { width: 6px; height: 6px; border-radius: 2px; display: inline-block; }
+
+  /* ── Section Label ── */
+  .sec-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+  }
+  .sec-title {
+    font: 600 11px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #8f8f8f;
+    letter-spacing: 0.01em;
+  }
+  .sec-meta {
+    font: 500 10.5px/1 var(--font-mono, ui-monospace, monospace);
+    color: #6e6e75;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Model Cards List ── */
+  .model-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .model-card {
+    background: #171719;
+    border: 1px solid rgba(255,255,255,.07);
+    border-radius: 16px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    cursor: pointer;
+    transition: border-color .16s ease, background .16s ease;
+  }
+  .model-card:hover { background: #1c1c1f; border-color: rgba(255,255,255,.13); }
+  .model-card.selected {
+    background: #1a1e26;
+    border-color: rgba(47,138,249,.65);
+    box-shadow: inset 0 0 0 1px rgba(47,138,249,.22);
+  }
+  .model-card.locked {
+    opacity: .56;
+  }
+
+  .card-top {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .brand-ico {
+    width: 28px; height: 28px;
+    border-radius: 8px;
+    background: #232327;
+    border: 1px solid rgba(255,255,255,.08);
+    display: flex; align-items: center; justify-content: center;
+    flex: 0 0 28px;
+    font-size: 13px;
+  }
+  .card-head { flex: 1; min-width: 0; }
+  .card-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .card-name {
+    font: 600 13.5px/1.2 var(--font-sans, -apple-system, sans-serif);
+    color: #f4f4f6;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-size {
+    font: 500 11px/1.2 var(--font-sans, -apple-system, sans-serif);
+    color: #8f8f8f;
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-desc {
+    font: 400 11.5px/1.38 var(--font-sans, -apple-system, sans-serif);
+    color: #9b9ba3;
+  }
+
+  /* ── Capability Chips (Cobalt palette) ── */
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border-radius: 999px;
+    font: 550 10px/1.1 var(--font-sans, -apple-system, sans-serif);
+    letter-spacing: 0.01em;
+  }
+  .chip.rec { background: rgba(48,189,27,.16); color: #5ce048; }
+  .chip.best { background: rgba(48,189,27,.20); color: #6be857; }
+  .chip.think { background: #231d36; color: #b69cff; }
+  .chip.vision { background: #2a2418; color: #f0b44c; }
+  .chip.tools { background: rgba(47,138,249,.16); color: #74b2ff; }
+  .chip.warn { background: rgba(237,34,54,.17); color: #ff6b79; }
+  .chip.muted { background: #242428; color: #9c9ca4; }
+
+  /* ── Action Buttons / Progress Ring ── */
+  .act-btn {
+    appearance: none;
+    border: 1px solid rgba(255,255,255,.12);
+    background: #27272c;
+    color: #e1e1e1;
+    font: 600 11.5px/1 var(--font-sans, -apple-system, sans-serif);
+    padding: 7px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all .14s ease;
+  }
+  .act-btn:hover { background: #323238; color: #fff; }
+  .act-btn.active-use {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+  }
+  .act-btn.use-ready {
+    background: rgba(47,138,249,.18);
+    border-color: rgba(47,138,249,.45);
+    color: #7ab8ff;
+  }
+  .act-btn.paused {
+    background: #2a2418;
+    border-color: rgba(240,180,76,.45);
+    color: #f0b44c;
+  }
+  .act-btn:disabled {
+    opacity: .45;
+    cursor: not-allowed;
+  }
+
+  .ring-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    width: 30px; height: 30px;
+    cursor: pointer;
+    position: relative;
+    display: flex; align-items: center; justify-content: center;
+    flex: 0 0 30px;
+  }
+  .ring-btn svg { width: 30px; height: 30px; transform: rotate(-90deg); }
+  .ring-stop {
+    position: absolute;
+    width: 8px; height: 8px;
+    border-radius: 2px;
+    background: #e1e1e1;
+  }
+
+  /* ── Inline Download Progress Strip ── */
+  .dl-strip {
+    background: #10131a;
+    border: 1px solid rgba(47,138,249,.28);
+    border-radius: 10px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .dl-strip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font: 500 10.5px/1.2 var(--font-mono, ui-monospace, monospace);
+    color: #9ec5ff;
+    font-variant-numeric: tabular-nums;
+  }
+  .dl-bar {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255,255,255,.1);
+    overflow: hidden;
+  }
+  .dl-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #2f8af9, #69b1ff);
+    border-radius: 999px;
+    transition: width .16s linear;
+  }
+  .dl-strip-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font: 400 10px/1.2 var(--font-sans, -apple-system, sans-serif);
+    color: #7c8a9e;
+  }
+  .bg-safe-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #5ce048;
+    font-weight: 550;
+  }
+
+  /* ── Right Pane Inspector (Duo Unfolded) ── */
+  .insp-card {
+    background: #161618;
+    border: 1px solid rgba(255,255,255,.07);
+    border-radius: 14px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .insp-kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font: 400 11px/1.3 var(--font-sans, -apple-system, sans-serif);
+    color: #8f8f8f;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(255,255,255,.05);
+  }
+  .insp-kv:last-child { border-bottom: 0; padding-bottom: 0; }
+  .insp-kv code {
+    font: 500 10.5px/1.2 var(--font-mono, ui-monospace, monospace);
+    color: #d6d6dc;
+    text-align: right;
+    word-break: break-all;
+  }
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font: 500 11.5px/1.25 var(--font-sans, -apple-system, sans-serif);
+    color: #d6d6dc;
+  }
+  .switch-sub {
+    font: 400 10px/1.3 var(--font-sans, -apple-system, sans-serif);
+    color: #7e7e86;
+    margin-top: 2px;
+  }
+  .ios-switch {
+    width: 34px; height: 20px;
+    border-radius: 999px;
+    background: #333338;
+    position: relative;
+    cursor: pointer;
+    flex: 0 0 34px;
+    border: 0;
+    transition: background .16s ease;
+  }
+  .ios-switch.on { background: #30bd1b; }
+  .ios-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform .16s ease;
+  }
+  .ios-switch.on::after { transform: translateX(14px); }
+
+  /* ── Chat Quick-Switcher Overlay View ── */
+  .chat-scene {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    padding: 14px;
+    gap: 10px;
+    position: relative;
+  }
+  .chat-pill-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .glass-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    background: rgba(255,255,255,.09);
+    backdrop-filter: blur(18px);
+    border: 1px solid rgba(255,255,255,.14);
+    color: #ffffff;
+    font: 600 12px/1 var(--font-sans, -apple-system, sans-serif);
+    cursor: pointer;
+  }
+  .glass-popover {
+    background: rgba(26,26,30,.94);
+    backdrop-filter: blur(22px);
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 18px;
+    padding: 8px;
+    box-shadow: 0 18px 40px rgba(0,0,0,.6);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: background .12s ease;
+  }
+  .pop-row:hover { background: rgba(255,255,255,.07); }
+  .pop-row.active { background: rgba(47,138,249,.16); }
+  .pop-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .pop-title { font: 600 12.5px/1.15 var(--font-sans, -apple-system, sans-serif); color: #f2f2f5; }
+  .pop-sub { font: 400 10.5px/1.2 var(--font-sans, -apple-system, sans-serif); color: #8f8f8f; }
+  .chat-bubbles {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: auto;
+    opacity: .65;
+  }
+  .bubble-u {
+    align-self: flex-end;
+    background: #2f8af9;
+    color: #fff;
+    padding: 8px 11px;
+    border-radius: 15px 15px 4px 15px;
+    font: 450 12px/1.35 var(--font-sans, -apple-system, sans-serif);
+    max-width: 82%;
+  }
+  .bubble-a {
+    align-self: flex-start;
+    background: #1a1a1d;
+    border: 1px solid rgba(255,255,255,.07);
+    color: #d8d8de;
+    padding: 8px 11px;
+    border-radius: 15px 15px 15px 4px;
+    font: 450 12px/1.35 var(--font-sans, -apple-system, sans-serif);
+    max-width: 88%;
+  }
+  .composer-mock {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #161618;
+    border: 1px solid rgba(255,255,255,.1);
+    border-radius: 999px;
+    padding: 8px 12px;
+    font: 400 12px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #6e6e75;
+  }
+
+  /* ── Lock Screen / Background Download Simulation View ── */
+  .lock-scene {
+    flex: 1;
+    background: radial-gradient(circle at 30% 18%, #1d2842 0%, #0b0d14 55%, #050507 100%);
+    padding: 18px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .lock-clock {
+    text-align: center;
+    margin: 6px 0 4px;
+  }
+  .lock-date { font: 500 12px/1.2 var(--font-sans, -apple-system, sans-serif); color: rgba(255,255,255,.72); }
+  .lock-time { font: 700 44px/1.05 var(--font-sans, -apple-system, sans-serif); color: #fff; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+
+  .live-activity {
+    background: rgba(22, 24, 30, .86);
+    backdrop-filter: blur(20px);
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 20px;
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    box-shadow: 0 12px 30px rgba(0,0,0,.45);
+  }
+  .la-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .la-app {
+    display: inline-flex; align-items: center; gap: 7px;
+    font: 600 12px/1 var(--font-sans, -apple-system, sans-serif);
+    color: #fff;
+  }
+  .la-icon {
+    width: 22px; height: 22px; border-radius: 6px;
+    background: linear-gradient(135deg, #2f8af9, #1b5ec7);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px;
+  }
+  .la-badge {
+    font: 550 10px/1 var(--font-mono, ui-monospace, monospace);
+    padding: 3px 7px; border-radius: 999px;
+    background: rgba(48,189,27,.18); color: #5ce048;
+  }
+  .la-pipeline {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .pipe-step {
+    background: rgba(255,255,255,.05);
+    border: 1px solid rgba(255,255,255,.08);
+    border-radius: 10px;
+    padding: 7px 8px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .pipe-step.done { border-color: rgba(48,189,27,.45); background: rgba(48,189,27,.1); }
+  .pipe-step.now { border-color: rgba(47,138,249,.6); background: rgba(47,138,249,.14); }
+  .pipe-k { font: 600 10px/1.1 var(--font-mono, ui-monospace, monospace); color: #d6d6dc; }
+  .pipe-v { font: 400 9.5px/1.2 var(--font-sans, -apple-system, sans-serif); color: #8f8f99; }
+
+  /* ── 5G Confirmation Sheet Overlay ── */
+  .sheet-scrim {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,.64);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 12px;
+    z-index: 20;
+  }
+  .sheet-card {
+    width: 100%;
+    max-width: 350px;
+    background: #1c1c20;
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 22px;
+    padding: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 20px 44px rgba(0,0,0,.65);
+  }
+  .sheet-title { font: 650 15px/1.2 var(--font-sans, -apple-system, sans-serif); color: #fff; }
+  .sheet-body { font: 400 12px/1.4 var(--font-sans, -apple-system, sans-serif); color: #9c9ca6; }
+  .sheet-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+  .sheet-btn {
+    appearance: none; border: 0; border-radius: 12px; padding: 10px 12px;
+    font: 600 12.5px/1 var(--font-sans, -apple-system, sans-serif);
+    cursor: pointer;
+  }
+  .sheet-btn.primary { background: #fff; color: #000; }
+  .sheet-btn.secondary { background: #2a2a30; color: #e1e1e1; }
+
+  /* ── Footer hint ── */
+  .hint-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font: 400 11.5px/1.35 var(--font-sans, -apple-system, sans-serif);
+    color: var(--muted-foreground, #8f8f99);
+    padding: 0 2px;
+  }
+  .hint-bar code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--secondary, rgba(128,128,140,.16));
+    color: var(--foreground, #e1e1e1);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- Host Theme Controls -->
+  <div class="controls">
+    <div class="seg" role="tablist" aria-label="Screen">
+      <button class="active" data-view="picker">model picker</button>
+      <button data-view="chat">chat switcher</button>
+      <button data-view="background">background download</button>
+    </div>
+    <div class="seg" role="tablist" aria-label="Device">
+      <button data-device="duo-outer">iphone duo · outer</button>
+      <button class="active" data-device="duo-unfolded">iphone duo · unfolded</button>
+      <button data-device="iphone-8gb">8 gb iphone</button>
+    </div>
+  </div>
+
+  <div class="sub-controls">
+    <button class="toggle-pill active" id="btn-vm"><span class="dot"></span>unkernel vm running (0.7 gb)</button>
+    <button class="toggle-pill" id="btn-5g"><span class="dot"></span>on 5g cellular</button>
+    <button class="toggle-pill" id="btn-ctx"><span class="dot"></span>fx context cap: <span id="ctx-val">8k</span></button>
+  </div>
+
+  <!-- Simulated Cobalt Device -->
+  <div class="stage">
+    <div class="device compact" id="device">
+      <div class="app-body" id="app-body"></div>
+      <div class="duo-rail" aria-hidden="true">
+        <div class="island" id="island">
+          <div class="island-dot"></div>
+          <svg class="island-ring" id="island-ring" viewBox="0 0 24 24" style="display:none">
+            <circle cx="12" cy="12" r="9" fill="none" stroke="rgba(255,255,255,.18)" stroke-width="2.6"/>
+            <circle id="island-arc" cx="12" cy="12" r="9" fill="none" stroke="#2f8af9" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="56.5" stroke-dashoffset="56.5" transform="rotate(-90 12 12)"/>
+          </svg>
+        </div>
+        <div class="rail-time">11:19</div>
+        <div class="rail-signal">
+          <div class="bars">
+            <span style="height:3px"></span>
+            <span style="height:5px"></span>
+            <span style="height:6.5px"></span>
+            <span style="height:8px"></span>
+          </div>
+          <span id="rail-net">wi-fi</span>
+        </div>
+        <div class="rail-back" title="Back">‹</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hint-bar">
+    <span>interactive: click <code>download</code>, pause/resume rings, switch active models, or toggle <code>unkernel vm</code> &amp; <code>5g</code>.</span>
+    <span id="storage-summary">on-device storage: 2.05 gb used</span>
+  </div>
+</div>
+
+<script>
+(() => {
+  const MODELS = [
+    {
+      id: 'apple-afm',
+      brand: '',
+      brandBg: '#1e2430',
+      name: 'apple on-device',
+      subtitle: 'afm 3 core · built-in · 0 mb jetsam',
+      desc: 'runs in apple system daemon. instant startup, zero download, always safe beside unkernel.',
+      sizeGB: 0,
+      weightsRAM: 0,
+      kv8k: 0,
+      kv16k: 0,
+      repo: 'SystemLanguageModel.default',
+      license: 'Apple SDK (iOS 27)',
+      parser: 'FoundationModels native',
+      minRAM: 8,
+      chips: [
+        { cls: 'rec', text: 'built-in' },
+        { cls: 'vision', text: 'vision' },
+        { cls: 'tools', text: 'tools' }
+      ],
+      state: 'installed',
+      progress: 1,
+      filesDone: 1,
+      filesTotal: 1,
+      verifyPct: 1,
+      thinkingDefault: false
+    },
+    {
+      id: 'bonsai2-4b',
+      brand: '⚡',
+      brandBg: '#1f2b22',
+      name: 'ternary bonsai 2 (4b)',
+      subtitle: '2.05 gb · prismml · recommended for duo',
+      desc: '1.58-bit hadamard ternary qwen 3.5 4b + fp16 vision tower. best balance of tools, vision, and jetsam headroom.',
+      sizeGB: 2.05,
+      weightsRAM: 2.15,
+      kv8k: 0.75,
+      kv16k: 1.35,
+      repo: 'prism-ml/Ternary-Bonsai-2-4B-mlx-2bit',
+      license: 'Apache 2.0',
+      parser: 'mlx-swift-lm (.qwen35)',
+      minRAM: 8,
+      chips: [
+        { cls: 'rec', text: 'recommended' },
+        { cls: 'think', text: 'thinking' },
+        { cls: 'vision', text: 'vision' },
+        { cls: 'tools', text: 'fx tools' }
+      ],
+      state: 'installed',
+      progress: 1,
+      filesDone: 6,
+      filesTotal: 6,
+      verifyPct: 1,
+      thinkingDefault: false
+    },
+    {
+      id: 'bonsai2-9b',
+      brand: '⚡',
+      brandBg: '#272030',
+      name: 'ternary bonsai 2 (9b)',
+      subtitle: '3.46 gb · prismml · iphone duo / 12 gb+',
+      desc: 'flagship 9b model compressed to fit a 12 gb phone process cap. best offline coding & reasoning on duo.',
+      sizeGB: 3.46,
+      weightsRAM: 3.55,
+      kv8k: 1.05,
+      kv16k: 1.55,
+      repo: 'prism-ml/Ternary-Bonsai-2-9B-mlx-2bit',
+      license: 'Apache 2.0',
+      parser: 'mlx-swift-lm (.qwen35)',
+      minRAM: 12,
+      chips: [
+        { cls: 'best', text: 'best on duo' },
+        { cls: 'think', text: 'thinking' },
+        { cls: 'vision', text: 'vision' },
+        { cls: 'warn', text: 'high cpu' }
+      ],
+      state: 'downloading',
+      progress: 0.62,
+      filesDone: 4,
+      filesTotal: 6,
+      verifyPct: 0,
+      thinkingDefault: false
+    },
+    {
+      id: 'qwen35-2b',
+      brand: '✦',
+      brandBg: '#201e33',
+      name: 'qwen 3.5 (2b)',
+      subtitle: '1.72 gb · alibaba qwen · 4-bit mlx',
+      desc: 'fast all-rounder for capystore photo/frame captioning and chat. low thermal load.',
+      sizeGB: 1.72,
+      weightsRAM: 1.80,
+      kv8k: 0.55,
+      kv16k: 0.95,
+      repo: 'mlx-community/Qwen3.5-2B-MLX-4bit',
+      license: 'Apache 2.0',
+      parser: 'mlx-swift-lm (.qwen35)',
+      minRAM: 8,
+      chips: [
+        { cls: 'muted', text: 'fast' },
+        { cls: 'vision', text: 'vision' },
+        { cls: 'tools', text: 'chat' }
+      ],
+      state: 'available',
+      progress: 0,
+      filesDone: 0,
+      filesTotal: 5,
+      verifyPct: 0,
+      thinkingDefault: false
+    },
+    {
+      id: 'lfm3-17b',
+      brand: '◈',
+      brandBg: '#1d272c',
+      name: 'lfm 3 (1.7b)',
+      subtitle: '0.97 gb · liquid ai · 4-bit mlx',
+      desc: 'ultra-light tri-hybrid (only 6/24 layers cache kv). fast structured json & tool calls beside unkernel.',
+      sizeGB: 0.97,
+      weightsRAM: 1.05,
+      kv8k: 0.28,
+      kv16k: 0.52,
+      repo: 'LiquidAI/LFM3-1.7B-MLX-4bit',
+      license: 'LFM Open v1.0 (<$10M)',
+      parser: 'mlx-swift-lm (.lfm2 / xml)',
+      minRAM: 8,
+      chips: [
+        { cls: 'muted', text: 'ultra-light' },
+        { cls: 'think', text: 'thinking' },
+        { cls: 'tools', text: 'tools' }
+      ],
+      state: 'available',
+      progress: 0,
+      filesDone: 0,
+      filesTotal: 4,
+      verifyPct: 0,
+      thinkingDefault: false
+    },
+    {
+      id: 'ministral3-3b',
+      brand: 'M',
+      brandBg: '#2e1f19',
+      name: 'ministral 3 (3b)',
+      subtitle: '2.64 gb · mistral ai · instruct + vision',
+      desc: 'apache-licensed edge multimodal instruct model with crisp schema adherence at low temperature.',
+      sizeGB: 2.64,
+      weightsRAM: 2.80,
+      kv8k: 0.85,
+      kv16k: 1.45,
+      repo: 'mistralai/Ministral-3-3B-Instruct-2512 (MLX)',
+      license: 'Apache 2.0',
+      parser: 'mlx-swift-lm (.mistral)',
+      minRAM: 10,
+      chips: [
+        { cls: 'vision', text: 'vision' },
+        { cls: 'tools', text: 'tools' },
+        { cls: 'muted', text: 'apache' }
+      ],
+      state: 'available',
+      progress: 0,
+      filesDone: 0,
+      filesTotal: 6,
+      verifyPct: 0,
+      thinkingDefault: false
+    }
+  ];
+
+  const state = {
+    view: 'picker', // picker | chat | background
+    device: 'duo-unfolded', // duo-outer | duo-unfolded | iphone-8gb
+    activeModelId: 'bonsai2-4b',
+    inspectedId: 'bonsai2-9b',
+    vmRunning: true,
+    on5G: false,
+    ctxCap: '8k',
+    pending5GModelId: null,
+    bgPhase: 'downloading', // downloading | verifying | ready
+    fxThinkingOff: true
+  };
+
+  function getDeviceSpec() {
+    if (state.device === 'iphone-8gb') {
+      return { label: 'iphone 15 pro · 8 gb', physical: 8.0, procCap: 4.5, ramClass: 8 };
+    }
+    return { label: 'iphone duo · 12 gb', physical: 12.0, procCap: 6.0, ramClass: 12 };
+  }
+
+  function getModel(id) { return MODELS.find(m => m.id === id); }
+
+  function calcRam(model) {
+    const app = 0.25;
+    const vm = state.vmRunning ? 0.70 : 0.0;
+    const weights = model.weightsRAM;
+    const kv = state.ctxCap === '16k' ? model.kv16k : model.kv8k;
+    const procTotal = app + weights + kv;
+    const combined = procTotal + vm;
+    return { app, vm, weights, kv, procTotal, combined };
+  }
+
+  function renderRamCard(model) {
+    const dev = getDeviceSpec();
+    const r = calcRam(model);
+    const pct = v => Math.min(100, (v / dev.procCap) * 100).toFixed(1) + '%';
+    const ratio = r.procTotal / dev.procCap;
+    const statusCls = ratio > 0.92 ? 'danger' : ratio > 0.78 ? 'warn' : '';
+    const headroom = Math.max(0, dev.procCap - r.procTotal).toFixed(2);
+    return `
+      <div class="ram-card">
+        <div class="ram-top">
+          <span class="ram-label">jetsam · ${model.name}</span>
+          <span class="ram-nums ${statusCls}"><strong>${r.procTotal.toFixed(2)}g</strong> / ${dev.procCap.toFixed(1)}g cap</span>
+        </div>
+        <div class="ram-bar">
+          <div class="ram-seg app" style="width:${pct(r.app)}"></div>
+          <div class="ram-seg weights" style="width:${pct(r.weights)}"></div>
+          <div class="ram-seg kv" style="width:${pct(r.kv)}"></div>
+        </div>
+        <div class="ram-legend">
+          <span><i style="background:#6b7280"></i>app ${r.app.toFixed(2)}g</span>
+          <span><i style="background:#b69cff"></i>weights ${r.weights.toFixed(2)}g</span>
+          <span><i style="background:#f0b44c"></i>${state.ctxCap} kv ${r.kv.toFixed(2)}g</span>
+          ${state.vmRunning ? `<span><i style="background:#2f8af9"></i>vm webcontent 0.70g (separate)</span>` : ''}
+          <span style="margin-left:auto;color:${ratio > 0.92 ? '#ff6b79' : '#5ce048'}">${headroom}g free</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function ringSvg(progress) {
+    const circ = 2 * Math.PI * 11;
+    const offset = circ * (1 - progress);
+    return `
+      <svg viewBox="0 0 28 28">
+        <circle cx="14" cy="14" r="11" fill="none" stroke="rgba(255,255,255,.14)" stroke-width="2.6"/>
+        <circle cx="14" cy="14" r="11" fill="none" stroke="#2f8af9" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>
+      </svg>
+      <span class="ring-stop"></span>
+    `;
+  }
+
+  function renderModelRow(m) {
+    const dev = getDeviceSpec();
+    const tooBig = m.minRAM > dev.ramClass;
+    const isActive = state.activeModelId === m.id;
+    const isSelected = state.device === 'duo-unfolded' ? state.inspectedId === m.id : isActive;
+
+    let actionHtml = '';
+    if (tooBig) {
+      actionHtml = `<button class="act-btn" disabled>12 gb+</button>`;
+    } else if (m.state === 'installed') {
+      actionHtml = isActive
+        ? `<button class="act-btn active-use" data-act="use" data-id="${m.id}">active ✓</button>`
+        : `<button class="act-btn use-ready" data-act="use" data-id="${m.id}">use</button>`;
+    } else if (m.state === 'downloading') {
+      actionHtml = `<button class="ring-btn" title="Pause download (saves resumeData)" data-act="pause" data-id="${m.id}">${ringSvg(m.progress)}</button>`;
+    } else if (m.state === 'verifying') {
+      actionHtml = `<button class="act-btn" disabled>sha-256…</button>`;
+    } else if (m.state === 'paused') {
+      actionHtml = `<button class="act-btn paused" data-act="resume" data-id="${m.id}">resume</button>`;
+    } else {
+      actionHtml = `<button class="act-btn" data-act="download" data-id="${m.id}">download</button>`;
+    }
+
+    let dlStrip = '';
+    if (m.state === 'downloading') {
+      const doneGB = (m.sizeGB * m.progress).toFixed(2);
+      const pctInt = Math.round(m.progress * 100);
+      dlStrip = `
+        <div class="dl-strip">
+          <div class="dl-strip-row">
+            <span>shard ${Math.min(m.filesTotal, Math.max(1, Math.ceil(m.progress * m.filesTotal)))}/${m.filesTotal} · ${doneGB} / ${m.sizeGB.toFixed(2)} gb</span>
+            <span>${pctInt}%</span>
+          </div>
+          <div class="dl-bar"><div class="dl-bar-fill" style="width:${pctInt}%"></div></div>
+          <div class="dl-strip-foot">
+            <span class="bg-safe-badge">● background session · safe to leave app</span>
+            <span>~38 mb/s</span>
+          </div>
+        </div>
+      `;
+    } else if (m.state === 'paused') {
+      const doneGB = (m.sizeGB * m.progress).toFixed(2);
+      dlStrip = `
+        <div class="dl-strip" style="border-color:rgba(240,180,76,.35);background:#17140d">
+          <div class="dl-strip-row" style="color:#f0b44c">
+            <span>paused at ${doneGB} / ${m.sizeGB.toFixed(2)} gb</span>
+            <span>resumeData saved</span>
+          </div>
+        </div>
+      `;
+    } else if (m.state === 'verifying') {
+      dlStrip = `
+        <div class="dl-strip" style="border-color:rgba(48,189,27,.35);background:#0f1710">
+          <div class="dl-strip-row" style="color:#5ce048">
+            <span>verifying lfs sha-256 (BGContinuedProcessingTask)…</span>
+            <span>${Math.round(m.verifyPct * 100)}%</span>
+          </div>
+          <div class="dl-bar"><div class="dl-bar-fill" style="width:${Math.round(m.verifyPct * 100)}%;background:#30bd1b"></div></div>
+        </div>
+      `;
+    }
+
+    const chips = m.chips.map(c => `<span class="chip ${c.cls}">${c.text}</span>`).join('');
+    return `
+      <div class="model-card ${isSelected ? 'selected' : ''} ${tooBig ? 'locked' : ''}" data-select="${m.id}">
+        <div class="card-top">
+          <div class="brand-ico" style="background:${m.brandBg}">${m.brand}</div>
+          <div class="card-head">
+            <div class="card-name-row">
+              <div class="card-name">${m.name}</div>
+            </div>
+            <div class="card-size">${m.subtitle}</div>
+          </div>
+          ${actionHtml}
+        </div>
+        <div class="card-desc">${m.desc}</div>
+        <div class="chips">${chips}${tooBig ? `<span class="chip warn">requires 12 gb+ (hidden on 8 gb)</span>` : ''}</div>
+        ${dlStrip}
+      </div>
+    `;
+  }
+
+  function renderInspector(m) {
+    const dev = getDeviceSpec();
+    return `
+      <div class="pane-right">
+        <div class="nav-header">
+          <div>
+            <div class="nav-title" style="font-size:15px">${m.name}</div>
+            <div class="nav-sub">model inspector · duo split</div>
+          </div>
+        </div>
+        ${renderRamCard(m)}
+        <div class="insp-card">
+          <div class="sec-title">manifest &amp; runtime</div>
+          <div class="insp-kv"><span>repo</span><code>${m.repo}</code></div>
+          <div class="insp-kv"><span>runtime</span><code>${m.parser}</code></div>
+          <div class="insp-kv"><span>license</span><code>${m.license}</code></div>
+          <div class="insp-kv"><span>download api</span><code>…bg.local-models</code></div>
+          <div class="insp-kv"><span>icloud backup</span><code>excluded = true</code></div>
+        </div>
+        <div class="insp-card">
+          <div class="sec-title">fx agent defaults</div>
+          <div class="switch-row">
+            <div>
+              <div>disable thinking for fx</div>
+              <div class="switch-sub">avoids 3k+ token loops · temp 0.7 · penalty 1.5</div>
+            </div>
+            <button class="ios-switch ${state.fxThinkingOff ? 'on' : ''}" id="sw-think"></button>
+          </div>
+          <div class="switch-row">
+            <div>
+              <div>evict weights on background</div>
+              <div class="switch-sub">frees ${m.weightsRAM.toFixed(1)} gb immediately, keeps files on disk</div>
+            </div>
+            <button class="ios-switch on"></button>
+          </div>
+        </div>
+        ${m.state === 'installed' && m.sizeGB > 0 ? `
+          <button class="act-btn" style="color:#ff6b79;border-color:rgba(237,34,54,.35);background:rgba(237,34,54,.12);padding:9px" data-act="delete" data-id="${m.id}">delete weights (free ${m.sizeGB.toFixed(2)} gb)</button>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function renderPickerView() {
+    const dev = getDeviceSpec();
+    const active = getModel(state.activeModelId);
+    const inspected = getModel(state.inspectedId) || active;
+    const rows = MODELS.filter(m => !(state.device === 'iphone-8gb' && m.id === 'ministral3-3b')).map(renderModelRow).join('');
+    return `
+      <div class="split-panes">
+        <div class="pane-left">
+          <div class="nav-header">
+            <div>
+              <div class="nav-title">on-device models</div>
+              <div class="nav-sub">downloads continue in background · zero lock-in</div>
+            </div>
+            <div class="device-chip ${state.device === 'iphone-8gb' ? 'tight' : ''}"><span class="led"></span>${dev.label}</div>
+          </div>
+          ${state.device !== 'duo-unfolded' ? renderRamCard(active) : ''}
+          <div class="sec-row">
+            <span class="sec-title">curated mlx catalog</span>
+            <span class="sec-meta">${MODELS.filter(m => m.state === 'installed').length} ready</span>
+          </div>
+          <div class="model-list">${rows}</div>
+        </div>
+        ${renderInspector(inspected)}
+      </div>
+    `;
+  }
+
+  function renderChatView() {
+    const active = getModel(state.activeModelId);
+    const ready = MODELS.filter(m => m.state === 'installed');
+    const popRows = ready.map(m => `
+      <div class="pop-row ${m.id === state.activeModelId ? 'active' : ''}" data-act="use" data-id="${m.id}">
+        <div class="pop-left">
+          <div class="pop-title">${m.brand} ${m.name}</div>
+          <div class="pop-sub">${m.subtitle}</div>
+        </div>
+        <span style="font-size:12px;color:${m.id === state.activeModelId ? '#2f8af9' : '#555'}">${m.id === state.activeModelId ? '✓' : ''}</span>
+      </div>
+    `).join('');
+
+    return `
+      <div class="chat-scene">
+        <div class="chat-pill-bar">
+          <div class="glass-pill">✦ ${active.name} ▾</div>
+          <div class="device-chip"><span class="led"></span>${state.vmRunning ? 'unkernel + fx' : 'standalone vision'}</div>
+        </div>
+
+        <div class="glass-popover">
+          <div class="sec-row" style="padding:4px 8px 2px">
+            <span class="sec-title">switch model for this chat</span>
+            <span class="sec-meta">1-tap swap</span>
+          </div>
+          ${popRows}
+          <div class="pop-row" style="border-top:1px solid rgba(255,255,255,.07);margin-top:2px;padding-top:9px">
+            <div class="pop-left">
+              <div class="pop-title">⌁ mac lan · qwen3-coder:30b</div>
+              <div class="pop-sub">proxied via cobalt-llm.internal · 32k ctx</div>
+            </div>
+            <span class="chip muted">lan</span>
+          </div>
+          <div class="pop-row" data-goto="picker">
+            <div class="pop-left">
+              <div class="pop-title" style="color:#74b2ff">+ manage &amp; download models…</div>
+              <div class="pop-sub">bonsai 2 (9b) downloading · ${Math.round(getModel('bonsai2-9b').progress * 100)}% in background</div>
+            </div>
+            <span style="color:#74b2ff">›</span>
+          </div>
+        </div>
+
+        <div class="chat-bubbles">
+          <div class="bubble-u">caption the 4 screenshots i just saved and tag any receipts</div>
+          <div class="bubble-a">using <strong>${active.name}</strong> locally (0 bytes sent to cloud). found 2 receipts and 2 ui captures — tagged in your library.</div>
+        </div>
+        <div class="composer-mock">
+          <span>ask fx or drop media…</span>
+          <span style="margin-left:auto;color:#b69cff;font-size:11px">● offline ready</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderBackgroundView() {
+    const dl = getModel('bonsai2-9b');
+    const pct = dl.state === 'installed' ? 100 : Math.round(dl.progress * 100);
+    const doneGB = (dl.sizeGB * (pct / 100)).toFixed(2);
+    const s1 = dl.state === 'downloading' ? 'now' : 'done';
+    const s2 = dl.state === 'verifying' ? 'now' : (dl.state === 'installed' ? 'done' : '');
+    const s3 = dl.state === 'installed' ? 'done' : '';
+    return `
+      <div class="lock-scene">
+        <div class="lock-clock">
+          <div class="lock-date">friday, december 11 · app closed / locked</div>
+          <div class="lock-time">11:24</div>
+        </div>
+
+        <div class="live-activity">
+          <div class="la-head">
+            <div class="la-app"><span class="la-icon">⬇</span>capystore · model download</div>
+            <span class="la-badge">${dl.state === 'installed' ? 'ready' : dl.state === 'verifying' ? 'BGContinuedProcessing' : 'nsurlsessiond'}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline">
+            <span style="font:600 13.5px/1.2 var(--font-sans);color:#fff">${dl.name}</span>
+            <span style="font:600 12px/1 var(--font-mono);color:#7ab8ff;font-variant-numeric:tabular-nums">${pct}%</span>
+          </div>
+          <div class="dl-bar" style="height:6px"><div class="dl-bar-fill" style="width:${pct}%;${dl.state === 'installed' ? 'background:#30bd1b' : ''}"></div></div>
+          <div class="dl-strip-foot" style="color:#a4adbe">
+            <span>${doneGB} / ${dl.sizeGB.toFixed(2)} gb · shard ${Math.min(6, Math.max(1, Math.ceil((pct/100)*6)))}/6</span>
+            <span>${dl.state === 'installed' ? 'verified & installed' : dl.state === 'verifying' ? 'hashing 1 mb chunks' : '~42 sec left'}</span>
+          </div>
+
+          <div class="la-pipeline">
+            <div class="pipe-step ${s1}">
+              <div class="pipe-k">1. urlsession.bg</div>
+              <div class="pipe-v">out-of-process · survives kill &amp; lock</div>
+            </div>
+            <div class="pipe-step ${s2}">
+              <div class="pipe-k">2. wake + sha-256</div>
+              <div class="pipe-v">BGContinuedProcessing streaming verify</div>
+            </div>
+            <div class="pipe-step ${s3}">
+              <div class="pipe-k">3. atomic install</div>
+              <div class="pipe-v">staging → installed + notify</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="insp-card" style="background:rgba(20,20,24,.78);border-color:rgba(255,255,255,.1)">
+          <div class="sec-title">cobalt wake routing (verified)</div>
+          <div class="insp-kv"><span>session id</span><code>com.capybaraharmony.cobalt.bg.local-models</code></div>
+          <div class="insp-kv"><span>swiftui hook</span><code>CobaltApp .backgroundTask(.urlSession)</code></div>
+          <div class="insp-kv"><span>resume safety</span><code>resumeData + 403/410 fresh-url retry</code></div>
+          <div class="insp-kv"><span>storage</span><code>AppSupport/LocalModels (no iCloud)</code></div>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:auto">
+          <button class="act-btn active-use" style="flex:1;padding:10px" id="btn-sim-bg">${dl.state === 'installed' ? 'replay background download' : 'fast-forward to verify → install'}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function render5GSheet() {
+    if (!state.pending5GModelId) return '';
+    const m = getModel(state.pending5GModelId);
+    return `
+      <div class="sheet-scrim">
+        <div class="sheet-card">
+          <div class="sheet-title">download ${m.sizeGB.toFixed(2)} gb over 5g?</div>
+          <div class="sheet-body"><strong>${m.name}</strong> is over 1 gb. you can queue it to start automatically on wi-fi, or download now over cellular in the background.</div>
+          <div class="sheet-actions">
+            <button class="sheet-btn primary" data-5g="now">download on 5g now</button>
+            <button class="sheet-btn secondary" data-5g="wifi">wait for wi-fi (discretionary)</button>
+            <button class="sheet-btn secondary" style="background:transparent;color:#8f8f99" data-5g="cancel">cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function updateChrome() {
+    const devEl = document.getElementById('device');
+    devEl.className = 'device ' + (state.device === 'duo-unfolded' ? 'unfolded' : 'compact');
+    document.getElementById('rail-net').textContent = state.on5G ? '5G' : 'wi-fi';
+
+    const anyDl = MODELS.find(m => m.state === 'downloading' || m.state === 'verifying');
+    const island = document.getElementById('island');
+    const ring = document.getElementById('island-ring');
+    const arc = document.getElementById('island-arc');
+    if (anyDl) {
+      island.classList.add('active-dl');
+      ring.style.display = 'block';
+      const p = anyDl.state === 'verifying' ? 1 : anyDl.progress;
+      arc.setAttribute('stroke-dashoffset', (56.5 * (1 - p)).toFixed(1));
+      arc.setAttribute('stroke', anyDl.state === 'verifying' ? '#30bd1b' : '#2f8af9');
+    } else {
+      island.classList.remove('active-dl');
+      ring.style.display = 'none';
+    }
+
+    const used = MODELS.filter(m => m.state === 'installed').reduce((s, m) => s + m.sizeGB, 0);
+    document.getElementById('storage-summary').textContent = `on-device storage: ${used.toFixed(2)} gb used · excluded from icloud`;
+  }
+
+  function render() {
+    const body = document.getElementById('app-body');
+    let html = '';
+    if (state.view === 'picker') html = renderPickerView();
+    else if (state.view === 'chat') html = renderChatView();
+    else html = renderBackgroundView();
+    body.innerHTML = html + render5GSheet();
+    updateChrome();
+    bindInnerEvents();
+  }
+
+  function startDownload(m) {
+    m.state = 'downloading';
+    if (m.progress >= 1) m.progress = 0.04;
+    render();
+  }
+
+  function bindInnerEvents() {
+    document.querySelectorAll('[data-select]').forEach(el => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        state.inspectedId = el.dataset.select;
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-act]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        const m = getModel(btn.dataset.id);
+        if (!m) return;
+        if (act === 'use') {
+          state.activeModelId = m.id;
+          state.inspectedId = m.id;
+        } else if (act === 'download') {
+          if (state.on5G && m.sizeGB > 1.0) {
+            state.pending5GModelId = m.id;
+          } else {
+            startDownload(m);
+          }
+        } else if (act === 'pause') {
+          m.state = 'paused';
+        } else if (act === 'resume') {
+          m.state = 'downloading';
+        } else if (act === 'delete') {
+          m.state = 'available';
+          m.progress = 0;
+          if (state.activeModelId === m.id) state.activeModelId = 'apple-afm';
+        }
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-goto]').forEach(el => {
+      el.addEventListener('click', () => {
+        state.view = el.dataset.goto;
+        syncTopSegs();
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-5g]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const m = getModel(state.pending5GModelId);
+        const choice = btn.dataset['5g'];
+        state.pending5GModelId = null;
+        if (m && (choice === 'now' || choice === 'wifi')) startDownload(m);
+        render();
+      });
+    });
+
+    const swThink = document.getElementById('sw-think');
+    if (swThink) swThink.addEventListener('click', () => { state.fxThinkingOff = !state.fxThinkingOff; render(); });
+
+    const simBg = document.getElementById('btn-sim-bg');
+    if (simBg) simBg.addEventListener('click', () => {
+      const m = getModel('bonsai2-9b');
+      if (m.state === 'installed') {
+        m.state = 'downloading'; m.progress = 0.32; m.verifyPct = 0;
+      } else if (m.state === 'downloading') {
+        m.progress = 1; m.state = 'verifying'; m.verifyPct = 0.35;
+      } else {
+        m.state = 'installed'; m.progress = 1; m.verifyPct = 1;
+      }
+      render();
+    });
+  }
+
+  function syncTopSegs() {
+    document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+    document.querySelectorAll('[data-device]').forEach(b => b.classList.toggle('active', b.dataset.device === state.device));
+  }
+
+  document.querySelectorAll('[data-view]').forEach(b => {
+    b.addEventListener('click', () => { state.view = b.dataset.view; syncTopSegs(); render(); });
+  });
+  document.querySelectorAll('[data-device]').forEach(b => {
+    b.addEventListener('click', () => {
+      state.device = b.dataset.device;
+      if (state.device === 'iphone-8gb' && state.activeModelId === 'bonsai2-9b') state.activeModelId = 'bonsai2-4b';
+      syncTopSegs();
+      render();
+    });
+  });
+
+  document.getElementById('btn-vm').addEventListener('click', (e) => {
+    state.vmRunning = !state.vmRunning;
+    e.currentTarget.classList.toggle('active', state.vmRunning);
+    render();
+  });
+  document.getElementById('btn-5g').addEventListener('click', (e) => {
+    state.on5G = !state.on5G;
+    e.currentTarget.classList.toggle('active', state.on5G);
+    render();
+  });
+  document.getElementById('btn-ctx').addEventListener('click', (e) => {
+    state.ctxCap = state.ctxCap === '8k' ? '16k' : '8k';
+    document.getElementById('ctx-val').textContent = state.ctxCap;
+    e.currentTarget.classList.toggle('active', state.ctxCap === '16k');
+    render();
+  });
+
+  // Gentle live progress tick for active downloads/verifications
+  setInterval(() => {
+    let changed = false;
+    for (const m of MODELS) {
+      if (m.state === 'downloading') {
+        m.progress = Math.min(1, m.progress + 0.004);
+        if (m.progress >= 1) { m.state = 'verifying'; m.verifyPct = 0.08; }
+        changed = true;
+      } else if (m.state === 'verifying') {
+        m.verifyPct = Math.min(1, m.verifyPct + 0.08);
+        if (m.verifyPct >= 1) { m.state = 'installed'; }
+        changed = true;
+      }
+    }
+    if (changed) render();
+  }, 600);
+
+  render();
+})();
+</script>
+</body>
+</html>

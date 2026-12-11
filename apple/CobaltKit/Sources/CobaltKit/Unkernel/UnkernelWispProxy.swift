@@ -763,7 +763,11 @@ public actor UnkernelWispSession {
             state.isClosed = true
             state.pendingWrites.removeAll()
             state.connection?.stateUpdateHandler = nil
-            state.connection?.cancel()
+            if notifyClientReason == nil {
+                state.connection?.forceCancel()
+            } else {
+                state.connection?.cancel()
+            }
             state.connection = nil
         }
         metrics.activeStreams = streams.count

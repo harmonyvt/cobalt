@@ -12,6 +12,7 @@ import { hashKey } from "../src/keys";
 import { SERVICE_HEADER } from "../src/headers";
 import { WebpService } from "../src/webp";
 import { createFakeD1 } from "../../test-support/d1-sqlite";
+import { timedDb } from "../src/d1-timing";
 import { Clock, FakeHelper, MemoryKV, MemoryMedia, MemoryOriginals, fixedLength, fixedLengthPair } from "./studio-fakes";
 import { INTERNAL, CLIENT, KEY_ID, LINK, MEDIA_BASE, ORIGIN, asBody, auth, json } from "./poster-world";
 import { StudioService } from "../src/studio";
@@ -283,6 +284,80 @@ describe("GET /studio/recent", () => {
         expect(await ids(await recent())).toEqual([]);
         const direct = await w.studio.recent(KEY_ID, null, null);
         expect(direct.status).toBe(200);
+    });
+
+    it("batches D1 reads across many recent sessions in <= 2 sequential waits with preserved order", async () => {
+        const created: string[] = [];
+        for (let i = 0; i < 6; i++) {
+            const url = `https://x.com/user/status/${1000 + i}`;
+            const sid = asBody(await w.studio.create(KEY_ID, json(shareBody({ url })))).id as string;
+            created.push(sid);
+            await w.settle(sid);
+            w.clock.t += 1000;
+        }
+        // Hide the 2nd session to verify hiddenRows batching filters it cleanly
+        w.db.raw
+            .prepare("INSERT INTO media_hidden (post_key, state, by, rule_id, at) VALUES (?, 'hidden', 'you', NULL, ?)")
+            .run(created[1], w.clock.t);
+
+        // Wrap DB to count sequential await waves (and total D1 queries)
+        const { db: timed, stats } = timedDb(w.db);
+        let inFlight = 0;
+        let waves = 0;
+        const countWavesDb = new Proxy(timed, {
+            get(target, prop) {
+                if (prop === "prepare") {
+                    return (sql: string) => {
+                        const stmt = target.prepare(sql);
+                        const wrapStmt = (s: D1PreparedStatement): D1PreparedStatement =>
+                            new Proxy(s, {
+                                get(st, sp) {
+                                    if (sp === "bind") return (...a: unknown[]) => wrapStmt(st.bind(...a));
+                                    if (sp === "all" || sp === "first" || sp === "run" || sp === "raw") {
+                                        return async (...a: unknown[]) => {
+                                            if (inFlight === 0) waves++;
+                                            inFlight++;
+                                            try {
+                                                // yield once so concurrent Promise.all calls overlap in the same wave
+                                                await Promise.resolve();
+                                                return await (st as any)[sp](...a);
+                                            } finally {
+                                                inFlight--;
+                                            }
+                                        };
+                                    }
+                                    const v = Reflect.get(st, sp, st);
+                                    return typeof v === "function" ? v.bind(st) : v;
+                                },
+                            });
+                        return wrapStmt(stmt);
+                    };
+                }
+                const v = Reflect.get(target, prop, target);
+                return typeof v === "function" ? v.bind(target) : v;
+            },
+        });
+        const batchedStudio = w.make({ db: countWavesDb });
+
+        // Warm one-time hiddenReady() table check on this DB handle
+        await batchedStudio.recent(KEY_ID, null, null);
+        waves = 0;
+        const before = stats.n;
+
+        const reply = await batchedStudio.recent(KEY_ID, null, null);
+        expect(reply.status).toBe(200);
+        const body = asBody(reply);
+        // Preserved newest-first order, skipping the hidden post (index 1)
+        const expected = [created[5], created[4], created[3], created[2], created[0]];
+        expect(body.sessions.map((s: any) => s.id)).toEqual(expected);
+        for (const s of body.sessions) {
+            expect(s.item_id).toEqual(expect.any(String));
+            expect(s.visibility).toBe("public");
+        }
+        // <= 2 sequential D1 waits (1: sessions, 2: parallel hiddenRows + sessionItemsByR2Key)
+        expect(waves).toBeLessThanOrEqual(2);
+        // Constant 3 D1 statements regardless of the 6 sessions (not 3*N = 18)
+        expect(stats.n - before).toBe(3);
     });
 });
 

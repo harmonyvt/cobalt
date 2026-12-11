@@ -10,6 +10,7 @@ public enum UnkernelRuntimeEvent: Sendable, Equatable {
     case acpExit(sessionId: String, exitCode: Int32)
     case stats(jit: UnkernelJITStats, ramMB: Int, services: UnkernelServiceStatus?)
     case webContentTerminated(reason: String)
+    case vmExit(code: Int32?, reason: String)
 }
 
 /// Rule 6 wrapper protocol isolating the WebKit + loopback JS bridge from `UnkernelEngine`, UI previews, and unit tests.
@@ -93,11 +94,18 @@ public protocol UnkernelRuntime: Sendable {
 
     /// Shuts down the guest VM and releases its host WebContent process / memory.
     func shutdown() async
+
+    /// Shuts down the guest VM; when `graceful == false`, tears down immediately without waiting on guest RPC.
+    func shutdown(graceful: Bool) async
 }
 
 public extension UnkernelRuntime {
     var requiresInstalledRootfsImage: Bool {
         loopbackServer != nil
+    }
+
+    func shutdown(graceful: Bool) async {
+        await shutdown()
     }
 }
 
@@ -164,17 +172,21 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
     private var execHandler: ExecHandler?
     private var guestFetchHandler: GuestFetchHandler?
     private var acpSendHandler: ACPSendHandler?
+    private var bootDelay: Duration?
 
     private var booted = false
+    private let ptyInstancePrefix = String(UUID().uuidString.prefix(6).lowercased())
     private var nextPTYSeq = 0
     private var nextACPSeq = 0
     private var ptys: [String: UnkernelPTYInfo] = [:]
     private var acpSessions: [String: PreviewACPSession] = [:]
 
     // Inspection counters for unit tests
+    public private(set) var checkSupportCount = 0
     public private(set) var bootCount = 0
     public private(set) var lastBootOptions: UnkernelBootOptions?
     public private(set) var shutdownCount = 0
+    public private(set) var lastShutdownGraceful: Bool?
     public private(set) var execCommands: [String] = []
     public private(set) var ptyWrites: [(sessionId: String, data: Data)] = []
     public private(set) var ptyResizes: [(sessionId: String, cols: Int, rows: Int)] = []
@@ -245,6 +257,10 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
         self.acpSendHandler = handler
     }
 
+    public func setBootDelay(_ delay: Duration?) {
+        self.bootDelay = delay
+    }
+
     public func loopbackPort() async -> UInt16? {
         if let loopbackServer {
             let p = await loopbackServer.port()
@@ -254,7 +270,8 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
     }
 
     public func checkSupport() async throws -> UnkernelSupportReport {
-        UnkernelSupportReport(
+        checkSupportCount += 1
+        return UnkernelSupportReport(
             supported: supported,
             isSecureContext: supported,
             crossOriginIsolated: supported,
@@ -269,6 +286,9 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
     public func boot(_ options: UnkernelBootOptions) async throws -> UnkernelBootResult {
         guard supported else {
             throw UnkernelError.unsupported("Preview runtime configured as unsupported")
+        }
+        if let bootDelay {
+            try await Task.sleep(for: bootDelay)
         }
         bootCount += 1
         lastBootOptions = options
@@ -317,7 +337,7 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
         _ = env
         guard booted else { throw UnkernelError.notBooted }
         nextPTYSeq += 1
-        let id = "pty-\(nextPTYSeq)"
+        let id = "pty-\(ptyInstancePrefix)-\(nextPTYSeq)"
         let info = UnkernelPTYInfo(
             id: id,
             name: name,
@@ -752,6 +772,11 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
         acpSessions.removeAll()
     }
 
+    public func shutdown(graceful: Bool) async {
+        lastShutdownGraceful = graceful
+        await shutdown()
+    }
+
     // MARK: - Test Simulation Helpers
 
     public func simulatePTYOutput(sessionId: String, data: Data) {
@@ -792,6 +817,13 @@ public actor PreviewUnkernelRuntime: UnkernelRuntime {
         ptys.removeAll()
         acpSessions.removeAll()
         continuation.yield(.webContentTerminated(reason: reason))
+    }
+
+    public func simulateVMExit(code: Int32?, reason: String = "Simulated VM exit") {
+        booted = false
+        ptys.removeAll()
+        acpSessions.removeAll()
+        continuation.yield(.vmExit(code: code, reason: reason))
     }
 }
 

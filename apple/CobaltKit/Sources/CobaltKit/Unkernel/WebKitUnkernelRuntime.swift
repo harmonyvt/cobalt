@@ -14,6 +14,9 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
     private var host: WebKitUnkernelHost?
 
     private var harnessReady = false
+    private var isShuttingDown = false
+    private var inFlightHarnessTask: Task<Void, Error>?
+    private var latestWispMetrics = UnkernelWispMetrics()
     private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var pendingRPCs: [String: CheckedContinuation<Data, Error>] = [:]
     private var nextRequestID: UInt64 = 0
@@ -260,7 +263,17 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
     }
 
     public func shutdown() async {
-        if harnessReady, await server.hasControlConnection() {
+        await shutdown(graceful: true)
+    }
+
+    public func shutdown(graceful: Bool) async {
+        isShuttingDown = true
+        defer { isShuttingDown = false }
+
+        inFlightHarnessTask?.cancel()
+        inFlightHarnessTask = nil
+
+        if graceful, harnessReady, await server.hasControlConnection() {
             let _: EmptyResult? = try? await callRPC(method: "shutdown", params: EmptyParams(), timeoutSeconds: 2)
         }
         harnessReady = false
@@ -270,6 +283,7 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
             await MainActor.run {
                 host.destroy()
             }
+            self.host = nil
         }
         await server.stop()
     }
@@ -277,6 +291,33 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
     // MARK: - Harness Bootstrapping
 
     private func ensureHarnessReady(profile: UnkernelProfile, imageName: String?) async throws {
+        if harnessReady, await server.hasControlConnection() {
+            if let host {
+                await MainActor.run {
+                    host.ensureAttached()
+                }
+            }
+            return
+        }
+
+        if let existing = inFlightHarnessTask {
+            try await existing.value
+            return
+        }
+
+        let task = Task {
+            try await self.ensureHarnessReadyImpl(profile: profile, imageName: imageName)
+        }
+        inFlightHarnessTask = task
+        defer {
+            if inFlightHarnessTask == task {
+                inFlightHarnessTask = nil
+            }
+        }
+        try await task.value
+    }
+
+    private func ensureHarnessReadyImpl(profile: UnkernelProfile, imageName: String?) async throws {
         if !(await server.isRunning()) {
             await server.setCallbacks(
                 onControlMessage: { [weak self] text in
@@ -284,6 +325,9 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
                 },
                 onControlStateChange: { [weak self] connected in
                     Task { await self?.handleControlConnectionState(connected) }
+                },
+                onWispMetrics: { [weak self] metrics in
+                    Task { await self?.handleWispMetrics(metrics) }
                 }
             )
             _ = try await server.start()
@@ -327,6 +371,10 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
         try await waitForHarnessReady(timeoutSeconds: 20)
     }
 
+    private func handleWispMetrics(_ metrics: UnkernelWispMetrics) {
+        latestWispMetrics = metrics
+    }
+
     private func waitForHarnessReady(timeoutSeconds: Double) async throws {
         if harnessReady { return }
         let waiterID = UUID()
@@ -363,14 +411,37 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
 
     private func handleControlConnectionState(_ connected: Bool) {
         if !connected {
+            let wasReady = harnessReady
             harnessReady = false
             failPendingRPCs(with: UnkernelError.rpcError(code: "DISCONNECTED", message: "Control WebSocket disconnected"))
+            if !isShuttingDown, wasReady {
+                Telemetry.log(.warn, .app, "unkernel control websocket disconnected", data: [
+                    "profile": .string(currentProfile.rawValue),
+                ])
+                UnkernelTelemetry.capture("unkernel_vm", [
+                    "stage": .string("ctrl_disconnected"),
+                    "profile": .string(currentProfile.rawValue),
+                    "ok": .bool(false),
+                    "error_code": .string("ctrl_disconnected"),
+                ])
+            }
         }
     }
 
     private func handleNavigationError(_ message: String) {
         harnessReady = false
         failAllWaiters(with: UnkernelError.bootFailed("WKWebView navigation failed: \(message)"))
+        if !isShuttingDown {
+            Telemetry.log(.warn, .app, "unkernel harness navigation failed", data: [
+                "profile": .string(currentProfile.rawValue),
+            ])
+            UnkernelTelemetry.capture("unkernel_vm", [
+                "stage": .string("navigation_failed"),
+                "profile": .string(currentProfile.rawValue),
+                "ok": .bool(false),
+                "error_code": .string("navigation_failed"),
+            ])
+        }
     }
 
     private func handleWebContentTerminated(_ reason: String) {
@@ -563,6 +634,12 @@ public actor WebKitUnkernelRuntime: UnkernelRuntime {
                     services: wire.services
                 ))
             }
+
+        case "vmExit":
+            let codeInt = (payload["code"] as? Int) ?? (payload["exitCode"] as? Int)
+            let code: Int32? = codeInt.map { Int32($0) }
+            let reason = (payload["reason"] as? String) ?? "exited"
+            continuation.yield(.vmExit(code: code, reason: reason))
 
         default:
             break

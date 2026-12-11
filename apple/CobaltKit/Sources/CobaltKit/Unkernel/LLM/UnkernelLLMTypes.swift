@@ -6,6 +6,7 @@ import Foundation
 public enum UnkernelLLMProviderPreset: String, Sendable, CaseIterable, Codable {
     case cloud
     case appleLocal = "apple-local"
+    case onDeviceMLX = "on-device-mlx"
     case macLan = "mac-lan"
 }
 
@@ -58,6 +59,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
     public let running: Bool
     public let port: UInt16
     public let appleStatus: UnkernelAppleModelStatus
+    public let mlxStatus: UnkernelLocalMLXStatus
     public let lanBaseURL: URL?
     public let lanModelName: String
     public let requestsServed: Int
@@ -67,6 +69,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         running: Bool,
         port: UInt16,
         appleStatus: UnkernelAppleModelStatus,
+        mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
         lanBaseURL: URL?,
         lanModelName: String,
         requestsServed: Int,
@@ -75,6 +78,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         self.running = running
         self.port = port
         self.appleStatus = appleStatus
+        self.mlxStatus = mlxStatus
         self.lanBaseURL = lanBaseURL
         self.lanModelName = lanModelName
         self.requestsServed = requestsServed
@@ -85,6 +89,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         running: false,
         port: 0,
         appleStatus: .unavailable(reason: "Checking Apple on-device model availability…"),
+        mlxStatus: .unconfigured,
         lanBaseURL: nil,
         lanModelName: "qwen3-coder:30b",
         requestsServed: 0,
@@ -779,6 +784,8 @@ public enum OpenAIStreamEvent: Sendable, Equatable {
     case usage(OpenAIUsage)
     case finish(reason: String)
     case contextTrimmed(Int)
+    case prepMetrics(prepMs: Int, toolsDropped: Int)
+    case usageStats(promptTokens: Int, cachedPromptTokens: Int, completionTokens: Int)
 }
 
 /// Structured errors mapped directly to HTTP status codes and OpenAI error envelopes.
@@ -788,6 +795,7 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
     case invalidRequest(String)
     case guardrailViolation(String)
     case rateLimited(String)
+    case timeout(String)
     case lanUnconfigured
     case upstreamError(status: Int, message: String)
     case internalError(String)
@@ -800,6 +808,8 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
             return 400
         case .rateLimited:
             return 429
+        case .timeout:
+            return 504
         case let .upstreamError(status, _):
             return (400...599).contains(status) ? status : 502
         case .internalError:
@@ -847,6 +857,12 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
                 type: "rate_limit_error",
                 code: "rate_limit_exceeded"
             )
+        case let .timeout(message):
+            return OpenAIErrorEnvelope(
+                message: message.isEmpty ? "On-device model generation timed out." : message,
+                type: "server_error",
+                code: "timeout"
+            )
         case .lanUnconfigured:
             return OpenAIErrorEnvelope(
                 message: "Local LAN model server is not configured. Set a local model server URL in Cobalt Settings.",
@@ -873,4 +889,9 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
 public protocol UnkernelAppleModelBackend: Sendable {
     func status() async -> UnkernelAppleModelStatus
     func streamCompletion(_ request: OpenAIChatCompletionRequest) -> AsyncThrowingStream<OpenAIStreamEvent, Error>
+    func resetSession() async
+}
+
+public extension UnkernelAppleModelBackend {
+    func resetSession() async {}
 }

@@ -244,64 +244,176 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
         return (data, http)
     }
 
+    private final class StreamCancelOnDrop: Sendable {
+        private let onDrop: @Sendable () -> Void
+        init(_ onDrop: @escaping @Sendable () -> Void) { self.onDrop = onDrop }
+        deinit { onDrop() }
+    }
+
     public func stream(for request: URLRequest) async throws -> UnkernelDownloadStreamResponse {
-        let (bodyStream, bodyContinuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .unbounded)
-        let delegate = StreamTaskDelegate(bodyContinuation: bodyContinuation)
+        let delegate = StreamTaskDelegate()
         let task = session.dataTask(with: request)
         task.delegate = delegate
 
-        bodyContinuation.onTermination = { [weak delegate] _ in
-            if delegate?.markTerminatedIfNeeded() == true {
-                task.cancel()
-            }
+        let dropGuard = StreamCancelOnDrop {
+            delegate.cancelFromConsumer()
         }
+        let bodyStream = AsyncThrowingStream<Data, Error>(unfolding: {
+            _ = dropGuard
+            return try await delegate.nextChunk()
+        })
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (headerCont: CheckedContinuation<UnkernelDownloadStreamResponse, Error>) in
-                delegate.begin(headerContinuation: headerCont, bodyStream: bodyStream)
+                delegate.begin(headerContinuation: headerCont, bodyStream: bodyStream, dataTask: task)
                 task.resume()
             }
         } onCancel: {
-            task.cancel()
+            delegate.cancelFromConsumer()
         }
     }
 
     private final class StreamTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private static let highWaterBytes = 4 * 1024 * 1024
+        private static let lowWaterBytes = 1 * 1024 * 1024
+
         private struct State {
             var headerContinuation: CheckedContinuation<UnkernelDownloadStreamResponse, Error>?
             var bodyStream: AsyncThrowingStream<Data, Error>?
-            var finished = false
+            var dataTask: URLSessionDataTask?
+            var queue: [Data] = []
+            var headIndex = 0
+            var bufferedBytes = 0
+            var suspended = false
+            var consumerContinuation: CheckedContinuation<Data?, Error>?
+            var completed = false
+            var completionError: Error?
+            var terminated = false
         }
 
-        private let bodyContinuation: AsyncThrowingStream<Data, Error>.Continuation
         private let state = Mutex<State>(State())
-
-        init(bodyContinuation: AsyncThrowingStream<Data, Error>.Continuation) {
-            self.bodyContinuation = bodyContinuation
-        }
 
         func begin(
             headerContinuation: CheckedContinuation<UnkernelDownloadStreamResponse, Error>,
-            bodyStream: AsyncThrowingStream<Data, Error>
+            bodyStream: AsyncThrowingStream<Data, Error>,
+            dataTask: URLSessionDataTask
         ) {
-            state.withLock { s in
+            let alreadyTerminated = state.withLock { s -> Bool in
+                if s.terminated {
+                    return true
+                }
                 s.headerContinuation = headerContinuation
                 s.bodyStream = bodyStream
+                s.dataTask = dataTask
+                return false
+            }
+            if alreadyTerminated {
+                headerContinuation.resume(throwing: CancellationError())
+                dataTask.cancel()
             }
         }
 
-        /// Marks the stream finished if not already completed; returns `true` when caller should cancel the task.
-        func markTerminatedIfNeeded() -> Bool {
-            let result: (wasFinished: Bool, pendingHeader: CheckedContinuation<UnkernelDownloadStreamResponse, Error>?) = state.withLock { s in
-                let already = s.finished
-                s.finished = true
-                let cont = s.headerContinuation
+        func nextChunk() async throws -> Data? {
+            enum Step {
+                case data(Data)
+                case end(Error?)
+                case wait
+            }
+
+            func popOrCheck(_ s: inout State) -> Step {
+                if s.terminated {
+                    return .end(CancellationError())
+                }
+                if s.headIndex < s.queue.count {
+                    let chunk = s.queue[s.headIndex]
+                    s.queue[s.headIndex] = Data()
+                    s.headIndex += 1
+                    if s.headIndex == s.queue.count {
+                        s.queue.removeAll(keepingCapacity: true)
+                        s.headIndex = 0
+                    } else if s.headIndex >= 64, s.headIndex * 2 >= s.queue.count {
+                        s.queue.removeFirst(s.headIndex)
+                        s.headIndex = 0
+                    }
+                    s.bufferedBytes -= chunk.count
+                    if s.suspended, !s.completed, !s.terminated, s.bufferedBytes <= Self.lowWaterBytes {
+                        s.suspended = false
+                        // Resume under the lock so it cannot overtake a concurrent `dataTask.suspend()`.
+                        s.dataTask?.resume()
+                    }
+                    return .data(chunk)
+                }
+                if s.completed {
+                    return .end(s.completionError)
+                }
+                return .wait
+            }
+
+            return try await withTaskCancellationHandler {
+                switch state.withLock({ popOrCheck(&$0) }) {
+                case let .data(chunk):
+                    return chunk
+                case let .end(err):
+                    if let err { throw err }
+                    return nil
+                case .wait:
+                    break
+                }
+
+                return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
+                    let step = state.withLock { s -> Step in
+                        let immediate = popOrCheck(&s)
+                        if case .wait = immediate {
+                            s.consumerContinuation = cont
+                        }
+                        return immediate
+                    }
+                    switch step {
+                    case let .data(chunk):
+                        cont.resume(returning: chunk)
+                    case let .end(err):
+                        if let err {
+                            cont.resume(throwing: err)
+                        } else {
+                            cont.resume(returning: nil)
+                        }
+                    case .wait:
+                        break
+                    }
+                }
+            } onCancel: {
+                self.cancelFromConsumer()
+            }
+        }
+
+        func cancelFromConsumer() {
+            let (pendingHeader, consumer, taskToCancel): (
+                CheckedContinuation<UnkernelDownloadStreamResponse, Error>?,
+                CheckedContinuation<Data?, Error>?,
+                URLSessionDataTask?
+            ) = state.withLock { s in
+                let alreadyDone = s.terminated || s.completed
+                s.terminated = true
+                let wasSusp = s.suspended
+                s.suspended = false
+                s.queue.removeAll(keepingCapacity: false)
+                s.headIndex = 0
+                s.bufferedBytes = 0
+                let h = s.headerContinuation
                 s.headerContinuation = nil
                 s.bodyStream = nil
-                return (already, cont)
+                let c = s.consumerContinuation
+                s.consumerContinuation = nil
+                let t = alreadyDone ? nil : s.dataTask
+                s.dataTask = nil
+                if let t, wasSusp {
+                    t.resume()
+                }
+                return (h, c, t)
             }
-            result.pendingHeader?.resume(throwing: CancellationError())
-            return !result.wasFinished
+            pendingHeader?.resume(throwing: CancellationError())
+            consumer?.resume(throwing: CancellationError())
+            taskToCancel?.cancel()
         }
 
         func urlSession(
@@ -312,15 +424,22 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
         ) {
             _ = (session, dataTask)
             guard let http = response as? HTTPURLResponse else {
-                let cont = state.withLock { s -> CheckedContinuation<UnkernelDownloadStreamResponse, Error>? in
-                    let c = s.headerContinuation
+                let (cont, consumer): (
+                    CheckedContinuation<UnkernelDownloadStreamResponse, Error>?,
+                    CheckedContinuation<Data?, Error>?
+                ) = state.withLock { s in
+                    let h = s.headerContinuation
+                    let c = s.consumerContinuation
                     s.headerContinuation = nil
                     s.bodyStream = nil
-                    s.finished = true
-                    return c
+                    s.consumerContinuation = nil
+                    s.completed = true
+                    s.suspended = false
+                    s.dataTask = nil
+                    return (h, c)
                 }
                 cont?.resume(throwing: UnkernelDownloadError.httpError(status: 0, message: "Non-HTTP response"))
-                bodyContinuation.finish()
+                consumer?.resume(returning: nil)
                 completionHandler(.cancel)
                 return
             }
@@ -332,15 +451,25 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
                 }
             }
 
-            let pair: (CheckedContinuation<UnkernelDownloadStreamResponse, Error>?, AsyncThrowingStream<Data, Error>?) = state.withLock { s in
+            let (cont, stream, terminated): (
+                CheckedContinuation<UnkernelDownloadStreamResponse, Error>?,
+                AsyncThrowingStream<Data, Error>?,
+                Bool
+            ) = state.withLock { s in
                 let c = s.headerContinuation
                 let b = s.bodyStream
                 s.headerContinuation = nil
                 s.bodyStream = nil
-                return (c, b)
+                return (c, b, s.terminated)
             }
 
-            if let cont = pair.0, let stream = pair.1 {
+            if terminated {
+                cont?.resume(throwing: CancellationError())
+                completionHandler(.cancel)
+                return
+            }
+
+            if let cont, let stream {
                 cont.resume(returning: UnkernelDownloadStreamResponse(
                     statusCode: http.statusCode,
                     headers: headers,
@@ -351,11 +480,24 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            _ = (session, dataTask)
+            _ = session
             guard !data.isEmpty else { return }
-            let isFinished = state.withLock { $0.finished }
-            guard !isFinished else { return }
-            bodyContinuation.yield(data)
+            let consumer: CheckedContinuation<Data?, Error>? = state.withLock { s in
+                guard !s.terminated, !s.completed else { return nil }
+                if let cont = s.consumerContinuation {
+                    s.consumerContinuation = nil
+                    return cont
+                }
+                s.queue.append(data)
+                s.bufferedBytes += data.count
+                if !s.suspended, s.bufferedBytes >= Self.highWaterBytes {
+                    s.suspended = true
+                    // Suspend under the lock so a concurrent `nextChunk()` cannot resume before suspend executes.
+                    dataTask.suspend()
+                }
+                return nil
+            }
+            consumer?.resume(returning: data)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -363,32 +505,43 @@ public final class URLSessionUnkernelDownloadTransport: UnkernelDownloadTranspor
             // Never mutate `task.delegate` after `task.resume()` — CFNetwork throws
             // `NSGenericException: "Cannot set task delegate after resumption"` and releases
             // the task delegate automatically once completion finishes.
-            let pendingHeader: CheckedContinuation<UnkernelDownloadStreamResponse, Error>? = state.withLock { s in
-                s.finished = true
-                let c = s.headerContinuation
+            let mappedError: Error? = error.map { err in
+                if let urlErr = err as? URLError, urlErr.code == .cancelled {
+                    return CancellationError()
+                }
+                return err
+            }
+            let (pendingHeader, consumer): (
+                CheckedContinuation<UnkernelDownloadStreamResponse, Error>?,
+                CheckedContinuation<Data?, Error>?
+            ) = state.withLock { s in
+                s.completed = true
+                s.suspended = false
+                s.dataTask = nil
+                if s.completionError == nil {
+                    s.completionError = mappedError
+                }
+                let h = s.headerContinuation
                 s.headerContinuation = nil
                 s.bodyStream = nil
-                return c
+                let c = s.consumerContinuation
+                s.consumerContinuation = nil
+                return (h, c)
             }
 
-            if let error {
-                let mappedError: Error
-                if let urlErr = error as? URLError, urlErr.code == .cancelled {
-                    mappedError = CancellationError()
-                } else {
-                    mappedError = error
-                }
-                if let pendingHeader {
+            if let pendingHeader {
+                if let mappedError {
                     pendingHeader.resume(throwing: mappedError)
-                    bodyContinuation.finish()
                 } else {
-                    bodyContinuation.finish(throwing: mappedError)
-                }
-            } else {
-                if let pendingHeader {
                     pendingHeader.resume(throwing: UnkernelDownloadError.httpError(status: 0, message: "Empty response"))
                 }
-                bodyContinuation.finish()
+            }
+            if let consumer {
+                if let mappedError {
+                    consumer.resume(throwing: mappedError)
+                } else {
+                    consumer.resume(returning: nil)
+                }
             }
         }
     }
@@ -410,6 +563,7 @@ public actor UnkernelRootfsDownloader {
 
     private let transport: any UnkernelDownloadTransport
     private let analyticsHeaders: @Sendable () -> [(String, String)]
+    private var cachedManifests: [String: (etag: String, manifest: UnkernelRootfsManifest)] = [:]
 
     public init(
         transport: any UnkernelDownloadTransport,
@@ -441,23 +595,37 @@ public actor UnkernelRootfsDownloader {
         }
 
         let url = try Self.resolveURL(pathOrURL: "/unkernel/manifest", apiBaseURL: apiBaseURL)
+        let cacheKey = url.absoluteString
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         Self.applyAuthHeaderIfSameOrigin(request: &request, apiBaseURL: apiBaseURL, apiKey: trimmedKey)
         Self.applyAnalyticsHeadersIfSameOrigin(request: &request, apiBaseURL: apiBaseURL, headers: analyticsHeaders())
+        if let cached = cachedManifests[cacheKey] {
+            request.setValue(cached.etag, forHTTPHeaderField: "If-None-Match")
+        }
 
         return try await EngineClock.measure("unkernel.manifest") {
             let (data, http) = try await self.transport.data(for: request)
+            if http.statusCode == 304, let cached = self.cachedManifests[cacheKey] {
+                return cached.manifest
+            }
             guard (200..<300).contains(http.statusCode) else {
                 let msg = String(data: data.prefix(256), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 throw UnkernelDownloadError.httpError(status: http.statusCode, message: msg)
             }
+            let manifest: UnkernelRootfsManifest
             do {
-                return try CobaltJSON.decoder().decode(UnkernelRootfsManifest.self, from: data)
+                manifest = try CobaltJSON.decoder().decode(UnkernelRootfsManifest.self, from: data)
             } catch {
                 throw UnkernelDownloadError.invalidManifest(error.localizedDescription)
             }
+            if let etag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !etag.isEmpty
+            {
+                self.cachedManifests[cacheKey] = (etag: etag, manifest: manifest)
+            }
+            return manifest
         }
     }
 
@@ -485,22 +653,21 @@ public actor UnkernelRootfsDownloader {
 
         func emitOutcome(_ outcome: String, error: (any Error)? = nil) {
             let ms = UnkernelTelemetry.elapsedMs(since: startedAt)
-            let mbps: Double
-            if ms > 0, bytesTransferred > 0 {
-                let raw = (Double(bytesTransferred) * 8.0) / (Double(ms) * 1_000.0)
-                mbps = (raw * 100.0).rounded() / 100.0
-            } else {
-                mbps = 0.0
-            }
             var values: [String: TelemetryValue] = [
                 "outcome": .string(outcome),
+                "ok": .bool(outcome == "downloaded"),
                 "profile": .string(image.profile.rawValue),
                 "resumed": .bool(resumed),
                 "bytes": .bytes(finalBytes),
+                "bytes_transferred": .bytes(bytesTransferred),
                 "ms": .int(ms),
-                "mbps": .double(mbps),
                 "sha_verified": .bool(shaVerified),
             ]
+            if ms > 0, bytesTransferred > 0 {
+                let raw = (Double(bytesTransferred) * 8.0) / (Double(ms) * 1_000.0)
+                let mbps = (raw * 100.0).rounded() / 100.0
+                values["mbps"] = .double(mbps)
+            }
             if let error {
                 values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
             }
@@ -522,6 +689,7 @@ public actor UnkernelRootfsDownloader {
             try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
 
             let partURL = destinationDir.appendingPathComponent("\(image.name).part")
+            let partETagURL = Self.partETagURL(forPartAt: partURL)
             let destURL = destinationDir.appendingPathComponent(image.name)
             let sidecarURL = Self.sha256SidecarURL(forImageAt: destURL)
 
@@ -532,6 +700,7 @@ public actor UnkernelRootfsDownloader {
                 // If an existing `.part` is larger than expected, discard it and start fresh.
                 if totalBytes > 0, existingSize > totalBytes {
                     try? fm.removeItem(at: partURL)
+                    try? fm.removeItem(at: partETagURL)
                     existingSize = 0
                 }
 
@@ -539,6 +708,7 @@ public actor UnkernelRootfsDownloader {
 
                 // If `.part` already reached the exact expected byte length, verify directly before re-fetching.
                 var needsDownload = true
+                var preverifiedSha: String?
                 if totalBytes > 0, existingSize == totalBytes {
                     onProgress(UnkernelDownloadState(
                         phase: .verifying,
@@ -551,9 +721,11 @@ public actor UnkernelRootfsDownloader {
                     }
                     if actual == expectedSha {
                         needsDownload = false
+                        preverifiedSha = actual
                         shaVerified = true
                     } else {
                         try? fm.removeItem(at: partURL)
+                        try? fm.removeItem(at: partETagURL)
                         existingSize = 0
                         resumed = false
                     }
@@ -572,6 +744,9 @@ public actor UnkernelRootfsDownloader {
                     Self.applyAnalyticsHeadersIfSameOrigin(request: &request, apiBaseURL: apiBaseURL, headers: self.analyticsHeaders())
                     if existingSize > 0 {
                         request.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range")
+                        if let savedETag = Self.readPartETag(forPartAt: partURL) {
+                            request.setValue(savedETag, forHTTPHeaderField: "If-Range")
+                        }
                     }
 
                     onProgress(UnkernelDownloadState(
@@ -587,11 +762,19 @@ public actor UnkernelRootfsDownloader {
                     if existingSize > 0, status == 416 {
                         // Server reports range unsatisfiable — drop stale partial and fail cleanly.
                         try? fm.removeItem(at: partURL)
+                        try? fm.removeItem(at: partETagURL)
                         throw UnkernelDownloadError.httpError(status: status, message: "Range not satisfiable")
                     }
 
                     guard status == 200 || status == 206 else {
                         throw UnkernelDownloadError.httpError(status: status, message: nil)
+                    }
+
+                    // Persist strong ETag for future `If-Range` validation, or clear stale ETag on full 200 without strong ETag.
+                    if let strongETag = Self.strongETag(from: streamResponse.header("etag")) {
+                        Self.writePartETag(strongETag, forPartAt: partURL)
+                    } else if status == 200 {
+                        try? fm.removeItem(at: partETagURL)
                     }
 
                     // Determine whether we append (206) or restart from byte 0 (200).
@@ -665,30 +848,38 @@ public actor UnkernelRootfsDownloader {
                 try Task.checkCancellation()
 
                 let finalTotal = max(totalBytes, bytesReceived)
-                onProgress(UnkernelDownloadState(
-                    phase: .verifying,
-                    imageName: image.name,
-                    bytesReceived: bytesReceived,
-                    totalBytes: finalTotal
-                ))
-
-                let actualSha = try EngineClock.measure("unkernel.rootfs_verify") {
-                    try Self.streamingSHA256Hex(ofFileAt: partURL)
-                }
-                guard actualSha == expectedSha else {
-                    shaVerified = false
-                    try? fm.removeItem(at: partURL)
-                    let mismatch = UnkernelDownloadError.checksumMismatch(expected: expectedSha, actual: actualSha)
+                let actualSha: String
+                if let preverifiedSha {
+                    actualSha = preverifiedSha
+                    shaVerified = true
+                } else {
                     onProgress(UnkernelDownloadState(
-                        phase: .failed,
+                        phase: .verifying,
                         imageName: image.name,
                         bytesReceived: bytesReceived,
-                        totalBytes: finalTotal,
-                        error: mismatch.localizedDescription
+                        totalBytes: finalTotal
                     ))
-                    throw mismatch
+
+                    let computedSha = try EngineClock.measure("unkernel.rootfs_verify") {
+                        try Self.streamingSHA256Hex(ofFileAt: partURL)
+                    }
+                    guard computedSha == expectedSha else {
+                        shaVerified = false
+                        try? fm.removeItem(at: partURL)
+                        try? fm.removeItem(at: partETagURL)
+                        let mismatch = UnkernelDownloadError.checksumMismatch(expected: expectedSha, actual: computedSha)
+                        onProgress(UnkernelDownloadState(
+                            phase: .failed,
+                            imageName: image.name,
+                            bytesReceived: bytesReceived,
+                            totalBytes: finalTotal,
+                            error: mismatch.localizedDescription
+                        ))
+                        throw mismatch
+                    }
+                    actualSha = computedSha
+                    shaVerified = true
                 }
-                shaVerified = true
 
                 try Task.checkCancellation()
 
@@ -705,6 +896,7 @@ public actor UnkernelRootfsDownloader {
                 } else {
                     try fm.moveItem(at: partURL, to: destURL)
                 }
+                try? fm.removeItem(at: partETagURL)
                 Self.excludeFromBackup(destURL)
 
                 // Persist verified SHA-256 sidecar atomically for instant update-available detection.
@@ -737,6 +929,34 @@ public actor UnkernelRootfsDownloader {
     }
 
     // MARK: - Sidecar & Update Detection Helpers
+
+    /// Sidecar file URL storing the strong `ETag` associated with an in-progress `.part` file for `If-Range`.
+    public nonisolated static func partETagURL(forPartAt partURL: URL) -> URL {
+        partURL.deletingLastPathComponent().appendingPathComponent("\(partURL.lastPathComponent).etag")
+    }
+
+    private nonisolated static func strongETag(from raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.hasPrefix("W/"),
+              !trimmed.hasPrefix("w/")
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private nonisolated static func readPartETag(forPartAt partURL: URL) -> String? {
+        let url = partETagURL(forPartAt: partURL)
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return strongETag(from: raw)
+    }
+
+    private nonisolated static func writePartETag(_ etag: String, forPartAt partURL: URL) {
+        let url = partETagURL(forPartAt: partURL)
+        try? Data("\(etag)\n".utf8).write(to: url, options: [.atomic])
+        excludeFromBackup(url)
+    }
 
     /// Sidecar file URL storing the verified lowercase SHA-256 hex string for an installed `.erofs` image.
     public nonisolated static func sha256SidecarURL(forImageAt imageURL: URL) -> URL {

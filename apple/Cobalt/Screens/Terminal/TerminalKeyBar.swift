@@ -17,7 +17,7 @@ struct TerminalKeyBar: View {
 
     private static let snippets: [(label: String, command: String)] = [
         ("fx", "fx\n"),
-        ("cobalt-svc status", "cobalt-svc status\n"),
+        ("cobalt-svc status", "cobalt-svc status all\n"),
         ("ls -lh /mnt/io", "ls -lh /mnt/io\n"),
         ("yt-dlp -F", "yt-dlp -F "),
         ("ffprobe", "ffprobe "),

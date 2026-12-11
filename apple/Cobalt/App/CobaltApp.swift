@@ -39,7 +39,7 @@ private enum LaunchConfig {
             return model
         }
         #endif
-        return AppModel.live()
+        return AppModel.live(localModelBackend: LocalModelRuntimeFactory.makeDefault())
     }
 
     #if DEBUG

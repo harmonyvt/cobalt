@@ -20,6 +20,7 @@ import {
     RateLimiter,
     crashKey,
     ingestTelemetry,
+    parseBatch,
     redact,
     resetTelemetryRateLimits,
     runTelemetryRetention,
@@ -373,6 +374,49 @@ describe("POST /telemetry: sanitising what is accepted", () => {
         expect(w.crashes()[0].summary).toBe("retry with Api-Key [redacted]");
         expect(JSON.stringify([...w.db.raw.prepare("SELECT * FROM telemetry_events").all()])).not.toContain(CLIENT);
         expect(redact("plain text")).toBe("plain text");
+    });
+
+    it("accepts optional per-record and batch session UUIDs, preserves explicit null, ignores malformed values without 400, and keeps stableId unchanged", async () => {
+        const S1 = "019a8ff2-7e99-7000-8000-e0457f33a638";
+        const S2 = "019a8ff2-7e99-7000-8000-e0457f33a639";
+        const S3 = "019a8ff2-7e99-7000-8000-e0457f33a63a";
+
+        const parsed = parseBatch(
+            batch({
+                session: S1.toUpperCase(),
+                events: [
+                    ev({ ts: 1001, session: S2.toUpperCase() }),
+                    ev({ ts: 1002, session: null }),
+                    ev({ ts: 1003, session: "" }),
+                    ev({ ts: 1004, session: "not-a-uuid" }),
+                    ev({ ts: 1005, session: 12345 }),
+                    ev({ ts: 1006 }),
+                ],
+                crashes: [
+                    crash({ ts: 2001, session: S3.toUpperCase() }),
+                    crash({ ts: 2002, session: null }),
+                    crash({ ts: 2003, session: "bad-session" }),
+                ],
+            }),
+        );
+        expect(parsed.session).toBe(S1);
+        expect(parsed.events[0]!.session).toBe(S2);
+        expect(parsed.events[1]!.session).toBeNull();
+        expect(parsed.events[2]!.session).toBeNull();
+        expect(parsed.events[3]!.session).toBeUndefined();
+        expect(parsed.events[4]!.session).toBeUndefined();
+        expect(parsed.events[5]!.session).toBeUndefined();
+        expect(parsed.crashes[0]!.session).toBe(S3);
+        expect(parsed.crashes[1]!.session).toBeNull();
+        expect(parsed.crashes[2]!.session).toBeUndefined();
+
+        // Malformed batch session is also ignored without 400 and never changes D1 stableId deduplication
+        const w = await world();
+        const res1 = await w.send(batch({ session: "malformed", events: [ev({ session: S2 })] }));
+        expect(res1.status).toBe(202);
+        const res2 = await w.send(batch({ session: S1, events: [ev({ session: null })] }));
+        expect(res2.status).toBe(202);
+        expect(w.events()).toHaveLength(1);
     });
 });
 

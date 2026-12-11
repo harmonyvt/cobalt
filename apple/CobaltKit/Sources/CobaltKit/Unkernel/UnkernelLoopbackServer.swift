@@ -326,6 +326,12 @@ public actor UnkernelLoopbackServer {
     private var onWispMetrics: (@Sendable (UnkernelWispMetrics) -> Void)?
     private var onPTYClientMessage: (@Sendable (String, UnkernelPTYClientMessage) -> Void)?
 
+    // Session telemetry counters (reset on VM boot, read on teardown)
+    private var completedWispMetrics = UnkernelWispMetrics()
+    private var activeWispMetricsBySession: [UUID: UnkernelWispMetrics] = [:]
+    private var unexpectedNinePErrors = 0
+    private var lastNinePErrorLogAt: ContinuousClock.Instant?
+
     public init(
         resourcesRoot: URL,
         nineP: UnkernelNinePBridge,
@@ -453,9 +459,10 @@ public actor UnkernelLoopbackServer {
         controlConnectionIDs.removeAll()
         ptySubscribers.removeAll()
 
-        let activeWisp = wispSessions.values
+        let activeWisp = wispSessions
         wispSessions.removeAll()
-        for session in activeWisp {
+        for (id, session) in activeWisp {
+            foldWispSessionMetrics(id)
             Task { await session.shutdown() }
         }
 
@@ -468,6 +475,56 @@ public actor UnkernelLoopbackServer {
         if hadControl {
             onControlStateChange?(false)
         }
+    }
+
+    /// Returns cumulative Wisp proxy metrics recorded during the current VM session.
+    public func latestWispMetrics() -> UnkernelWispMetrics {
+        var total = completedWispMetrics
+        for sessionMetrics in activeWispMetricsBySession.values {
+            total.activeStreams += sessionMetrics.activeStreams
+            total.totalConnections += sessionMetrics.totalConnections
+            total.blockedConnections += sessionMetrics.blockedConnections
+            total.failedConnections += sessionMetrics.failedConnections
+            total.bytesSentToRemote += sessionMetrics.bytesSentToRemote
+            total.bytesReceivedFromRemote += sessionMetrics.bytesReceivedFromRemote
+        }
+        return total
+    }
+
+    /// Returns the number of unexpected 9P failures (`httpStatus >= 500`, `EACCES`, `EROFS`) in the current VM session.
+    public func unexpectedNinePErrorCount() -> Int {
+        unexpectedNinePErrors
+    }
+
+    /// Resets per-VM-session Wisp and 9P telemetry counters (called on VM boot).
+    public func resetSessionTelemetryCounters() {
+        completedWispMetrics = UnkernelWispMetrics()
+        activeWispMetricsBySession.removeAll()
+        unexpectedNinePErrors = 0
+        lastNinePErrorLogAt = nil
+    }
+
+    private func foldWispSessionMetrics(_ id: UUID) {
+        guard let sessionMetrics = activeWispMetricsBySession.removeValue(forKey: id) else { return }
+        completedWispMetrics.totalConnections += sessionMetrics.totalConnections
+        completedWispMetrics.blockedConnections += sessionMetrics.blockedConnections
+        completedWispMetrics.failedConnections += sessionMetrics.failedConnections
+        completedWispMetrics.bytesSentToRemote += sessionMetrics.bytesSentToRemote
+        completedWispMetrics.bytesReceivedFromRemote += sessionMetrics.bytesReceivedFromRemote
+    }
+
+    private func recordUnexpectedNinePError(posixCode: String, httpStatus: Int) {
+        unexpectedNinePErrors += 1
+        let now = ContinuousClock.now
+        if let last = lastNinePErrorLogAt, now - last < .seconds(5) {
+            return
+        }
+        lastNinePErrorLogAt = now
+        Telemetry.log(.warn, .app, "unkernel 9p unexpected error", data: [
+            "posix_code": .string(posixCode),
+            "status": .int(httpStatus),
+            "count": .int(unexpectedNinePErrors),
+        ])
     }
 
     public func port() -> UInt16 {
@@ -603,7 +660,7 @@ public actor UnkernelLoopbackServer {
         ptyBuffers.removeValue(forKey: sessionId)
         if let subs = ptySubscribers.removeValue(forKey: sessionId) {
             for id in subs {
-                connections[id]?.close()
+                connections[id]?.closeWebSocketNormal()
             }
         }
     }
@@ -740,6 +797,7 @@ public actor UnkernelLoopbackServer {
     fileprivate func removeConnection(_ id: UUID) {
         connections.removeValue(forKey: id)
         if let wisp = wispSessions.removeValue(forKey: id) {
+            foldWispSessionMetrics(id)
             Task { await wisp.shutdown() }
         }
         if controlConnectionIDs.remove(id) != nil, controlConnectionIDs.isEmpty {
@@ -767,7 +825,7 @@ public actor UnkernelLoopbackServer {
             allowLanEgress: allowLanEgress,
             llmProxyPort: llmProxyPort
         ) { [weak self] metrics in
-            Task { await self?.deliverWispMetrics(metrics) }
+            Task { await self?.deliverWispMetrics(sessionID: id, metrics) }
         }
         wispSessions[id] = session
         return session
@@ -784,7 +842,10 @@ public actor UnkernelLoopbackServer {
         onControlMessage?(text)
     }
 
-    fileprivate func deliverWispMetrics(_ metrics: UnkernelWispMetrics) {
+    fileprivate func deliverWispMetrics(sessionID: UUID, _ metrics: UnkernelWispMetrics) {
+        if wispSessions[sessionID] != nil {
+            activeWispMetricsBySession[sessionID] = metrics
+        }
         onWispMetrics?(metrics)
     }
 
@@ -1180,8 +1241,12 @@ public actor UnkernelLoopbackServer {
                 return HTTPResponse.json(status: 404, body: ["code": "ENOENT", "error": "unknown /io endpoint"])
             }
         } catch let error as UnkernelNinePError {
+            if error.isUnexpectedFailure {
+                recordUnexpectedNinePError(posixCode: error.posixCode, httpStatus: error.httpStatus)
+            }
             return HTTPResponse.json(status: error.httpStatus, body: ["code": error.posixCode, "error": error.message])
         } catch {
+            recordUnexpectedNinePError(posixCode: "EIO", httpStatus: 500)
             return HTTPResponse.json(status: 500, body: ["code": "EIO", "error": error.localizedDescription])
         }
     }
@@ -1374,6 +1439,7 @@ private final class ClientConnection: @unchecked Sendable {
     private var wsParser = UnkernelWebSocketFrameParser()
     private var isHandlingHTTP = false
     private var sent100ContinueForCurrentHeader = false
+    private var closing = false
     private var closed = false
 
     private static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
@@ -1401,13 +1467,29 @@ private final class ClientConnection: @unchecked Sendable {
 
     func close() {
         queue.async { [self] in
+            guard !closing else { return }
             closeOnQueue()
+        }
+    }
+
+    func closeWebSocketNormal() {
+        queue.async { [self] in
+            guard !closed, !closing else { return }
+            closing = true
+            let frame = UnkernelWebSocketFrame(
+                fin: true,
+                opcode: .close,
+                payload: Data([0x03, 0xE8])
+            ).encodeServerFrame()
+            connection.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                self?.closeOnQueue()
+            })
         }
     }
 
     func sendWebSocketText(_ payload: Data) {
         queue.async { [self] in
-            guard !closed else { return }
+            guard !closed, !closing else { return }
             let frame = UnkernelWebSocketFrame(fin: true, opcode: .text, payload: payload).encodeServerFrame()
             connection.send(content: frame, completion: .idempotent)
         }
@@ -1415,7 +1497,7 @@ private final class ClientConnection: @unchecked Sendable {
 
     func sendWebSocketBinary(_ payload: Data) {
         queue.async { [self] in
-            guard !closed else { return }
+            guard !closed, !closing else { return }
             let frame = UnkernelWebSocketFrame(fin: true, opcode: .binary, payload: payload).encodeServerFrame()
             connection.send(content: frame, completion: .idempotent)
         }

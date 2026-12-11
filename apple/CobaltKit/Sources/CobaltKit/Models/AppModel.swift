@@ -184,6 +184,8 @@ public final class AppModel {
     public let health: SystemHealth
     /// On-device Unkernel Linux VM store (`UnkernelStore.preview()` in previews, live `UnkernelRuntimeFactory` in `AppModel.live()`).
     public let unkernel: UnkernelStore
+    /// On-device downloadable MLX model catalog, reliable background downloader, and runtime facade.
+    public let localModels: LocalModelStore
     /// What the focus screens read: the focused job's pipeline, or an idle one when nothing is focused. A run started
     /// on it by hand becomes the focused job at once.
     public var pipeline: Pipeline { queue.focused?.pipeline ?? queue.idlePipeline }
@@ -274,7 +276,7 @@ public final class AppModel {
     init(
         context: PipelineContext, library: LibraryModel, photosSync: PhotosSync? = nil, macFolder: MacFolder? = nil,
         savePull: SavePull? = nil, offlineDownloads: OfflineDownloads? = nil, ledger: JobLedger? = nil,
-        unkernel: UnkernelStore? = nil,
+        unkernel: UnkernelStore? = nil, localModels: LocalModelStore? = nil,
         makeClient: @escaping @MainActor (Settings) -> any CobaltClient
     ) {
         let sync = photosSync ?? PhotosSync.preview(.init(access: .notAsked, enabled: false))
@@ -329,6 +331,7 @@ public final class AppModel {
         self.serverActivity = ServerActivityStore(context: context)
         self.health = SystemHealth(context: context)
         self.unkernel = unkernel ?? UnkernelStore.preview()
+        self.localModels = localModels ?? LocalModelStore()
         self.makeClient = makeClient
         unifiedQueue.editRenders = { [weak self] in self?.editor.renders ?? [] }
         unifiedQueue.audioLevels = { [weak self] in self?.audioLeveling.trackedJobs ?? [] }
@@ -382,12 +385,20 @@ public final class AppModel {
     }
 
     /// The real app: app-group stores, the keychain, the configured server.
-    public static func live() -> AppModel {
+    public static func live(
+        localModelBackend: (any LocalModelRuntimeBackend)? = nil
+    ) -> AppModel {
         Telemetry.start(process: .app)
         LaunchTiming.arm()
         let settings = Settings.shared()
         let keychain = settings.keychain
         let store = OfflineStore.shared()
+        let resolvedLocalBackend = localModelBackend ?? UnavailableLocalModelBackend()
+        let localModelDownloads = LocalModelDownloadManager()
+        let localModelsStore = LocalModelStore(
+            downloads: localModelDownloads,
+            runtimeBackend: resolvedLocalBackend
+        )
         let unkernelRoot = AppGroup.directory("Unkernel")
         let unkernelNineP = (try? UnkernelNinePBridge(
             ioRootURL: unkernelRoot.appendingPathComponent("workspace", isDirectory: true),
@@ -406,7 +417,8 @@ public final class AppModel {
             idleTimeout: .seconds(max(1, settings.unkernelIdleSleepSeconds)),
             autoRegisterLifecycle: false
         )
-        let unkernelStore = UnkernelStore(engine: unkernelEngine)
+        let unkernelLLMServer = UnkernelLLMServer(mlxBackend: resolvedLocalBackend)
+        let unkernelStore = UnkernelStore(engine: unkernelEngine, llmServer: unkernelLLMServer)
         let factory: @MainActor (Settings) -> any CobaltClient = { settings in
             let server = settings.serverURL
             #if os(iOS)
@@ -465,7 +477,12 @@ public final class AppModel {
         let model = AppModel(
             context: ctx, library: LibraryModel(context: ctx), photosSync: sync, macFolder: folder,
             savePull: pull, offlineDownloads: offline, ledger: JobLedger.shared(), unkernel: unkernelStore,
+            localModels: localModelsStore,
             makeClient: factory)
+        localModelsStore.setActiveModelChangedHandler { [weak model] in
+            await model?.syncUnkernelLLMSettings()
+        }
+        localModelsStore.startObserving()
         unkernelStore.startObserving()
         Task {
             await unkernelStore.setPreferredProfile(settings.unkernelProfile)
@@ -474,14 +491,8 @@ public final class AppModel {
             }
             await unkernelEngine.registerLifecycle(with: .shared)
             await unkernelStore.relay.registerLifecycle(with: .shared)
-            let trimmedLANURL = settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lanURL = trimmedLANURL.isEmpty ? nil : URL(string: trimmedLANURL)
-            await unkernelStore.applyLLMSettings(
-                preset: settings.unkernelLLMPreset,
-                lanBaseURL: lanURL,
-                lanModelName: settings.unkernelLANLLMModel,
-                lanAPIKey: nil
-            )
+            await localModelsStore.downloads.boot()
+            await model.syncUnkernelLLMSettings()
             if settings.unkernelLocalMcpEnabled || settings.unkernelRelayEnabled {
                 await settings.boot()
                 await unkernelStore.applyBridgeSettings(
@@ -779,11 +790,18 @@ public final class AppModel {
         queue.appForegrounded()                    // the line's one summary opt-in is taken back: the owner is looking
         takePendingJobs()
         await queue.restoreLedger()                // links the server never answered for, from last time (once per launch)
-        await queue.adoptRecentShares()            // share-sheet saves still running or queued on the server
+        let needsForQueue = queue.trayIsShown
+        let needsForOriginals = ctx.originals.map { $0.discoversShares && $0.keepsOriginals() } ?? false
+        let sharedRecent: [StudioSession]? = if needsForQueue || needsForOriginals {
+            await (ctx.originals?.recentShares ?? ctx.recentShares)?()
+        } else {
+            nil
+        }
+        await queue.adoptRecentShares(sessions: sharedRecent)      // share-sheet saves still running or queued on the server
         if capabilities.titles { await ctx.titles.flush(client: ctx.client) }      // titles that failed to send (decision 4)
         // Then what the share sheet handed to the background download, then the photos album
         // (CONTRACT-SYNC.md): in this order, so a clip that just landed goes into Photos at once.
-        await ctx.originals?.reconcile()
+        await ctx.originals?.reconcile(recentShares: sharedRecent)
         // "keep offline" downloads: what arrived is landed, what waits is restarted, what the system lost is started
         // again (after the store's reload, which just re-read the visible folder).
         await offlineDownloads.reconcile()
@@ -861,11 +879,54 @@ public final class AppModel {
         identifier.hasPrefix(BackgroundSessionID.prefix)
     }
 
+    /// Syncs `UnkernelLLMServer` and `/mnt/io/.fx/settings.json` with the current preset, LAN config,
+    /// and selected downloaded MLX model (resolving its installed directory off-main).
+    public func syncUnkernelLLMSettings() async {
+        let trimmedLANURL = settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lanURL = trimmedLANURL.isEmpty ? nil : URL(string: trimmedLANURL)
+        let selectedID = settings.localModelSelectedID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mlxDescriptor: LocalModelDescriptor?
+        let mlxDirectory: URL?
+        if !selectedID.isEmpty, selectedID != LocalModelCatalog.appleBuiltInID {
+            mlxDescriptor = await localModels.downloads.descriptor(for: selectedID)
+            mlxDirectory = await localModels.downloads.installedDirectoryURL(for: selectedID)
+        } else {
+            mlxDescriptor = nil
+            mlxDirectory = nil
+        }
+        await unkernel.applyLLMSettings(
+            preset: settings.unkernelLLMPreset,
+            lanBaseURL: lanURL,
+            lanModelName: settings.unkernelLANLLMModel,
+            lanAPIKey: nil,
+            mlxDescriptor: mlxDescriptor,
+            mlxDirectory: mlxDirectory,
+            mlxOptions: settings.localModelInferenceOptions
+        )
+    }
+
+    /// Selects an on-device model (either Apple built-in or a downloaded MLX model) and updates `UnkernelLLMServer` + `fx`.
+    public func selectLocalModel(_ modelID: String) async {
+        if modelID == LocalModelCatalog.appleBuiltInID {
+            settings.localModelSelectedID = modelID
+            settings.unkernelLLMPreset = .appleLocal
+        } else {
+            settings.localModelSelectedID = modelID
+            settings.unkernelLLMPreset = .onDeviceMLX
+        }
+        await syncUnkernelLLMSettings()
+    }
+
     /// The system woke the app for a finished download of one of those sessions
     /// (`.backgroundTask(.urlSession(matching:))`): the files move into the store, then the photos sync runs.
     public func handleBackgroundDownloads(identifier: String) async {
         if identifier == BackgroundUploads.identifier {
             await BackgroundUploads.shared.handleWake()                       // a studio upload ended (`…bg.upload`)
+            return
+        }
+        if identifier == BackgroundSessionID.localModels || identifier == BackgroundSessionID.localModelsWifi {
+            await localModels.handleBackgroundWake(identifier: identifier)    // MLX model weights (`…bg.local-models*`)
+            await syncUnkernelLLMSettings()
             return
         }
         if identifier == OfflineDownloads.sessionIdentifier {

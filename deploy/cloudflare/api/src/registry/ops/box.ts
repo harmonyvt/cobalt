@@ -64,6 +64,30 @@ const threadOf = (ctx: OpContext) => {
 
 const isError = (v: unknown): v is BoxError => !!v && typeof v === "object" && typeof (v as BoxError).error === "string";
 
+function workbenchError(opName: string, err: BoxError): OpError {
+    const msg = `${opName}: ${err.error}`;
+    if (err.code === "not_found" || err.error.startsWith("no such file:")) {
+        return new OpError(404, "error.workbench.not_found", msg);
+    }
+    if (err.code === "quota" || err.error.includes("used up for today")) {
+        return new OpError(429, "error.workbench.quota", msg);
+    }
+    if (err.code === "invalid") {
+        return new OpError(400, "error.workbench.invalid", msg);
+    }
+    if (err.code === "unavailable") {
+        return new OpError(503, "error.workbench.unavailable", msg);
+    }
+    return new OpError(503, "error.workbench", msg);
+}
+
+// In Unkernel guests, /workspace is mounted at /mnt/io for shell commands while kernel.fs.* maps /workspace itself.
+function deviceExecPath(guestPath: string): string {
+    if (guestPath === "/workspace") return "/mnt/io";
+    if (guestPath.startsWith("/workspace/")) return `/mnt/io/${guestPath.slice("/workspace/".length)}`;
+    return guestPath;
+}
+
 // A stream R2 can store: the Workers runtime needs a known length (FixedLengthStream); elsewhere (the tests) the stream
 // goes as it is. Copied chunk by chunk: pipeTo between streams is not implemented in the Workers runtime.
 function withLength(stream: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
@@ -272,7 +296,7 @@ export const boxRunOp = defineOp({
             const box = workbenchPort(ctx);
             trace.actualTarget = "cloud";
             const r = await box.run(thread, input.cmd, input.timeoutS);
-            if (isError(r)) throw new OpError(503, "error.workbench", `cobalt.box.run: ${r.error}`);
+            if (isError(r)) throw workbenchError("cobalt.box.run", r);
             okFlag = true;
             // ms: how long the command itself ran (the MCP terminal widget shows it)
             return ok({ code: r.code, stdout: r.stdout, stderr: r.stderr, timed_out: r.timed_out, ms: r.ms });
@@ -388,11 +412,12 @@ async function saveFromDevice(
     if (input.title) q.set("title", input.title);
     if (input.public) q.set("public", "1");
     const uploadUrl = `${mcp.origin}/mcp/upload/${token}?${q.toString()}`;
+    const execPath = deviceExecPath(guestPath);
     const up = await dev.relay.call({
         device_id: dev.device.device_id,
         op: "kernel.exec",
         args: {
-            cmd: `curl -fsS -X PUT -H ${shQuote(`content-type: ${type.contentType}`)} --data-binary @${shQuote(guestPath)} ${shQuote(uploadUrl)}`,
+            cmd: `curl -fsS -X PUT -H ${shQuote(`content-type: ${type.contentType}`)} --data-binary @${shQuote(execPath)} ${shQuote(uploadUrl)}`,
             timeout_s: 120,
         },
         timeout_ms: CALL_MAX_TIMEOUT_MS,
@@ -471,7 +496,7 @@ export const boxSaveOp = defineOp({
             const box = workbenchPort(ctx);
             trace.actualTarget = "cloud";
             const st = await box.stat(thread, input.path);
-            if (isError(st)) throw new OpError(404, "error.workbench", `cobalt.box.save: ${st.error}`);
+            if (isError(st)) throw workbenchError("cobalt.box.save", st);
             if (st.size > 0) trace.bytes = st.size;
             if (st.size === 0) throw new OpError(400, "error.library.empty", "cobalt.box.save: the file is empty");
             if (st.size > MAX_SINGLE_UPLOAD_BYTES) {
@@ -483,7 +508,7 @@ export const boxSaveOp = defineOp({
             }
             trace.transferMode = "inline";
             const body = await box.read(thread, input.path);
-            if (isError(body)) throw new OpError(404, "error.workbench", `cobalt.box.save: ${body.error}`);
+            if (isError(body)) throw workbenchError("cobalt.box.save", body);
             const name = baseName(input.path).replace(/\.[^.]*$/, "") + `.${type.ext}`;
             const q = new URLSearchParams({ name, queue: "1" });
             if (input.title) q.set("title", input.title);
@@ -637,11 +662,12 @@ async function pullToDevice(
                     `cobalt.box.pull: ${name} is over 256 KiB and private without MCP signed download links; use target: "cloud"`,
                 );
             }
+            const execPath = deviceExecPath(guestPath);
             const dl = await dev.relay.call({
                 device_id: dev.device.device_id,
                 op: "kernel.exec",
                 args: {
-                    cmd: `curl -fsSL -o ${shQuote(guestPath)} ${shQuote(downloadUrl)} && stat -c %s ${shQuote(guestPath)}`,
+                    cmd: `curl -fsSL -o ${shQuote(execPath)} ${shQuote(downloadUrl)} && stat -c %s ${shQuote(execPath)}`,
                     timeout_s: 120,
                 },
                 timeout_ms: CALL_MAX_TIMEOUT_MS,
@@ -714,7 +740,7 @@ export const boxPullOp = defineOp({
                 trace.transferMode = "inline";
                 const name = input.as ?? `${f.id}.${extOf(f)}`;
                 const w = await box.write(thread, name, obj.body);
-                if (isError(w)) throw new OpError(503, "error.workbench", `cobalt.box.pull: ${w.error}`);
+                if (isError(w)) throw workbenchError("cobalt.box.pull", w);
                 if (w.size !== obj.size) throw new OpError(503, "error.workbench", `cobalt.box.pull: ${name} arrived cut (${w.size} of ${obj.size} bytes); try again`);
                 trace.bytes = total;
                 out.push({ path: name, file_id: f.id, content_type: f.content_type, bytes: w.size, seconds: f.duration, width: f.width, height: f.height });

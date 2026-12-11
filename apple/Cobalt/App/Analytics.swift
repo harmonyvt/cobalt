@@ -84,6 +84,7 @@ enum Analytics {
             if PostHogSDK.shared.isOptOut() {
                 PostHogSDK.shared.optIn()
             }
+            let wasRunning = running
             running = true
             live.store(true, ordering: .relaxed)
             if !screenSent { screen(currentScreen) }
@@ -97,6 +98,7 @@ enum Analytics {
             let snap = AppLifecycle.shared.snapshot
             let screenNow = currentScreen
             let replayNow = replayRegistered ?? false
+            let unkernelNow = model.unkernel.snapshot.state.isReady
             EnergySampler.shared.start { w in
                 w.isForeground = snap.isForeground
                 w.thermal = EnergyThermal(snap.thermal)
@@ -105,10 +107,15 @@ enum Analytics {
                 w.replay = replayNow
                 w.powerTier = snap.power.tier.telemetryName
                 w.powerPref = snap.power.preference.rawValue
+                w.unkernelRunning = unkernelNow
             }
             EnergySampler.shared.emit = { name, values in Analytics.event(name, values: values) }
             UnkernelTelemetry.emit = { name, values in Analytics.event(name, values: values) }
             AnalyticsContext.setSessionProvider { PostHogSDK.shared.getSessionId() }
+            queue.async { Telemetry.refreshForegroundSession() }
+            if !wasRunning {
+                Task { await model.unkernel.replayStartupTelemetryIfNeeded() }
+            }
         } else if running {
             EngineClock.flush = nil
             EnergySampler.shared.emit = nil
@@ -150,9 +157,11 @@ enum Analytics {
         config.sessionReplayConfig.captureNetworkTelemetry = false
         #endif
         PostHogSDK.shared.setup(config)
+        let installID = TelemetryInstall.id()
         PostHogSDK.shared.identify(
             "owner",
-            userProperties: ["platform": AnalyticsContext.client, "install": TelemetryInstall.id()])
+            userProperties: ["platform": AnalyticsContext.client, "install": installID])
+        queue.async { PostHogSDK.shared.register(["install": installID]) }
     }
 
     /// Hands the main thread back until the first frame is on screen: the scene's first `sync` runs inside the first view

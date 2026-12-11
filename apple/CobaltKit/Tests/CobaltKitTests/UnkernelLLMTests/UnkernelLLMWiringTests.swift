@@ -177,22 +177,29 @@ struct UnkernelLLMWiringTests {
         await engine.setLLMProxyPort(54321)
         _ = try await engine.boot()
 
-        let bootCommands = await runtime.execCommands
-        #expect(bootCommands.count == 1)
-        let relayCmd = try #require(bootCommands.first)
-        #expect(relayCmd.contains("/tmp/cobalt-llm-relay.pid"))
-        #expect(relayCmd.contains("11435"))
-        #expect(relayCmd.contains("cobalt-llm.internal"))
-        #expect(relayCmd.contains("/dev/null"))
-
+        // Boot schedules async relay warmup instead of blocking synchronously on boot.
         let acpInfo = try await engine.openACP()
         let openCall = try #require(await runtime.acpOpenCalls.first)
         #expect(openCall.cmd == "/usr/local/bin/fx")
         #expect(openCall.args == ["acp"])
         let env = await runtime.acpOpenEnvs[acpInfo.sessionId] ?? nil
         #expect(env?["HOME"] == "/root")
-        // ensureGuestLLMRelay ran again before openACP
-        #expect(await runtime.execCommands.count == 2)
+
+        // Coalesced single relay exec after openACP (subsequent calls reuse ready state).
+        let cmdsAfterFirstACP = await runtime.execCommands
+        #expect(cmdsAfterFirstACP.count == 1)
+        let relayCmd = try #require(cmdsAfterFirstACP.first)
+        #expect(relayCmd.contains("/tmp/cobalt-llm-relay.pid"))
+        #expect(relayCmd.contains("11435"))
+        #expect(relayCmd.contains("cobalt-llm.internal"))
+        #expect(relayCmd.contains("/dev/null"))
+        #expect(relayCmd.contains("SO_LINGER"))
+        #expect(relayCmd.contains("connect_ex"))
+        #expect(relayCmd.contains("python3_missing"))
+
+        // Second ensureGuestLLMRelay / openACP does not re-exec once ready.
+        await engine.ensureGuestLLMRelay()
+        #expect(await runtime.execCommands.count == 1)
 
         try await engine.closeACP(sessionId: acpInfo.sessionId)
     }

@@ -45,6 +45,8 @@ public actor UnkernelACPClient {
 
     private let requestTimeoutSeconds: Double
     private let promptTimeoutSeconds: Double
+    private let firstActivityTimeoutSeconds: Double
+    private var cancelForceTimeoutSeconds: Double = 3
     private let now: @Sendable () -> Date
 
     private var snapshot: UnkernelACPSnapshot = .initial
@@ -55,14 +57,18 @@ public actor UnkernelACPClient {
     private var lastCwd: String
     private var lastEnv: [String: String]?
     private var eventLoopTask: Task<Void, Never>?
+    private var firstActivityWatchdogTask: Task<Void, Never>?
 
     private var nextRequestID = 0
     private var pendingRequests: [String: CheckedContinuation<Data, Error>] = [:]
     private var pendingPermissionRawIDs: [String: JSONRPCID] = [:]
     private var activePromptRequestID: String?
     private var activeAssistantMessageID: String?
+    private var activeTurnID: String?
     private var activeTurnStartedAt: ContinuousClock.Instant?
     private var activeTurnFirstTokenMs: Int?
+    private var activeTurnFirstActivityMs: Int?
+    private var activeTurnStderrCount = 0
     private var activeTurnCancelRequested = false
     private var llmPreset: UnkernelLLMProviderPreset = .appleLocal
     private var toolCallStartTimes: [String: Date] = [:]
@@ -76,6 +82,7 @@ public actor UnkernelACPClient {
         defaultCwd: String = "/mnt/io",
         requestTimeoutSeconds: Double = 30,
         promptTimeoutSeconds: Double = 600,
+        firstActivityTimeoutSeconds: Double = 60,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.engine = engine
@@ -85,11 +92,17 @@ public actor UnkernelACPClient {
         self.lastCwd = defaultCwd
         self.requestTimeoutSeconds = requestTimeoutSeconds
         self.promptTimeoutSeconds = promptTimeoutSeconds
+        self.firstActivityTimeoutSeconds = firstActivityTimeoutSeconds
         self.now = now
+    }
+
+    internal func setCancelForceTimeoutForTesting(_ seconds: Double) {
+        cancelForceTimeoutSeconds = seconds
     }
 
     deinit {
         eventLoopTask?.cancel()
+        firstActivityWatchdogTask?.cancel()
     }
 
     // MARK: - Snapshots (ARCHITECTURE.md Rule 2)
@@ -147,6 +160,8 @@ public actor UnkernelACPClient {
         }
         eventLoopTask?.cancel()
         eventLoopTask = nil
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
         failAllPendingRequests(with: UnkernelACPError.cancelled)
         pendingPermissionRawIDs.removeAll()
         recentStderrLines.removeAll()
@@ -165,8 +180,8 @@ public actor UnkernelACPClient {
         startEventLoop(stream: eventStream, expectedPipeID: newPipeID)
 
         do {
-            let info = try await EngineClock.measure("unkernel.acp.connect") {
-                try await self.engine.openACP(
+            let (initResultData, sessionResultData) = try await EngineClock.measure("unkernel.acp.connect") {
+                let info = try await self.engine.openACP(
                     sessionId: newPipeID,
                     cmd: self.defaultCommand,
                     args: self.defaultArgs,
@@ -174,39 +189,40 @@ public actor UnkernelACPClient {
                     env: self.lastEnv,
                     caller: .chat
                 )
-            }
-            pipeSessionId = info.sessionId
+                self.pipeSessionId = info.sessionId
 
-            // 1. JSON-RPC `initialize`
-            let initResultData = try await sendRequest(
-                method: "initialize",
-                params: [
-                    "protocolVersion": 1,
-                    "clientCapabilities": [
-                        "fs": [
-                            "readTextFile": false,
-                            "writeTextFile": false,
+                // 1. JSON-RPC `initialize`
+                let initData = try await self.sendRequest(
+                    method: "initialize",
+                    params: [
+                        "protocolVersion": 1,
+                        "clientCapabilities": [
+                            "fs": [
+                                "readTextFile": false,
+                                "writeTextFile": false,
+                            ],
+                            "terminal": false,
                         ],
-                        "terminal": false,
+                        "clientInfo": [
+                            "name": "CobaltKit",
+                            "version": "1.0.0",
+                        ],
                     ],
-                    "clientInfo": [
-                        "name": "CobaltKit",
-                        "version": "1.0.0",
-                    ],
-                ],
-                timeoutSeconds: requestTimeoutSeconds
-            )
-            applyInitializeResult(initResultData)
+                    timeoutSeconds: self.requestTimeoutSeconds
+                )
 
-            // 2. JSON-RPC `session/new`
-            let sessionResultData = try await sendRequest(
-                method: "session/new",
-                params: [
-                    "cwd": targetCwd,
-                    "mcpServers": [Any](),
-                ],
-                timeoutSeconds: requestTimeoutSeconds
-            )
+                // 2. JSON-RPC `session/new`
+                let sessionData = try await self.sendRequest(
+                    method: "session/new",
+                    params: [
+                        "cwd": targetCwd,
+                        "mcpServers": [Any](),
+                    ],
+                    timeoutSeconds: self.requestTimeoutSeconds
+                )
+                return (initData, sessionData)
+            }
+            applyInitializeResult(initResultData)
             try applyNewSessionResult(sessionResultData)
 
             setState(.ready)
@@ -294,11 +310,32 @@ public actor UnkernelACPClient {
         publishSnapshot()
 
         let requestID = allocateRequestID()
-        activePromptRequestID = String(requestID)
+        let requestKey = String(requestID)
+        activePromptRequestID = requestKey
         let turnStartedAt = ContinuousClock.now
+        let turnID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())
+        activeTurnID = turnID
         activeTurnStartedAt = turnStartedAt
         activeTurnFirstTokenMs = nil
+        activeTurnFirstActivityMs = nil
+        activeTurnStderrCount = 0
         activeTurnCancelRequested = false
+
+        let effectiveFirstActivityTimeout = min(firstActivityTimeoutSeconds, promptTimeoutSeconds)
+        firstActivityWatchdogTask?.cancel()
+        if effectiveFirstActivityTimeout > 0 {
+            firstActivityWatchdogTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(effectiveFirstActivityTimeout))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.handleFirstActivityTimeout(requestID: requestKey)
+            }
+        } else {
+            firstActivityWatchdogTask = nil
+        }
 
         do {
             let resultData = try await EngineClock.measure("unkernel.acp_turn") {
@@ -315,11 +352,20 @@ public actor UnkernelACPClient {
                 )
             }
 
+            firstActivityWatchdogTask?.cancel()
+            firstActivityWatchdogTask = nil
+
             let cancelledByStopReason = Self.isCancelledStopReason(resultData)
             let wasCancelled = activeTurnCancelRequested || cancelledByStopReason
             let ttftMs = activeTurnFirstTokenMs
+            let firstActivityMs = activeTurnFirstActivityMs
+            let stderrCount = activeTurnStderrCount
+            let finishedTurnID = activeTurnID
+            activeTurnID = nil
             activeTurnStartedAt = nil
             activeTurnFirstTokenMs = nil
+            activeTurnFirstActivityMs = nil
+            activeTurnStderrCount = 0
             activeTurnCancelRequested = false
 
             finishActiveAssistantMessage()
@@ -336,16 +382,36 @@ public actor UnkernelACPClient {
                 ok: !wasCancelled,
                 ms: UnkernelTelemetry.elapsedMs(since: turnStartedAt),
                 ttftMs: ttftMs,
+                firstActivityMs: firstActivityMs,
+                stderrCount: stderrCount,
+                turnID: finishedTurnID,
                 error: wasCancelled ? UnkernelACPError.cancelled : nil
             )
             return snapshot
         } catch {
+            firstActivityWatchdogTask?.cancel()
+            firstActivityWatchdogTask = nil
+
             let ttftMs = activeTurnFirstTokenMs
-            let wasCancelled = activeTurnCancelRequested
-                || (error as? UnkernelACPError == .cancelled)
-                || (error is CancellationError)
+            let firstActivityMs = activeTurnFirstActivityMs
+            let stderrCount = activeTurnStderrCount
+            let finishedTurnID = activeTurnID
+            let isNonZeroProcessExit: Bool
+            if case let UnkernelACPError.processExited(code, _) = error, code != 0 {
+                isNonZeroProcessExit = true
+            } else {
+                isNonZeroProcessExit = false
+            }
+            let wasCancelled = !isNonZeroProcessExit && (
+                activeTurnCancelRequested
+                    || (error as? UnkernelACPError == .cancelled)
+                    || (error is CancellationError)
+            )
+            activeTurnID = nil
             activeTurnStartedAt = nil
             activeTurnFirstTokenMs = nil
+            activeTurnFirstActivityMs = nil
+            activeTurnStderrCount = 0
             activeTurnCancelRequested = false
 
             finishActiveAssistantMessage()
@@ -370,6 +436,9 @@ public actor UnkernelACPClient {
                 ok: false,
                 ms: UnkernelTelemetry.elapsedMs(since: turnStartedAt),
                 ttftMs: ttftMs,
+                firstActivityMs: firstActivityMs,
+                stderrCount: stderrCount,
+                turnID: finishedTurnID,
                 error: error
             )
             throw error
@@ -382,10 +451,14 @@ public actor UnkernelACPClient {
         ok: Bool,
         ms: Int,
         ttftMs: Int?,
+        firstActivityMs: Int?,
+        stderrCount: Int,
+        turnID: String?,
         error: (any Error)?
     ) {
         let msg = snapshot.messages.last(where: { $0.id == assistantID })
         let toolCallsCount = msg?.toolCalls.count ?? 0
+        let toolErrorsCount = msg?.toolCalls.filter { $0.status == .failed }.count ?? 0
         let planStepsCount = msg?.plan.count ?? 0
         var artifactPaths = msg?.artifactPaths ?? []
         for call in msg?.toolCalls ?? [] {
@@ -397,11 +470,19 @@ public actor UnkernelACPClient {
             "ok": .bool(ok),
             "ms": .int(ms),
             "tool_calls": .int(toolCallsCount),
+            "tool_errors": .int(toolErrorsCount),
             "plan_steps": .int(planStepsCount),
             "artifacts_count": .int(artifactPaths.count),
+            "stderr_count": .int(stderrCount),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
+        }
+        if let firstActivityMs {
+            values["first_activity_ms"] = .int(firstActivityMs)
+        }
+        if let turnID {
+            values["turn_id"] = .string(turnID)
         }
         if let error {
             values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
@@ -410,6 +491,33 @@ public actor UnkernelACPClient {
             }
         }
         UnkernelTelemetry.capture("unkernel_fx_chat", values)
+    }
+
+    private func noteActiveTurnActivity() {
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
+        if activeTurnFirstActivityMs == nil, let startedAt = activeTurnStartedAt {
+            activeTurnFirstActivityMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+        }
+    }
+
+    private func handleFirstActivityTimeout(requestID: String) async {
+        guard activePromptRequestID == requestID,
+              activeTurnFirstActivityMs == nil,
+              let cont = pendingRequests.removeValue(forKey: requestID)
+        else {
+            return
+        }
+        firstActivityWatchdogTask = nil
+        let stalePipe = pipeSessionId
+        pipeSessionId = nil
+        snapshot.acpSessionId = nil
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
+        cont.resume(throwing: UnkernelACPError.timeout("session/prompt (no initial activity)"))
+        if let stalePipe {
+            try? await engine.closeACP(sessionId: stalePipe)
+        }
     }
 
     private static func isCancelledStopReason(_ data: Data) -> Bool {
@@ -460,22 +568,34 @@ public actor UnkernelACPClient {
         publishSnapshot()
 
         // Guard against an unresponsive guest process leaving the Stop button stuck forever:
-        // if `session/prompt` has not settled within 3s of `session/cancel`, force-cancel the waiter.
+        // if `session/prompt` has not settled within 3s of `session/cancel`, force-cancel the waiter
+        // and recycle the wedged ACP pipe.
         if let pendingPromptID = activePromptRequestID {
+            let graceSeconds = cancelForceTimeoutSeconds
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(graceSeconds))
                 await self?.forceCancelPendingPromptIfStillActive(requestID: pendingPromptID)
             }
         }
     }
 
-    private func forceCancelPendingPromptIfStillActive(requestID: String) {
+    private func forceCancelPendingPromptIfStillActive(requestID: String) async {
         guard activePromptRequestID == requestID,
               let cont = pendingRequests.removeValue(forKey: requestID)
         else {
             return
         }
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
+        let stalePipe = pipeSessionId
+        pipeSessionId = nil
+        snapshot.acpSessionId = nil
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
         cont.resume(throwing: UnkernelACPError.cancelled)
+        if let stalePipe {
+            try? await engine.closeACP(sessionId: stalePipe)
+        }
     }
 
     /// Approves the pending `session/request_permission` prompt with the selected `optionId`.
@@ -498,11 +618,15 @@ public actor UnkernelACPClient {
         }
         publishSnapshot()
 
-        UnkernelTelemetry.capture("unkernel_fx_chat", [
+        var decideValues: [String: TelemetryValue] = [
             "event": .string("permission_decided"),
             "llm_preset": .string(llmPreset.telemetryValue),
             "decision": .string(decision),
-        ])
+        ]
+        if let turnID = activeTurnID {
+            decideValues["turn_id"] = .string(turnID)
+        }
+        UnkernelTelemetry.capture("unkernel_fx_chat", decideValues)
 
         let reply: [String: Any] = [
             "jsonrpc": "2.0",
@@ -533,11 +657,15 @@ public actor UnkernelACPClient {
         }
         publishSnapshot()
 
-        UnkernelTelemetry.capture("unkernel_fx_chat", [
+        var rejectValues: [String: TelemetryValue] = [
             "event": .string("permission_decided"),
             "llm_preset": .string(llmPreset.telemetryValue),
             "decision": .string("rejected"),
-        ])
+        ]
+        if let turnID = activeTurnID {
+            rejectValues["turn_id"] = .string(turnID)
+        }
+        UnkernelTelemetry.capture("unkernel_fx_chat", rejectValues)
 
         let reply: [String: Any] = [
             "jsonrpc": "2.0",
@@ -570,6 +698,8 @@ public actor UnkernelACPClient {
         snapshot.lastError = nil
         activeAssistantMessageID = nil
         activePromptRequestID = nil
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
         pendingPermissionRawIDs.removeAll()
         toolCallStartTimes.removeAll()
         mirroredToolCallIDs.removeAll()
@@ -611,6 +741,8 @@ public actor UnkernelACPClient {
         pipeSessionId = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
 
         failAllPendingRequests(with: UnkernelACPError.cancelled)
         pendingPermissionRawIDs.removeAll()
@@ -648,6 +780,9 @@ public actor UnkernelACPClient {
 
         case let .stderr(sessionId, line):
             guard sessionId == expectedPipeID else { return }
+            if activeTurnStartedAt != nil {
+                activeTurnStderrCount += 1
+            }
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 recentStderrLines.append(trimmed)
@@ -661,6 +796,8 @@ public actor UnkernelACPClient {
             pipeSessionId = nil
             eventLoopTask?.cancel()
             eventLoopTask = nil
+            firstActivityWatchdogTask?.cancel()
+            firstActivityWatchdogTask = nil
             finishActiveAssistantMessage()
             activePromptRequestID = nil
             snapshot.pendingPermission = nil
@@ -741,6 +878,7 @@ public actor UnkernelACPClient {
     ) async {
         switch method {
         case "session/request_permission":
+            noteActiveTurnActivity()
             let toolCallDict = params["toolCall"] as? [String: Any]
             let toolCallId = (toolCallDict?["toolCallId"] as? String)
                 ?? (toolCallDict?["id"] as? String)
@@ -812,11 +950,15 @@ public actor UnkernelACPClient {
             )
             setState(.waitingPermission)
             publishSnapshot()
-            UnkernelTelemetry.capture("unkernel_fx_chat", [
+            var promptValues: [String: TelemetryValue] = [
                 "event": .string("permission_prompted"),
                 "llm_preset": .string(llmPreset.telemetryValue),
                 "options_count": .int(parsedOptions.count),
-            ])
+            ]
+            if let turnID = activeTurnID {
+                promptValues["turn_id"] = .string(turnID)
+            }
+            UnkernelTelemetry.capture("unkernel_fx_chat", promptValues)
 
         default:
             let notFound: [String: Any] = [
@@ -846,6 +988,7 @@ public actor UnkernelACPClient {
                 ?? (update["delta"] as? String),
                 !chunk.isEmpty
             else { return }
+            noteActiveTurnActivity()
             if activeTurnFirstTokenMs == nil, let startedAt = activeTurnStartedAt {
                 activeTurnFirstTokenMs = UnkernelTelemetry.elapsedMs(since: startedAt)
             }
@@ -864,6 +1007,7 @@ public actor UnkernelACPClient {
                 ?? (update["delta"] as? String),
                 !chunk.isEmpty
             else { return }
+            noteActiveTurnActivity()
             if activeTurnFirstTokenMs == nil, let startedAt = activeTurnStartedAt {
                 activeTurnFirstTokenMs = UnkernelTelemetry.elapsedMs(since: startedAt)
             }
@@ -872,12 +1016,15 @@ public actor UnkernelACPClient {
             publishSnapshot()
 
         case "tool_call":
+            noteActiveTurnActivity()
             await applyToolCallUpdate(update, isInitial: true)
 
         case "tool_call_update":
+            noteActiveTurnActivity()
             await applyToolCallUpdate(update, isInitial: false)
 
         case "plan":
+            noteActiveTurnActivity()
             let rawEntries = (update["entries"] as? [[String: Any]])
                 ?? (update["steps"] as? [[String: Any]])
                 ?? (update["plan"] as? [[String: Any]])
@@ -908,6 +1055,7 @@ public actor UnkernelACPClient {
                 ?? (update["message"] as? String),
                 !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
+            noteActiveTurnActivity()
             let notice = UnkernelACPMessage(
                 id: "notice-\(UUID().uuidString.prefix(8).lowercased())",
                 role: .notice,

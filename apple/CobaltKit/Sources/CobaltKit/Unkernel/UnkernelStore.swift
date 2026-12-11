@@ -25,6 +25,21 @@ final class UnkernelLifecycleAdapter: LifecycleAware, Purgeable {
     }
 }
 
+/// Primary workspace pane selection hoisted out of `TerminalScreen` so it survives layout swaps.
+public enum TerminalPrimaryPane: String, Sendable, Equatable, CaseIterable {
+    case chat, shell
+}
+
+/// Compact workspace pane selection hoisted out of `TerminalScreen`.
+public enum TerminalCompactPane: String, Sendable, Equatable, CaseIterable {
+    case chat, shell, activity, files
+}
+
+/// Regular-width trailing inspector pane selection hoisted out of `TerminalScreen`.
+public enum TerminalInspectorPane: String, Sendable, Equatable, CaseIterable {
+    case activity, files, runtime
+}
+
 /// Display-only `@MainActor @Observable` facade over `UnkernelEngine` (ARCHITECTURE.md Rules 1 & 2).
 ///
 /// Subscribes to `engine.snapshots()` and `engine.activityStream()` using strict equality-gated assignment
@@ -46,6 +61,14 @@ public final class UnkernelStore {
     /// Optional handoff signal (e.g. `"chat"`, `"shell"`, `"activity"`, `"files"`) allowing
     /// other screens (`ChatScreen`, `ChatToolCards`, `AppShell`) to deep-link into a specific `TerminalScreen` section.
     public var desiredTerminalSection: String?
+    /// Hoisted `TerminalScreen` UI state that survives compact/regular layout swaps.
+    public var terminalPrimaryPane: TerminalPrimaryPane = .shell
+    public var terminalCompactPane: TerminalCompactPane = .shell
+    public var terminalInspectorPane: TerminalInspectorPane = .activity
+    public var showTerminalInspector: Bool = true
+    public var selectedPTYSessionId: String? = nil
+    public var terminalFontSize: Int = 13
+    public var lastTrackedTerminalSection: String? = nil
 
     public let engine: UnkernelEngine
     public let localMcp: UnkernelMcpServer
@@ -170,9 +193,7 @@ public final class UnkernelStore {
                 let stream = await eng.snapshots()
                 for await next in stream {
                     guard let self, !Task.isCancelled else { break }
-                    if next != self.snapshot {
-                        self.snapshot = next
-                    }
+                    self.applySnapshot(next)
                 }
             }
         }
@@ -282,21 +303,40 @@ public final class UnkernelStore {
         allowLanEgress: Bool? = nil
     ) async throws -> UnkernelSnapshot {
         let next = try await engine.boot(profile: profile, imageName: imageName, allowLanEgress: allowLanEgress)
-        if next != snapshot { snapshot = next }
+        applySnapshot(next)
         return next
     }
 
     @discardableResult
     public func restart(profile: UnkernelProfile? = nil) async throws -> UnkernelSnapshot {
         let next = try await engine.restart(profile: profile)
-        if next != snapshot { snapshot = next }
+        applySnapshot(next)
         return next
     }
 
     public func shutdown() async {
         await engine.shutdown()
         let next = await engine.currentSnapshot()
-        if next != snapshot { snapshot = next }
+        applySnapshot(next)
+    }
+
+    /// Refreshes live VM JIT, RAM, and guest service telemetry on demand while the Runtime Inspector is visible.
+    public func refreshStats() async {
+        guard snapshot.state.isReady else { return }
+        guard let latest = try? await engine.runtime.stats() else { return }
+        guard snapshot.state.isReady else { return }
+        var updated = snapshot
+        updated.jitStats = latest.jit
+        updated.ramMB = latest.ramMB
+        updated.services = latest.services
+        if updated != snapshot {
+            snapshot = updated
+        }
+    }
+
+    /// Replays startup LLM availability telemetry once analytics becomes active.
+    public func replayStartupTelemetryIfNeeded() async {
+        _ = await llmServer.currentStatus()
     }
 
     public func exec(
@@ -431,27 +471,28 @@ public final class UnkernelStore {
         let updatedRelay = await relay.currentSnapshot()
         if updatedRelay != relaySnapshot { relaySnapshot = updatedRelay }
 
-        let activeBridges = (updatedLocal.running ? 1 : 0)
-            + ((updatedRelay.state == .connected || updatedRelay.state == .paused) ? 1 : 0)
-        await engine.setMCPAttachedCount(activeBridges)
         let nextSnap = await engine.currentSnapshot()
-        if nextSnap != snapshot { snapshot = nextSnap }
+        applySnapshot(nextSnap)
     }
 
-    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + optional Mac/LAN proxy),
+    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + downloaded MLX + optional Mac/LAN proxy),
     /// registers its isolated loopback port with `UnkernelEngine` / Wisp (`cobalt-llm.internal:80`),
     /// syncs `/mnt/io/.fx/settings.json` off-main while preserving existing cloud API keys, and updates `llmStatus`.
     public func applyLLMSettings(
         preset: UnkernelLLMProviderPreset,
         lanBaseURL: URL? = nil,
         lanModelName: String = "qwen3-coder:30b",
-        lanAPIKey: String? = nil
+        lanAPIKey: String? = nil,
+        mlxDescriptor: LocalModelDescriptor? = nil,
+        mlxDirectory: URL? = nil,
+        mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
     ) async {
         await acp.client.setLLMPreset(preset)
         await llmServer.configureLAN(baseURL: lanBaseURL, modelName: lanModelName, apiKey: lanAPIKey)
+        await llmServer.configureMLX(descriptor: mlxDescriptor, directory: mlxDirectory, options: mlxOptions)
         var status = await llmServer.currentStatus()
 
-        let shouldRun = (preset != .cloud) || (status.lanBaseURL != nil) || status.appleStatus.available
+        let shouldRun = (preset != .cloud) || (status.lanBaseURL != nil) || status.appleStatus.available || status.mlxStatus.ready
         if shouldRun {
             do {
                 let port = try await llmServer.start()
@@ -472,6 +513,7 @@ public final class UnkernelStore {
         try? await engine.syncFxSettings(
             preset: preset,
             appleStatus: status.appleStatus,
+            mlxStatus: status.mlxStatus,
             lanModelName: status.lanModelName
         )
     }
@@ -732,6 +774,21 @@ public final class UnkernelStore {
         try await engine.listFiles(mount: mount, path: path)
     }
 
+    public func listFilesWithHostURLs(
+        mount: UnkernelMount = .io,
+        path: String = "/"
+    ) async throws -> (entries: [UnkernelFileEntry], hostURLs: [String: URL]) {
+        try await engine.nineP.listFilesWithHostURLs(mount: mount, path: path)
+    }
+
+    public func importFile(from securityScopedURL: URL, to virtualPath: String) async throws -> Int64 {
+        try await engine.nineP.importFile(from: securityScopedURL, to: virtualPath)
+    }
+
+    public func statFile(mount: UnkernelMount = .io, path: String) async throws -> UnkernelNinePStatResponse {
+        try await engine.nineP.stat(mount: mount, virtualPath: path)
+    }
+
     public func readFile(
         mount: UnkernelMount = .io,
         path: String,
@@ -786,6 +843,15 @@ public final class UnkernelStore {
     }
 
     // MARK: - Private Download State Helpers
+
+    private func applySnapshot(_ next: UnkernelSnapshot) {
+        guard next != snapshot else { return }
+        let readyChanged = next.state.isReady != snapshot.state.isReady
+        snapshot = next
+        if readyChanged && !RunningTests.now {
+            EnergySampler.shared.setUnkernelRunning(next.state.isReady)
+        }
+    }
 
     private func setDownloadStateIfChanged(_ next: UnkernelDownloadState) {
         if next != downloadState {

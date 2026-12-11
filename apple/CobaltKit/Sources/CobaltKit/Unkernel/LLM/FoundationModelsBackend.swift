@@ -561,11 +561,13 @@ public enum OpenAITranscriptBuilder {
     }
 
     /// Builds a `Transcript` guaranteed to fit within `contextSize - reserveResponseTokens`.
-    /// Trims oldest middle tool outputs first, then oldest middle conversation turns, then compacts
-    /// verbose tool schemas / lower-priority tools / oversized system instructions when needed for tight
-    /// on-device budgets (such as 4,096-token iPhones running `fx` v0.0.20), while preserving the most recent
-    /// user prompt / active tool turn. Throws `UnkernelLLMError.contextLengthExceeded` if the minimal
-    /// prompt still exceeds the budget.
+    /// Trims oldest prior-turn and active-turn tool outputs first, drops oldest middle turns and earlier
+    /// active-turn tool steps (preserving the active user prompt and newest tool step with zero orphaned
+    /// `toolCalls`/`toolOutput` entries), applies head+tail truncation to oversized newest tool outputs,
+    /// then compacts verbose tool schemas / lower-priority tools / oversized system instructions when needed.
+    /// When `tokenCounter` is provided, calibrates the in-memory estimator against an initial exact count
+    /// and verifies with at most 2 bounded recalibration passes (<= 3 exact calls total).
+    /// Throws `UnkernelLLMError.contextLengthExceeded` if the minimal prompt still exceeds the budget.
     public static func buildBudgetGuardedTranscript(
         messages: [OpenAIMessage],
         toolDefinitions: [Transcript.ToolDefinition],
@@ -608,122 +610,251 @@ public enum OpenAITranscriptBuilder {
         }
 
         let protectedStart = hasLeadingInstructions(entries) ? 1 : 0
-        let protectedTailIndex = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+        var compactedTools = false
+        let maxPasses = tokenCounter != nil ? 2 : 1
 
-        // Phase 1: compact large middle tool outputs (oldest first)
-        if protectedStart < protectedTailIndex {
-            for idx in protectedStart..<protectedTailIndex {
-                if case let .toolOutput(output) = entries[idx] {
-                    let originalText = extractText(from: output.segments)
-                    if originalText.count > 160 {
-                        let stub = "[truncated earlier tool output (\(originalText.count) chars)]"
-                        entries[idx] = .toolOutput(
-                            Transcript.ToolOutput(
-                                id: output.id,
-                                toolName: output.toolName,
-                                segments: [.text(Transcript.TextSegment(content: stub))]
-                            )
-                        )
-                        trimmed += 1
-                        currentTokens = await measureTokens(entries, counter: tokenCounter)
-                        if currentTokens <= maxInputTokens {
-                            return BuildResult(
-                                transcript: Transcript(entries: entries),
-                                toolDefinitions: activeTools,
-                                estimatedInputTokens: currentTokens,
-                                trimmedEntryCount: trimmed
-                            )
+        var scale = 1.0
+        var targetTokens = maxInputTokens
+        if tokenCounter != nil {
+            let initialEst = max(1, estimateTokens(for: entries))
+            scale = min(2.0, max(0.8, Double(currentTokens) / Double(initialEst)))
+            let calibratedInitial = Int(ceil(Double(initialEst) * scale))
+            if calibratedInitial <= maxInputTokens {
+                targetTokens = max(
+                    128,
+                    Int(Double(calibratedInitial) * Double(maxInputTokens) / Double(max(1, currentTokens))) - 16
+                )
+            }
+        }
+
+        for _ in 0..<maxPasses {
+            let currentScale = scale
+            let currentTarget = targetTokens
+            let trimmedBeforePass = trimmed
+
+            func workingCount(_ candidate: [Transcript.Entry]) -> Int {
+                let est = estimateTokens(for: candidate)
+                if tokenCounter == nil {
+                    return est
+                }
+                return Int(ceil(Double(est) * currentScale))
+            }
+
+            var workingTokens = workingCount(entries)
+
+            // Phase 1a: compact large tool outputs strictly before the last user prompt (oldest first)
+            if workingTokens > currentTarget {
+                let lastPromptIdx = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+                if protectedStart < lastPromptIdx {
+                    for idx in protectedStart..<lastPromptIdx {
+                        if workingTokens <= currentTarget { break }
+                        if case let .toolOutput(output) = entries[idx] {
+                            let originalText = extractText(from: output.segments)
+                            if originalText.count > 160 {
+                                let stub = "[truncated earlier tool output (\(originalText.count) chars)]"
+                                entries[idx] = .toolOutput(
+                                    Transcript.ToolOutput(
+                                        id: output.id,
+                                        toolName: output.toolName,
+                                        segments: [.text(Transcript.TextSegment(content: stub))]
+                                    )
+                                )
+                                trimmed += 1
+                                workingTokens = workingCount(entries)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Phase 2: drop oldest middle conversation groups while keeping instructions + trailing active turn
-        while currentTokens > maxInputTokens {
-            let currentTailStart = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
-            guard protectedStart < currentTailStart else {
-                break
+            // Phase 1b: compact large earlier active-turn tool outputs in (lastPromptIdx + 1)..<newestToolStepStart
+            if workingTokens > currentTarget {
+                let lastPromptIdx = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+                let newestStepStart = newestToolStepStartIndex(in: entries, after: lastPromptIdx)
+                let activeStart = lastPromptIdx + 1
+                if activeStart < newestStepStart {
+                    for idx in activeStart..<newestStepStart {
+                        if workingTokens <= currentTarget { break }
+                        if case let .toolOutput(output) = entries[idx] {
+                            let originalText = extractText(from: output.segments)
+                            if originalText.count > 160 {
+                                let stub = "[truncated earlier tool output (\(originalText.count) chars)]"
+                                entries[idx] = .toolOutput(
+                                    Transcript.ToolOutput(
+                                        id: output.id,
+                                        toolName: output.toolName,
+                                        segments: [.text(Transcript.TextSegment(content: stub))]
+                                    )
+                                )
+                                trimmed += 1
+                                workingTokens = workingCount(entries)
+                            }
+                        }
+                    }
+                }
             }
-            let groupEnd = nextRemovableGroupEnd(in: entries, from: protectedStart, limit: currentTailStart)
-            let removeCount = max(1, groupEnd - protectedStart)
-            entries.removeSubrange(protectedStart..<(protectedStart + removeCount))
-            trimmed += removeCount
-            currentTokens = await measureTokens(entries, counter: tokenCounter)
-        }
 
-        // Phase 3a: compact verbose tool schemas (preserving tool names, types, enums, and required params)
-        if currentTokens > maxInputTokens,
-           hasLeadingInstructions(entries),
-           let rawTools,
-           !rawTools.isEmpty,
-           let compacted = try? OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: rawTools)
-        {
-            activeTools = compacted
-            updateLeadingInstructions(&entries, toolDefinitions: activeTools)
-            trimmed += 1
-            currentTokens = await measureTokens(entries, counter: tokenCounter)
-        }
+            // Phase 2a: drop oldest middle conversation groups strictly before the last user prompt
+            while workingTokens > currentTarget {
+                let lastPromptIdx = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+                guard protectedStart < lastPromptIdx else {
+                    break
+                }
+                let groupEnd = nextRemovableGroupEnd(in: entries, from: protectedStart, limit: lastPromptIdx)
+                let removeCount = max(1, groupEnd - protectedStart)
+                entries.removeSubrange(protectedStart..<(protectedStart + removeCount))
+                trimmed += removeCount
+                workingTokens = workingCount(entries)
+            }
 
-        // Phase 3b: shed lower-priority auxiliary tools first (keeping core workspace tools longest)
-        if currentTokens > maxInputTokens, hasLeadingInstructions(entries), !activeTools.isEmpty {
-            while currentTokens > maxInputTokens, !activeTools.isEmpty {
-                let dropIdx = lowestPriorityToolIndex(in: activeTools)
-                activeTools.remove(at: dropIdx)
+            // Phase 2b: drop oldest paired active-turn toolCalls+toolOutput groups (or intermediate response)
+            // in (lastPromptIdx + 1)..<newestToolStepStart, preserving lastPromptIdx AND newestToolStepStart..<end
+            while workingTokens > currentTarget {
+                let lastPromptIdx = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+                let newestStepStart = newestToolStepStartIndex(in: entries, after: lastPromptIdx)
+                let activeStart = lastPromptIdx + 1
+                guard activeStart < newestStepStart else {
+                    break
+                }
+                let groupEnd = nextRemovableGroupEnd(in: entries, from: activeStart, limit: newestStepStart)
+                let removeCount = max(1, groupEnd - activeStart)
+                entries.removeSubrange(activeStart..<(activeStart + removeCount))
+                trimmed += removeCount
+                workingTokens = workingCount(entries)
+            }
+
+            // Phase 2c: head+tail truncate oversized newest tool output (> 1,600 chars) before shedding tools
+            if workingTokens > currentTarget {
+                let lastPromptIdx = tailProtectionStartIndex(in: entries, protectedStart: protectedStart)
+                let newestStepStart = newestToolStepStartIndex(in: entries, after: lastPromptIdx)
+                if newestStepStart < entries.count {
+                    for idx in newestStepStart..<entries.count {
+                        if workingTokens <= currentTarget { break }
+                        if case let .toolOutput(output) = entries[idx] {
+                            let originalText = extractText(from: output.segments)
+                            if originalText.count > 1600 {
+                                let head = String(originalText.prefix(1000))
+                                let tail = String(originalText.suffix(400))
+                                let omitted = originalText.count - 1400
+                                let truncated = "\(head)\n[... truncated \(omitted) chars ...]\n\(tail)"
+                                entries[idx] = .toolOutput(
+                                    Transcript.ToolOutput(
+                                        id: output.id,
+                                        toolName: output.toolName,
+                                        segments: [.text(Transcript.TextSegment(content: truncated))]
+                                    )
+                                )
+                                trimmed += 1
+                                workingTokens = workingCount(entries)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 3a: compact verbose tool schemas (preserving tool names, types, enums, and required params)
+            if workingTokens > currentTarget,
+               !compactedTools,
+               hasLeadingInstructions(entries),
+               let rawTools,
+               !rawTools.isEmpty,
+               let compacted = try? OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: rawTools)
+            {
+                compactedTools = true
+                activeTools = compacted
                 updateLeadingInstructions(&entries, toolDefinitions: activeTools)
                 trimmed += 1
-                currentTokens = await measureTokens(entries, counter: tokenCounter)
+                workingTokens = workingCount(entries)
             }
-        }
 
-        // Phase 3c: compact oversized system instructions (e.g. `fx`'s 12 KB prompt on a 4,096-token iPhone)
-        // while keeping the user prompt and trailing active turn completely untouched.
-        if currentTokens > maxInputTokens,
-           case let .instructions(inst) = entries.first
-        {
-            let fullText = extractText(from: inst.segments)
-            if !fullText.isEmpty {
-                let nonInstructionEntries = Array(entries.dropFirst())
-                let baseTokens = await measureTokens(nonInstructionEntries, counter: tokenCounter)
-                let remainingTokenBudget = maxInputTokens - baseTokens - 24
-                if remainingTokenBudget >= 48 {
-                    var targetChars = min(fullText.count, max(120, Int(Double(remainingTokenBudget) * 3.0)))
-                    var attempts = 0
-                    while currentTokens > maxInputTokens, targetChars >= 80, attempts < 6 {
-                        let shortened = compactSystemInstructions(fullText, maxChars: targetChars)
-                        entries[0] = .instructions(
-                            Transcript.Instructions(
-                                segments: [.text(Transcript.TextSegment(content: shortened))],
-                                toolDefinitions: activeTools
+            // Phase 3b: shed lower-priority auxiliary tools first (keeping core workspace tools longest)
+            if workingTokens > currentTarget, hasLeadingInstructions(entries), !activeTools.isEmpty {
+                while workingTokens > currentTarget, !activeTools.isEmpty {
+                    let dropIdx = lowestPriorityToolIndex(in: activeTools)
+                    activeTools.remove(at: dropIdx)
+                    updateLeadingInstructions(&entries, toolDefinitions: activeTools)
+                    trimmed += 1
+                    workingTokens = workingCount(entries)
+                }
+            }
+
+            // Phase 3c: compact oversized system instructions (e.g. `fx`'s 12 KB prompt on a 4,096-token iPhone)
+            // while keeping the user prompt and trailing active turn completely untouched.
+            if workingTokens > currentTarget,
+               case let .instructions(inst) = entries.first
+            {
+                let fullText = extractText(from: inst.segments)
+                if !fullText.isEmpty {
+                    let nonInstructionEntries = Array(entries.dropFirst())
+                    let baseTokens = workingCount(nonInstructionEntries)
+                    let remainingTokenBudget = currentTarget - baseTokens - 24
+                    if remainingTokenBudget >= 48 {
+                        var targetChars = min(fullText.count, max(120, Int(Double(remainingTokenBudget) * 3.0)))
+                        var attempts = 0
+                        while workingTokens > currentTarget, targetChars >= 80, attempts < 6 {
+                            let shortened = compactSystemInstructions(fullText, maxChars: targetChars)
+                            entries[0] = .instructions(
+                                Transcript.Instructions(
+                                    segments: [.text(Transcript.TextSegment(content: shortened))],
+                                    toolDefinitions: activeTools
+                                )
                             )
-                        )
-                        trimmed += 1
-                        currentTokens = await measureTokens(entries, counter: tokenCounter)
-                        if currentTokens <= maxInputTokens {
-                            break
+                            trimmed += 1
+                            workingTokens = workingCount(entries)
+                            if workingTokens <= currentTarget {
+                                break
+                            }
+                            let ratio = Double(max(48, currentTarget - baseTokens - 16)) / Double(max(1, workingTokens - baseTokens))
+                            let nextChars = Int(Double(targetChars) * max(0.35, min(0.8, ratio * 0.9)))
+                            if nextChars >= targetChars {
+                                targetChars = max(0, targetChars - 160)
+                            } else {
+                                targetChars = nextChars
+                            }
+                            attempts += 1
                         }
-                        let ratio = Double(max(48, maxInputTokens - baseTokens - 16)) / Double(max(1, currentTokens - baseTokens))
-                        let nextChars = Int(Double(targetChars) * max(0.35, min(0.8, ratio * 0.9)))
-                        if nextChars >= targetChars {
-                            targetChars = max(0, targetChars - 160)
-                        } else {
-                            targetChars = nextChars
-                        }
-                        attempts += 1
                     }
-                }
 
-                // Last-resort fallback: if even minimal system instructions exceed the remaining window,
-                // drop the leading instructions entry when no tools remain so the user prompt can still fit.
-                if currentTokens > maxInputTokens, activeTools.isEmpty {
-                    let withoutInstructions = Array(entries.dropFirst())
-                    let withoutTokens = await measureTokens(withoutInstructions, counter: tokenCounter)
-                    if withoutTokens <= maxInputTokens {
-                        entries = withoutInstructions
-                        trimmed += 1
-                        currentTokens = withoutTokens
+                    // Last-resort fallback: if even minimal system instructions exceed the remaining window,
+                    // drop the leading instructions entry when no tools remain so the user prompt can still fit.
+                    if workingTokens > currentTarget, activeTools.isEmpty {
+                        let withoutInstructions = Array(entries.dropFirst())
+                        let withoutTokens = workingCount(withoutInstructions)
+                        if withoutTokens <= currentTarget {
+                            entries = withoutInstructions
+                            trimmed += 1
+                            workingTokens = withoutTokens
+                        }
                     }
                 }
+            }
+
+            if tokenCounter == nil {
+                currentTokens = workingTokens
+                break
+            }
+
+            if trimmed == trimmedBeforePass {
+                break
+            }
+
+            // Exact verification pass against `model.tokenCount(for:)`
+            currentTokens = await measureTokens(entries, counter: tokenCounter)
+            if currentTokens <= maxInputTokens {
+                break
+            }
+
+            // Recalibrate estimator scale for at most one additional pass
+            let postEst = max(1, estimateTokens(for: entries))
+            scale = min(2.0, max(0.8, Double(currentTokens) / Double(postEst)))
+            let calibratedPost = Int(ceil(Double(postEst) * scale))
+            if calibratedPost <= maxInputTokens {
+                targetTokens = max(
+                    128,
+                    Int(Double(calibratedPost) * Double(maxInputTokens) / Double(max(1, currentTokens))) - 16
+                )
+            } else {
+                targetTokens = maxInputTokens
             }
         }
 
@@ -862,6 +993,17 @@ public enum OpenAITranscriptBuilder {
         return max(protectedStart, entries.count - 1)
     }
 
+    /// Returns the index of the last `.toolCalls` entry after `lastPromptIdx`, or `entries.count` if none.
+    private static func newestToolStepStartIndex(in entries: [Transcript.Entry], after lastPromptIdx: Int) -> Int {
+        guard lastPromptIdx + 1 < entries.count else { return entries.count }
+        for idx in stride(from: entries.count - 1, through: lastPromptIdx + 1, by: -1) {
+            if case .toolCalls = entries[idx] {
+                return idx
+            }
+        }
+        return entries.count
+    }
+
     /// Ensures paired `toolCalls` + subsequent `toolOutput` entries are dropped together.
     private static func nextRemovableGroupEnd(in entries: [Transcript.Entry], from start: Int, limit: Int) -> Int {
         guard start < limit else { return start }
@@ -947,7 +1089,7 @@ public enum FoundationModelsChannelEventDecoder {
         case reasoningAppendText(entryID: String?, segmentID: String?, text: String)
         case toolCallArguments(entryID: String?, id: String, name: String, argumentsDelta: String)
         case toolCallRemoved(entryID: String?, id: String)
-        case usage(inputTokens: Int, outputTokens: Int)
+        case usage(inputTokens: Int, cachedInputTokens: Int, outputTokens: Int)
         case ignored
     }
 
@@ -986,6 +1128,7 @@ public enum FoundationModelsChannelEventDecoder {
         if let usage = payload.value as? LanguageModelExecutorGenerationChannel.Usage {
             return .usage(
                 inputTokens: usage.input.totalTokenCount,
+                cachedInputTokens: usage.input.cachedTokenCount,
                 outputTokens: usage.output.totalTokenCount
             )
         }
@@ -1015,6 +1158,7 @@ public enum FoundationModelsChannelEventDecoder {
         if let usage = payload.value as? LanguageModelExecutorGenerationChannel.Usage {
             return .usage(
                 inputTokens: usage.input.totalTokenCount,
+                cachedInputTokens: usage.input.cachedTokenCount,
                 outputTokens: usage.output.totalTokenCount
             )
         }
@@ -1032,6 +1176,7 @@ public enum FoundationModelsChannelEventDecoder {
         if let usage = payload.value as? LanguageModelExecutorGenerationChannel.Usage {
             return .usage(
                 inputTokens: usage.input.totalTokenCount,
+                cachedInputTokens: usage.input.cachedTokenCount,
                 outputTokens: usage.output.totalTokenCount
             )
         }
@@ -1054,8 +1199,18 @@ public enum FoundationModelsChannelEventDecoder {
 /// Streams incremental text deltas and raw `tool_calls` WITHOUT executing tools in Swift.
 @available(iOS 27.0, macOS 27.0, *)
 public actor FoundationModelsBackend: UnkernelAppleModelBackend {
+    private struct ToolDefinitionCacheEntry {
+        let tools: [OpenAITool]
+        let compact: Bool
+        let definitions: [Transcript.ToolDefinition]
+    }
+
+    private static let maxToolDefinitionCacheEntries = 4
+
     private let model: SystemLanguageModel
     private let contextSizeOverride: Int?
+    private var toolDefinitionCache: [ToolDefinitionCacheEntry] = []
+    private var cachedExecutor: (config: SystemLanguageModel.Executor.Configuration, executor: SystemLanguageModel.Executor)?
 
     public init(
         model: SystemLanguageModel = .default,
@@ -1063,6 +1218,10 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
     ) {
         self.model = model
         self.contextSizeOverride = contextSizeOverride
+    }
+
+    public func resetSession() async {
+        cachedExecutor = nil
     }
 
     public func status() async -> UnkernelAppleModelStatus {
@@ -1121,11 +1280,43 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
 
     // MARK: Private Execution Pipeline
 
+    private func compiledToolDefinitions(
+        for tools: [OpenAITool],
+        compact: Bool
+    ) throws -> [Transcript.ToolDefinition] {
+        if let hitIndex = toolDefinitionCache.firstIndex(where: { $0.compact == compact && $0.tools == tools }) {
+            let entry = toolDefinitionCache.remove(at: hitIndex)
+            toolDefinitionCache.append(entry)
+            return entry.definitions
+        }
+        let definitions = compact
+            ? try OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: tools)
+            : try OpenAIJSONSchemaConverter.makeToolDefinitions(from: tools)
+        toolDefinitionCache.append(
+            ToolDefinitionCacheEntry(tools: tools, compact: compact, definitions: definitions)
+        )
+        if toolDefinitionCache.count > Self.maxToolDefinitionCacheEntries {
+            toolDefinitionCache.removeFirst(toolDefinitionCache.count - Self.maxToolDefinitionCacheEntries)
+        }
+        return definitions
+    }
+
+    private func resolveExecutor() -> SystemLanguageModel.Executor {
+        let config = model.executorConfiguration
+        if let cached = cachedExecutor, cached.config == config {
+            return cached.executor
+        }
+        let executor = SystemLanguageModel.Executor(configuration: config)
+        cachedExecutor = (config: config, executor: executor)
+        return executor
+    }
+
     private func executeStreamingCompletion(
         request: OpenAIChatCompletionRequest,
         continuation: AsyncThrowingStream<OpenAIStreamEvent, Error>.Continuation
     ) async {
         MainThreadGuard.assertOffMain()
+        let prepStart = ContinuousClock.now
 
         do {
             let currentStatus = await status()
@@ -1135,7 +1326,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                 )
             }
 
-            // 1. Convert OpenAI tools -> Transcript.ToolDefinition
+            // 1. Convert OpenAI tools -> Transcript.ToolDefinition (with 4-entry LRU cache)
             let requestedTools = request.tools ?? []
             let filteredTools: [OpenAITool]
             let toolCallingMode: GenerationOptions.ToolCallingMode?
@@ -1155,9 +1346,11 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                 toolCallingMode = requestedTools.isEmpty ? nil : .allowed
             }
 
+            let contextSize = max(0, currentStatus.contextSize)
+            let startedCompact = contextSize > 0 && contextSize <= 8192 && filteredTools.count >= 4
             let toolDefs: [Transcript.ToolDefinition]
             do {
-                toolDefs = try OpenAIJSONSchemaConverter.makeToolDefinitions(from: filteredTools)
+                toolDefs = try compiledToolDefinitions(for: filteredTools, compact: startedCompact)
             } catch {
                 throw UnkernelLLMError.invalidRequest("Invalid tool schema: \(error.localizedDescription)")
             }
@@ -1200,13 +1393,12 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
 
             // 4. Build budget-guarded Transcript using model.tokenCount(for:) with deterministic fallback
             let modelRef = self.model
-            let contextSize = max(0, currentStatus.contextSize)
             let defaultReserve = contextSize >= 8192 ? 2048 : 1024
             let reserveTokens = min(request.effectiveMaxTokens ?? defaultReserve, max(512, contextSize / 4))
             let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
                 messages: request.messages,
                 toolDefinitions: toolDefs,
-                rawTools: filteredTools,
+                rawTools: startedCompact ? nil : filteredTools,
                 contextSize: contextSize,
                 reserveResponseTokens: reserveTokens,
                 generationOptions: generationOptions,
@@ -1220,8 +1412,11 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
             if built.trimmedEntryCount > 0 {
                 continuation.yield(.contextTrimmed(built.trimmedEntryCount))
             }
+            let prepMs = UnkernelTelemetry.elapsedMs(since: prepStart)
+            let toolsDropped = max(0, filteredTools.count - built.toolDefinitions.count)
+            continuation.yield(.prepMetrics(prepMs: prepMs, toolsDropped: toolsDropped))
 
-            // 5. Execute via SystemLanguageModel.Executor + LanguageModelExecutorGenerationChannel
+            // 5. Execute via cached SystemLanguageModel.Executor + LanguageModelExecutorGenerationChannel
             let effectiveToolCallingMode: GenerationOptions.ToolCallingMode? =
                 built.toolDefinitions.isEmpty ? nil : toolCallingMode
             let effectiveGenerationOptions = GenerationOptions(
@@ -1230,7 +1425,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                 maximumResponseTokens: request.effectiveMaxTokens,
                 toolCallingMode: effectiveToolCallingMode
             )
-            let executor = SystemLanguageModel.Executor(configuration: model.executorConfiguration)
+            let executor = resolveExecutor()
             let execRequest = LanguageModelExecutorGenerationRequest(
                 id: UUID(),
                 transcript: built.transcript,
@@ -1243,6 +1438,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
 
             let channel = LanguageModelExecutorGenerationChannel()
             let sentinelEntryID = "__cobalt_stream_end_\(UUID().uuidString)__"
+            let callIDPrefix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
 
             let consumerTask = Task<StreamDrainSummary, Never> {
                 var summary = StreamDrainSummary(estimatedPromptTokens: built.estimatedInputTokens)
@@ -1293,7 +1489,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                                 tracker = existing
                                 isFirstChunk = false
                             } else {
-                                let stableID = "call_\(nextToolIndex)"
+                                let stableID = "call_\(callIDPrefix)_\(nextToolIndex)"
                                 tracker = ToolCallTracker(index: nextToolIndex, stableID: stableID, name: name)
                                 toolCallMap[rawID] = tracker
                                 nextToolIndex += 1
@@ -1313,12 +1509,13 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                         case .toolCallRemoved:
                             break
 
-                        case let .usage(inputTokens, outputTokens):
+                        case let .usage(inputTokens, cachedInputTokens, outputTokens):
                             summary.usage = OpenAIUsage(
                                 promptTokens: inputTokens,
                                 completionTokens: outputTokens,
                                 totalTokens: inputTokens + outputTokens
                             )
+                            summary.cachedPromptTokens = cachedInputTokens
 
                         case .ignored:
                             break
@@ -1337,6 +1534,11 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                 producerError = error
             }
 
+            if producerError is CancellationError || Task.isCancelled {
+                consumerTask.cancel()
+                throw CancellationError()
+            }
+
             // Guarantee FIFO drain of all buffered channel events before closing
             await channel.send(
                 .response(entryID: sentinelEntryID, action: .appendText("", segmentID: nil, tokenCount: 0))
@@ -1348,22 +1550,35 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
             }
 
             if let usage = summary.usage {
+                continuation.yield(
+                    .usageStats(
+                        promptTokens: usage.promptTokens,
+                        cachedPromptTokens: summary.cachedPromptTokens,
+                        completionTokens: usage.completionTokens
+                    )
+                )
                 continuation.yield(.usage(usage))
             } else {
                 let estCompletion = max(1, Int(ceil(Double(summary.emittedCharacters) / 3.5)))
+                let estUsage = OpenAIUsage(
+                    promptTokens: summary.estimatedPromptTokens,
+                    completionTokens: estCompletion,
+                    totalTokens: summary.estimatedPromptTokens + estCompletion
+                )
                 continuation.yield(
-                    .usage(
-                        OpenAIUsage(
-                            promptTokens: summary.estimatedPromptTokens,
-                            completionTokens: estCompletion,
-                            totalTokens: summary.estimatedPromptTokens + estCompletion
-                        )
+                    .usageStats(
+                        promptTokens: estUsage.promptTokens,
+                        cachedPromptTokens: 0,
+                        completionTokens: estUsage.completionTokens
                     )
                 )
+                continuation.yield(.usage(estUsage))
             }
 
             continuation.yield(.finish(reason: summary.emittedToolCalls ? "tool_calls" : "stop"))
             continuation.finish()
+        } catch is CancellationError {
+            continuation.finish(throwing: CancellationError())
         } catch let llmError as UnkernelLLMError {
             continuation.finish(throwing: llmError)
         } catch {
@@ -1398,7 +1613,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
             case let .unsupportedLanguageOrLocale(ul):
                 return .invalidRequest(ul.debugDescription)
             case let .timeout(to):
-                return .internalError("Apple on-device generation timed out: \(to.debugDescription)")
+                return .timeout(to.debugDescription)
             @unknown default:
                 return .internalError(fmError.localizedDescription)
             }
@@ -1425,6 +1640,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
         var emittedCharacters: Int = 0
         var emittedToolCalls: Bool = false
         var usage: OpenAIUsage?
+        var cachedPromptTokens: Int = 0
     }
 }
 

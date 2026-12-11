@@ -30,6 +30,7 @@ RUN apk add --no-cache \
         yt-dlp-ejs \
         yt-dlp-ejs-rt-quickjs \
     && mkdir -p /mnt/io /mnt/library /data /proc /sys /dev /tmp /run /usr/local/sbin /usr/local/bin /usr/local/libexec /usr/local/share/licenses/fx /usr/lib /etc/yt-dlp /etc/fx/skills/cobalt-media \
+    && ln -s /mnt/io /workspace \
     && chmod 1777 /tmp \
     && printf 'alpineworkbench\n' > /usr/lib/kw-distro \
     && printf '%s\n' '--no-js-runtimes' '--js-runtimes quickjs' > /etc/yt-dlp/config \

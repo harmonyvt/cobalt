@@ -28,6 +28,8 @@ public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
 /// - `GET /health`
 /// - `GET /apple/v1/models`
 /// - `POST /apple/v1/chat/completions` (streaming SSE + non-streaming JSON via `UnkernelAppleModelBackend`)
+/// - `GET /mlx/v1/models`
+/// - `POST /mlx/v1/chat/completions` (streaming SSE + non-streaming JSON via `LocalModelRuntimeBackend`)
 /// - `GET /lan/v1/models`
 /// - `POST /lan/v1/chat/completions`
 /// - `POST /lan/v1/responses`
@@ -35,6 +37,7 @@ public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
 /// Completely isolated from `UnkernelLoopbackServer` (never exposes `/ctrl`, `/io`, `/block`, or bearer tokens).
 public actor UnkernelLLMServer {
     private let appleBackend: any UnkernelAppleModelBackend
+    private var mlxBackend: any LocalModelRuntimeBackend
     private let urlSession: URLSession
     private let listenerQueue = DispatchQueue(label: "com.capybaraharmony.cobalt.unkernel.llm", qos: .userInitiated)
 
@@ -46,7 +49,13 @@ public actor UnkernelLLMServer {
     private var lanModelName: String
     private var lanAPIKey: String?
 
+    private var mlxDescriptor: LocalModelDescriptor?
+    private var mlxDirectory: URL?
+    private var mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
+    private var cachedMLXStatus: UnkernelLocalMLXStatus = .unconfigured
+
     private var cachedAppleStatus: UnkernelAppleModelStatus
+    private var hasResolvedAppleStatus = false
     private var lastTelemetryAppleStatus: UnkernelAppleModelStatus?
     private var requestsServed: Int = 0
     private var lastError: String?
@@ -56,17 +65,27 @@ public actor UnkernelLLMServer {
 
     public init(
         appleBackend: (any UnkernelAppleModelBackend)? = nil,
+        mlxBackend: (any LocalModelRuntimeBackend)? = nil,
         lanBaseURL: URL? = nil,
         lanModelName: String = "qwen3-coder:30b",
         lanAPIKey: String? = nil,
         urlSession: URLSession = .shared
     ) {
         self.appleBackend = appleBackend ?? UnkernelAppleModelBackendFactory.makeDefault()
+        let resolvedMLX = mlxBackend ?? UnavailableLocalModelBackend()
+        self.mlxBackend = resolvedMLX
         self.lanBaseURL = Self.validatedLANURL(lanBaseURL)
         self.lanModelName = lanModelName
         self.lanAPIKey = lanAPIKey
         self.urlSession = urlSession
         self.cachedAppleStatus = .unavailable(reason: "Checking Apple on-device model availability…")
+        self.cachedMLXStatus = UnkernelLocalMLXStatus(
+            runtimeAvailable: resolvedMLX.isRuntimeSupported,
+            ready: false,
+            reason: resolvedMLX.isRuntimeSupported
+                ? "Select a downloaded model in Settings."
+                : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
+        )
     }
 
     // MARK: - Lifecycle
@@ -82,6 +101,7 @@ public actor UnkernelLLMServer {
         }
 
         cachedAppleStatus = await appleBackend.status()
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
 
         let tcp = NWProtocolTCP.Options()
@@ -144,6 +164,7 @@ public actor UnkernelLLMServer {
             conn.close()
         }
 
+        await appleBackend.resetSession()
         publishStatusIfChanged()
     }
 
@@ -170,10 +191,73 @@ public actor UnkernelLLMServer {
         publishStatusIfChanged()
     }
 
-    /// Refreshes on-device Apple model status and returns a snapshot of the server state.
+    /// Injects a concrete on-device MLX runtime backend (e.g., `MLXLocalModelBackend` from the app target).
+    public func setMLXBackend(_ backend: any LocalModelRuntimeBackend) async {
+        MainThreadGuard.assertOffMain()
+        self.mlxBackend = backend
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    /// Configures the active downloaded on-device MLX model served on `/mlx/v1/*`.
+    public func configureMLX(
+        descriptor: LocalModelDescriptor?,
+        directory: URL?,
+        options: LocalModelInferenceOptions
+    ) async {
+        MainThreadGuard.assertOffMain()
+        self.mlxDescriptor = descriptor
+        self.mlxDirectory = directory
+        self.mlxOptions = options
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    private func refreshCachedMLXStatus() async {
+        let supported = mlxBackend.isRuntimeSupported
+        let loadedID = await mlxBackend.loadedModelID()
+        guard let desc = mlxDescriptor, let dir = mlxDirectory else {
+            cachedMLXStatus = UnkernelLocalMLXStatus(
+                runtimeAvailable: supported,
+                ready: false,
+                contextWindow: mlxOptions.contextCap,
+                loadedInMemory: loadedID != nil,
+                reason: supported
+                    ? "Download and select an on-device MLX model in Settings."
+                    : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
+            )
+            return
+        }
+        let dirExists = FileManager.default.fileExists(atPath: dir.path)
+        let ready = supported && dirExists
+        let reason: String?
+        if !supported {
+            reason = "On-device MLX inference is unavailable in iOS Simulator."
+        } else if !dirExists {
+            reason = "Model weights missing on disk. Re-download \(desc.displayName)."
+        } else {
+            reason = nil
+        }
+        cachedMLXStatus = UnkernelLocalMLXStatus(
+            runtimeAvailable: supported,
+            ready: ready,
+            modelID: desc.id,
+            displayName: desc.displayName,
+            repoID: desc.repoID,
+            contextWindow: min(desc.maxContextWindow, mlxOptions.contextCap),
+            supportsToolCalling: desc.supportsTools,
+            supportsVision: desc.supportsVision,
+            loadedInMemory: loadedID == desc.id,
+            reason: reason
+        )
+    }
+
+    /// Refreshes on-device Apple and MLX model status and returns a snapshot of the server state.
     public func currentStatus() async -> UnkernelLLMServerStatus {
         MainThreadGuard.assertOffMain()
         cachedAppleStatus = await appleBackend.status()
+        await refreshCachedMLXStatus()
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
         let snapshot = makeStatusSnapshot()
         publishStatusIfChanged(snapshot)
@@ -202,6 +286,7 @@ public actor UnkernelLLMServer {
             running: listener != nil && boundPort > 0,
             port: boundPort,
             appleStatus: cachedAppleStatus,
+            mlxStatus: cachedMLXStatus,
             lanBaseURL: lanBaseURL,
             lanModelName: lanModelName,
             requestsServed: requestsServed,
@@ -263,6 +348,11 @@ public actor UnkernelLLMServer {
     private struct RouteContext: Sendable {
         let appleBackend: any UnkernelAppleModelBackend
         let appleStatus: UnkernelAppleModelStatus
+        let mlxBackend: any LocalModelRuntimeBackend
+        let mlxDescriptor: LocalModelDescriptor?
+        let mlxDirectory: URL?
+        let mlxOptions: LocalModelInferenceOptions
+        let mlxStatus: UnkernelLocalMLXStatus
         let lanBaseURL: URL?
         let lanAPIKey: String?
         let urlSession: URLSession
@@ -272,6 +362,11 @@ public actor UnkernelLLMServer {
         RouteContext(
             appleBackend: appleBackend,
             appleStatus: cachedAppleStatus,
+            mlxBackend: mlxBackend,
+            mlxDescriptor: mlxDescriptor,
+            mlxDirectory: mlxDirectory,
+            mlxOptions: mlxOptions,
+            mlxStatus: cachedMLXStatus,
             lanBaseURL: lanBaseURL,
             lanAPIKey: lanAPIKey,
             urlSession: urlSession
@@ -279,6 +374,7 @@ public actor UnkernelLLMServer {
     }
 
     private func emitAppleStatusTelemetryIfChanged(_ status: UnkernelAppleModelStatus) {
+        guard UnkernelTelemetry.isEnabled else { return }
         guard lastTelemetryAppleStatus != status else { return }
         lastTelemetryAppleStatus = status
         var values: [String: TelemetryValue] = [
@@ -291,6 +387,13 @@ public actor UnkernelLLMServer {
             values["unavailable_reason"] = .string(Self.appleUnavailableReasonCode(status.reason))
         }
         UnkernelTelemetry.capture("unkernel_llm_status", values)
+    }
+
+    /// Emits `unkernel_llm_status` for the cached Apple model status once `UnkernelTelemetry.emit`
+    /// is installed, without re-querying the backend or re-emitting duplicates.
+    public func emitCachedAppleStatusTelemetryIfNeeded() {
+        guard hasResolvedAppleStatus else { return }
+        emitAppleStatusTelemetryIfChanged(cachedAppleStatus)
     }
 
     private static func appleUnavailableReasonCode(_ reason: String?) -> String {
@@ -342,6 +445,8 @@ public actor UnkernelLLMServer {
                 "ok": .bool(true),
                 "apple_available": .bool(status.appleStatus.available),
                 "apple_context_size": .int(status.appleStatus.contextSize),
+                "mlx_ready": .bool(status.mlxStatus.ready),
+                "mlx_model": status.mlxStatus.modelID.map(OpenAIJSONValue.string) ?? .null,
                 "lan_configured": .bool(status.lanBaseURL != nil),
             ]
             await writer.sendEncodableJSON(status: 200, value: payload)
@@ -375,6 +480,36 @@ public actor UnkernelLLMServer {
             }
             await recordRequestServed()
             await handleAppleChatCompletions(request: request, writer: writer)
+
+        case "/mlx/v1/models":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /mlx/v1/models",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleMLXModels(writer: writer)
+
+        case "/mlx/v1/chat/completions":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /mlx/v1/chat/completions",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleMLXChatCompletions(request: request, writer: writer)
 
         case "/lan/v1/models":
             guard request.method == "GET" else {
@@ -479,6 +614,7 @@ public actor UnkernelLLMServer {
 
     private func updateCachedAppleStatus(_ status: UnkernelAppleModelStatus) {
         cachedAppleStatus = status
+        hasResolvedAppleStatus = true
         emitAppleStatusTelemetryIfChanged(status)
         publishStatusIfChanged()
     }
@@ -488,6 +624,27 @@ public actor UnkernelLLMServer {
         let messagesCount: Int
         let toolsCount: Int
         let appleStatus: UnkernelAppleModelStatus
+        let backendLabel: String
+        let modelLabel: String
+        let contextSizeOverride: Int?
+
+        init(
+            startedAt: ContinuousClock.Instant,
+            messagesCount: Int,
+            toolsCount: Int,
+            appleStatus: UnkernelAppleModelStatus,
+            backendLabel: String = "apple_foundation_models",
+            modelLabel: String? = nil,
+            contextSizeOverride: Int? = nil
+        ) {
+            self.startedAt = startedAt
+            self.messagesCount = messagesCount
+            self.toolsCount = toolsCount
+            self.appleStatus = appleStatus
+            self.backendLabel = backendLabel
+            self.modelLabel = modelLabel ?? appleStatus.modelID
+            self.contextSizeOverride = contextSizeOverride
+        }
     }
 
     private nonisolated func emitAppleRequestTelemetry(
@@ -497,11 +654,17 @@ public actor UnkernelLLMServer {
         status: Int,
         ttftMs: Int? = nil,
         toolCallsReturned: Int = 0,
-        contextTrimmed: Bool = false,
+        trimmedEntries: Int = 0,
+        toolsDropped: Int = 0,
+        prepMs: Int? = nil,
+        usage: OpenAIUsage? = nil,
+        cachedPromptTokens: Int? = nil,
+        finishReason: String? = nil,
         error: (any Error)? = nil
     ) {
         var values: [String: TelemetryValue] = [
-            "backend": .string("apple_foundation_models"),
+            "backend": .string(meta.backendLabel),
+            "model": .string(meta.modelLabel),
             "stream": .bool(stream),
             "ok": .bool(ok),
             "status": .int(status),
@@ -509,17 +672,143 @@ public actor UnkernelLLMServer {
             "tools_count": .int(meta.toolsCount),
             "tool_calls_returned": .int(toolCallsReturned),
             "messages_count": .int(meta.messagesCount),
-            "context_trimmed": .bool(contextTrimmed),
-            "context_size": .int(meta.appleStatus.contextSize),
-            "apple_model_tier": .string(meta.appleStatus.modelID),
+            "context_trimmed": .bool(trimmedEntries > 0),
+            "trimmed_entries": .int(trimmedEntries),
+            "tools_dropped": .int(toolsDropped),
+            "context_size": .int(meta.contextSizeOverride ?? meta.appleStatus.contextSize),
+            "apple_model_tier": .string(meta.modelLabel),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
+        }
+        if let prepMs {
+            values["prep_ms"] = .int(prepMs)
+        }
+        if let usage {
+            values["prompt_tokens"] = .int(usage.promptTokens)
+            values["completion_tokens"] = .int(usage.completionTokens)
+        }
+        if let cachedPromptTokens {
+            values["cached_prompt_tokens"] = .int(cachedPromptTokens)
+        }
+        if let finishReason {
+            values["finish_reason"] = .string(finishReason)
         }
         if let error {
             values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
         }
         UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    // MARK: - On-Device Downloaded MLX Routes
+
+    private nonisolated func handleMLXModels(writer: LLMHTTPResponseWriter) async {
+        let context = await snapshotRouteContext()
+        let status = context.mlxStatus
+        let now = Int(Date().timeIntervalSince1970)
+        var models: [OpenAIModelObject] = []
+        if let id = status.modelID {
+            models.append(
+                OpenAIModelObject(
+                    id: id,
+                    created: now,
+                    ownedBy: "local-mlx",
+                    contextWindow: status.contextWindow,
+                    supportsToolUse: status.supportsToolCalling,
+                    supportsVision: status.supportsVision
+                )
+            )
+        }
+        await writer.sendEncodableJSON(status: 200, value: OpenAIModelListResponse(data: models))
+    }
+
+    private nonisolated func handleMLXChatCompletions(
+        request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        let context = await snapshotRouteContext()
+
+        guard context.mlxStatus.ready,
+              let descriptor = context.mlxDescriptor,
+              let directory = context.mlxDirectory
+        else {
+            let reason = context.mlxStatus.reason ?? "No downloaded on-device MLX model is configured."
+            let err = UnkernelLLMError.modelUnavailable(reason)
+            await recordError(reason)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let completionRequest: OpenAIChatCompletionRequest
+        do {
+            completionRequest = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
+        } catch {
+            let err = UnkernelLLMError.invalidRequest("Invalid JSON request body: \(error.localizedDescription)")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let meta = AppleTelemetryMetadata(
+            startedAt: startedAt,
+            messagesCount: completionRequest.messages.count,
+            toolsCount: completionRequest.tools?.count ?? 0,
+            appleStatus: context.appleStatus,
+            backendLabel: "on_device_mlx",
+            modelLabel: descriptor.id,
+            contextSizeOverride: context.mlxStatus.contextWindow
+        )
+        let stream = context.mlxBackend.streamCompletion(
+            completionRequest,
+            descriptor: descriptor,
+            directory: directory,
+            options: context.mlxOptions
+        )
+        let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
+        let created = Int(Date().timeIntervalSince1970)
+        let modelName = completionRequest.model.isEmpty ? descriptor.id : completionRequest.model
+
+        if completionRequest.stream == true {
+            await streamAppleCompletionSSE(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        } else {
+            await collectAppleCompletionJSON(
+                stream: stream,
+                completionID: completionID,
+                created: created,
+                model: modelName,
+                meta: meta,
+                writer: writer
+            )
+        }
+    }
+
+    private nonisolated static func startStallWarningTimer(
+        backend: String,
+        messagesCount: Int,
+        toolsCount: Int,
+        delaySeconds: Double = 30
+    ) -> Task<Void, Never> {
+        Task {
+            do {
+                try await Task.sleep(for: .seconds(delaySeconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            Telemetry.log(.warn, .app, "unkernel llm request stalled", data: [
+                "backend": .string(backend),
+                "messages_count": .int(messagesCount),
+                "tools_count": .int(toolsCount),
+            ])
+        }
     }
 
     private nonisolated func handleAppleChatCompletions(
@@ -590,8 +879,20 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let stallTimer = Self.startStallWarningTimer(
+            backend: "apple_foundation_models",
+            messagesCount: meta.messagesCount,
+            toolsCount: meta.toolsCount
+        )
+        defer { stallTimer.cancel() }
+
         var iterator = stream.makeAsyncIterator()
-        var contextTrimmed = false
+        var trimmedEntriesCount = 0
+        var toolsDropped = 0
+        var prepMs: Int?
+        var telemetryUsage: OpenAIUsage?
+        var cachedPromptTokens: Int?
+        var finishReason: String?
         var ttftMs: Int?
         var toolCallIndices: Set<Int> = []
 
@@ -600,14 +901,45 @@ public actor UnkernelLLMServer {
         var firstEvent: OpenAIStreamEvent?
         do {
             while let next = try await iterator.next() {
-                if case let .contextTrimmed(count) = next {
-                    if count > 0 { contextTrimmed = true }
+                switch next {
+                case let .contextTrimmed(count):
+                    if count > 0 { trimmedEntriesCount += count }
                     continue
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
+                    continue
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
+                    continue
+                default:
+                    firstEvent = next
                 }
-                firstEvent = next
                 break
             }
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: true,
+                    ok: false,
+                    status: 499,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: finishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
@@ -616,7 +948,12 @@ public actor UnkernelLLMServer {
                 stream: true,
                 ok: false,
                 status: llmErr.httpStatus,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason,
                 error: llmErr
             )
             return
@@ -634,6 +971,7 @@ public actor UnkernelLLMServer {
                     ("X-Accel-Buffering", "no"),
                 ]
             )
+            stallTimer.cancel()
 
             var sentRole = false
             var sentFinish = false
@@ -650,7 +988,10 @@ public actor UnkernelLLMServer {
             func processEvent(_ event: OpenAIStreamEvent) async throws {
                 switch event {
                 case let .contentDelta(text):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -668,7 +1009,10 @@ public actor UnkernelLLMServer {
                     try await emitSSEChunk(chunk)
 
                 case let .reasoningDelta(text):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -686,7 +1030,10 @@ public actor UnkernelLLMServer {
                     try await emitSSEChunk(chunk)
 
                 case let .toolCallDelta(index, id, name, argumentsDelta):
-                    if ttftMs == nil { ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt) }
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     toolCallIndices.insert(index)
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
@@ -712,12 +1059,26 @@ public actor UnkernelLLMServer {
 
                 case let .usage(usage):
                     capturedUsage = usage
+                    telemetryUsage = usage
+
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
 
                 case let .contextTrimmed(count):
-                    if count > 0 { contextTrimmed = true }
+                    if count > 0 { trimmedEntriesCount += count }
+
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
 
                 case let .finish(reason):
                     sentFinish = true
+                    finishReason = reason
                     let finishChunk = OpenAIChatCompletionChunk(
                         id: completionID,
                         created: created,
@@ -744,6 +1105,7 @@ public actor UnkernelLLMServer {
             }
 
             if !sentFinish {
+                finishReason = finishReason ?? "stop"
                 let finishChunk = OpenAIChatCompletionChunk(
                     id: completionID,
                     created: created,
@@ -778,20 +1140,33 @@ public actor UnkernelLLMServer {
                 status: 200,
                 ttftMs: ttftMs,
                 toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed
-            )
-        } catch is CancellationError {
-            emitAppleRequestTelemetry(
-                meta: meta,
-                stream: true,
-                ok: false,
-                status: 499,
-                ttftMs: ttftMs,
-                toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed,
-                error: CancellationError()
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason
             )
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: true,
+                    ok: false,
+                    status: 499,
+                    ttftMs: ttftMs,
+                    toolCallsReturned: toolCallIndices.count,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: finishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             if let errData = try? encoder.encode(llmErr.openAIErrorEnvelope) {
@@ -808,7 +1183,12 @@ public actor UnkernelLLMServer {
                 status: llmErr.httpStatus,
                 ttftMs: ttftMs,
                 toolCallsReturned: toolCallIndices.count,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: finishReason,
                 error: llmErr
             )
         }
@@ -822,6 +1202,13 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let stallTimer = Self.startStallWarningTimer(
+            backend: "apple_foundation_models",
+            messagesCount: meta.messagesCount,
+            toolsCount: meta.toolsCount
+        )
+        defer { stallTimer.cancel() }
+
         struct ToolAccumulator {
             var id: String
             var name: String
@@ -831,17 +1218,34 @@ public actor UnkernelLLMServer {
         var contentText = ""
         var toolAccumulators: [Int: ToolAccumulator] = [:]
         var usage: OpenAIUsage?
+        var telemetryUsage: OpenAIUsage?
+        var cachedPromptTokens: Int?
         var finishReason = "stop"
-        var contextTrimmed = false
+        var explicitFinishReason: String?
+        var trimmedEntriesCount = 0
+        var toolsDropped = 0
+        var prepMs: Int?
+        var ttftMs: Int?
 
         do {
             for try await event in stream {
                 switch event {
                 case let .contentDelta(delta):
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     contentText += delta
                 case .reasoningDelta:
-                    break
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                 case let .toolCallDelta(index, id, name, argumentsDelta):
+                    if ttftMs == nil {
+                        ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        stallTimer.cancel()
+                    }
                     if var existing = toolAccumulators[index] {
                         if let id, !id.isEmpty { existing.id = id }
                         if let name, !name.isEmpty { existing.name = name }
@@ -849,20 +1253,51 @@ public actor UnkernelLLMServer {
                         toolAccumulators[index] = existing
                     } else {
                         toolAccumulators[index] = ToolAccumulator(
-                            id: id ?? "call_\(index)",
+                            id: id ?? "call_\(completionID.suffix(8))_\(index)",
                             name: name ?? "tool",
                             arguments: argumentsDelta
                         )
                     }
                 case let .usage(u):
                     usage = u
+                    telemetryUsage = u
+                case let .usageStats(promptTokens, cached, completionTokens):
+                    telemetryUsage = OpenAIUsage(
+                        promptTokens: promptTokens,
+                        completionTokens: completionTokens,
+                        totalTokens: promptTokens + completionTokens
+                    )
+                    cachedPromptTokens = cached
                 case let .contextTrimmed(count):
-                    if count > 0 { contextTrimmed = true }
+                    if count > 0 { trimmedEntriesCount += count }
+                case let .prepMetrics(ms, dropped):
+                    prepMs = ms
+                    toolsDropped = dropped
                 case let .finish(reason):
                     finishReason = reason
+                    explicitFinishReason = reason
                 }
             }
         } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitAppleRequestTelemetry(
+                    meta: meta,
+                    stream: false,
+                    ok: false,
+                    status: 499,
+                    ttftMs: ttftMs,
+                    toolCallsReturned: toolAccumulators.count,
+                    trimmedEntries: trimmedEntriesCount,
+                    toolsDropped: toolsDropped,
+                    prepMs: prepMs,
+                    usage: telemetryUsage,
+                    cachedPromptTokens: cachedPromptTokens,
+                    finishReason: explicitFinishReason,
+                    error: CancellationError()
+                )
+                return
+            }
             let llmErr = Self.asLLMError(error)
             await recordError(llmErr.openAIErrorEnvelope.error.message)
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
@@ -871,8 +1306,14 @@ public actor UnkernelLLMServer {
                 stream: false,
                 ok: false,
                 status: llmErr.httpStatus,
+                ttftMs: ttftMs,
                 toolCallsReturned: toolAccumulators.count,
-                contextTrimmed: contextTrimmed,
+                trimmedEntries: trimmedEntriesCount,
+                toolsDropped: toolsDropped,
+                prepMs: prepMs,
+                usage: telemetryUsage,
+                cachedPromptTokens: cachedPromptTokens,
+                finishReason: explicitFinishReason,
                 error: llmErr
             )
             return
@@ -908,14 +1349,21 @@ public actor UnkernelLLMServer {
             usage: usage
         )
 
+        stallTimer.cancel()
         await writer.sendEncodableJSON(status: 200, value: response)
         emitAppleRequestTelemetry(
             meta: meta,
             stream: false,
             ok: true,
             status: 200,
+            ttftMs: ttftMs,
             toolCallsReturned: toolAccumulators.count,
-            contextTrimmed: contextTrimmed
+            trimmedEntries: trimmedEntriesCount,
+            toolsDropped: toolsDropped,
+            prepMs: prepMs,
+            usage: telemetryUsage,
+            cachedPromptTokens: cachedPromptTokens,
+            finishReason: finishReason
         )
     }
 
@@ -959,9 +1407,7 @@ public actor UnkernelLLMServer {
             "status": .int(status),
             "ms": .int(UnkernelTelemetry.elapsedMs(since: startedAt)),
             "tools_count": .int(toolsCount),
-            "tool_calls_returned": .int(0),
             "messages_count": .int(messagesCount),
-            "context_trimmed": .bool(false),
         ]
         if let ttftMs {
             values["ttft_ms"] = .int(ttftMs)
@@ -1037,9 +1483,18 @@ public actor UnkernelLLMServer {
 
         var isStreamingResponse = reqStats.stream
         var ttftMs: Int?
+        let stallTimer: Task<Void, Never>? = (suffix == "/chat/completions" || suffix == "/responses")
+            ? Self.startStallWarningTimer(
+                backend: "mac_lan",
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount
+            )
+            : nil
+        defer { stallTimer?.cancel() }
 
         do {
             let (bytes, response) = try await context.urlSession.bytes(for: upstreamRequest)
+            stallTimer?.cancel()
             guard let httpResponse = response as? HTTPURLResponse else {
                 let err = UnkernelLLMError.upstreamError(status: 502, message: "Upstream LAN server returned a non-HTTP response.")
                 await recordError(err.openAIErrorEnvelope.error.message)
@@ -1103,18 +1558,21 @@ public actor UnkernelLLMServer {
                 toolsCount: reqStats.toolsCount,
                 error: ok ? nil : UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: "")
             )
-        } catch is CancellationError {
-            emitLANRequestTelemetry(
-                startedAt: startedAt,
-                stream: isStreamingResponse,
-                ok: false,
-                status: 499,
-                ttftMs: isStreamingResponse ? ttftMs : nil,
-                messagesCount: reqStats.messagesCount,
-                toolsCount: reqStats.toolsCount,
-                error: CancellationError()
-            )
         } catch {
+            stallTimer?.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitLANRequestTelemetry(
+                    startedAt: startedAt,
+                    stream: isStreamingResponse,
+                    ok: false,
+                    status: 499,
+                    ttftMs: isStreamingResponse ? ttftMs : nil,
+                    messagesCount: reqStats.messagesCount,
+                    toolsCount: reqStats.toolsCount,
+                    error: CancellationError()
+                )
+                return
+            }
             let err = UnkernelLLMError.upstreamError(
                 status: 502,
                 message: "Failed to reach local LAN model server (\(baseURL.absoluteString)): \(error.localizedDescription)"
@@ -1145,6 +1603,21 @@ public actor UnkernelLLMServer {
             combined += "?\(rawQuery)"
         }
         return URL(string: combined)
+    }
+
+    private static func isClientDisconnectError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if case let NWError.posix(code) = error {
+            switch code {
+            case .EPIPE, .ECONNRESET, .ECANCELED, .ENOTCONN, .ESHUTDOWN:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private static func asLLMError(_ error: Error) -> UnkernelLLMError {
@@ -1362,6 +1835,7 @@ private final class LLMClientConnection: @unchecked Sendable {
         guard !closed else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, !self.closed else { return }
+            let wasHandling = self.isHandlingRequest
             if let data, !data.isEmpty {
                 self.receiveBuffer.append(data)
                 self.drainHTTPOnQueue()
@@ -1371,8 +1845,11 @@ private final class LLMClientConnection: @unchecked Sendable {
                 return
             }
             if isComplete {
-                // If no request was started yet, close immediately; otherwise let the active response finish.
-                if !self.isHandlingRequest {
+                // Close immediately (cancelling any in-flight request) if no request was parsed OR
+                // a request was already being handled when the client sent FIN. Only when the request
+                // and FIN arrived together in one shot (!wasHandling && isHandlingRequest) do we let
+                // the response finish normally.
+                if !self.isHandlingRequest || wasHandling {
                     self.closeOnQueue()
                 }
                 return

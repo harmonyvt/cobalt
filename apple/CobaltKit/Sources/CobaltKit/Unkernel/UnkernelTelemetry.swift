@@ -18,18 +18,49 @@ public enum UnkernelTelemetry {
     /// Maximum character length allowed for any string property value.
     public static let maxStringLength = 120
 
-    private static let emitSlot = Mutex<(@Sendable (String, [String: TelemetryValue]) -> Void)?>(nil)
+    private struct EmitState {
+        var emit: (@Sendable (String, [String: TelemetryValue]) -> Void)?
+        var testObservers: [UUID: @Sendable (String, [String: TelemetryValue]) -> Void] = [:]
+    }
+
+    private static let emitSlot = Mutex<EmitState>(EmitState())
 
     /// Installed by `Cobalt/App/Analytics.swift` when PostHog is active; `nil` when opted out or in tests.
     public static var emit: (@Sendable (String, [String: TelemetryValue]) -> Void)? {
-        get { emitSlot.withLock { $0 } }
-        set { emitSlot.withLock { $0 = newValue } }
+        get { emitSlot.withLock { $0.emit } }
+        set { emitSlot.withLock { $0.emit = newValue } }
+    }
+
+    /// Whether a telemetry sink is currently installed (`emit != nil`).
+    public static var isEnabled: Bool {
+        emitSlot.withLock { $0.emit != nil }
+    }
+
+    internal static func addTestObserver(
+        _ observer: @escaping @Sendable (String, [String: TelemetryValue]) -> Void
+    ) -> UUID {
+        let id = UUID()
+        emitSlot.withLock { $0.testObservers[id] = observer }
+        return id
+    }
+
+    internal static func removeTestObserver(_ id: UUID) {
+        emitSlot.withLock { _ = $0.testObservers.removeValue(forKey: id) }
     }
 
     /// Emits a privacy-sanitized flat analytics event when `emit` is installed.
     /// Performs zero allocation or sanitization work when `emit == nil`.
     public static func capture(_ event: String, _ values: [String: TelemetryValue] = [:]) {
-        guard let handler = emitSlot.withLock({ $0 }) else { return }
+        let (handler, observers) = emitSlot.withLock { state -> (
+            (@Sendable (String, [String: TelemetryValue]) -> Void)?,
+            [@Sendable (String, [String: TelemetryValue]) -> Void]
+        ) in
+            if state.emit == nil && state.testObservers.isEmpty {
+                return (nil, [])
+            }
+            return (state.emit, state.testObservers.isEmpty ? [] : Array(state.testObservers.values))
+        }
+        guard handler != nil || !observers.isEmpty else { return }
         var sanitized: [String: TelemetryValue] = [:]
         sanitized.reserveCapacity(values.count)
         for (key, value) in values {
@@ -40,7 +71,10 @@ public enum UnkernelTelemetry {
                 sanitized[key] = value
             }
         }
-        handler(event, sanitized)
+        handler?(event, sanitized)
+        for observer in observers {
+            observer(event, sanitized)
+        }
     }
 
     /// Sanitizes a string property by redacting any `Bearer ...` or `Api-Key ...` credentials and clipping to 120 chars.
@@ -149,6 +183,8 @@ public enum UnkernelTelemetry {
                 return "llm_guardrail_violation"
             case .rateLimited:
                 return "llm_rate_limited"
+            case .timeout:
+                return "llm_timeout"
             case .lanUnconfigured:
                 return "llm_lan_unconfigured"
             case let .upstreamError(status, _):
@@ -295,10 +331,11 @@ public enum UnkernelTelemetry {
 }
 
 public extension UnkernelLLMProviderPreset {
-    /// Canonical PostHog property value (`"apple_local" | "mac_lan" | "cloud"`).
+    /// Canonical PostHog property value (`"apple_local" | "on_device_mlx" | "mac_lan" | "cloud"`).
     var telemetryValue: String {
         switch self {
         case .appleLocal: return "apple_local"
+        case .onDeviceMLX: return "on_device_mlx"
         case .macLan: return "mac_lan"
         case .cloud: return "cloud"
         }

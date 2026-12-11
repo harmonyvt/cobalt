@@ -1092,15 +1092,13 @@ public actor KernelRelayClient {
     private func markAttachedIfNeeded() async {
         guard !countedAsAttached else { return }
         countedAsAttached = true
-        let current = await engine.currentSnapshot().mcpAttachedCount
-        await engine.setMCPAttachedCount(current + 1)
+        await engine.setRelayMCPAttached(true)
     }
 
     private func markDetachedIfNeeded() async {
         guard countedAsAttached else { return }
         countedAsAttached = false
-        let current = await engine.currentSnapshot().mcpAttachedCount
-        await engine.setMCPAttachedCount(max(0, current - 1))
+        await engine.setRelayMCPAttached(false)
     }
 
     private func backoffDelay(forAttempt attempt: Int) -> Duration {

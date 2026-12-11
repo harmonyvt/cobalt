@@ -1043,12 +1043,18 @@ public final class JobQueue {
 
     /// The share sheet's saves still running on the server (`GET /studio/recent`, queued ones included) that this app
     /// does not follow yet become `.share` jobs alongside (3.3). A finished one is left to the original's download.
-    func adoptRecentShares() async {
-        guard trayIsShown, let fetch = ctx.originals?.recentShares ?? ctx.recentShares else { return }
-        let sessions = await fetch()
+    func adoptRecentShares(sessions: [StudioSession]? = nil) async {
+        guard trayIsShown else { return }
+        let list: [StudioSession]
+        if let sessions {
+            list = sessions
+        } else {
+            guard let fetch = ctx.originals?.recentShares ?? ctx.recentShares else { return }
+            list = await fetch()
+        }
         let followed = Set(jobs.compactMap { $0.pipeline.sessionID })
         let records = Set(ctx.jobs.all().compactMap(\.sessionID))
-        for s in sessions where s.status == .saving && !followed.contains(s.id) && !records.contains(s.id) {
+        for s in list where s.status == .saving && !followed.contains(s.id) && !records.contains(s.id) {
             let link = s.link.flatMap(URL.init(string:))
             let shared = SharedJob(
                 id: UUID(), origin: .shareExtension, link: link?.scheme?.hasPrefix("http") == true ? link : nil, sessionID: s.id,

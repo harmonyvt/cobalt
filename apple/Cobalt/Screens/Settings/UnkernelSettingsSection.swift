@@ -14,6 +14,7 @@ struct UnkernelSettingsSection: View {
     @State private var updateNote: String?
     @State private var working = false
     @State private var confirmRestartVM = false
+    @State private var showModelPicker = false
     @State private var smokeReport: UnkernelSmokeReport?
     @State private var actionError: String?
 
@@ -90,6 +91,9 @@ struct UnkernelSettingsSection: View {
         } message: {
             Text("open terminal sessions, running commands, and active fx chats will stop and ram will be reclaimed.")
         }
+        .sheet(isPresented: $showModelPicker) {
+            LocalModelPickerView(model: model)
+        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.data, .item]
@@ -137,7 +141,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.computeEngineMode = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("compute_mode"),
-                    "value": .string(next.rawValue),
+                    "value_str": .string(next.rawValue),
                 ])
             }
         )) {
@@ -155,7 +159,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelProfile = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("rootfs_profile"),
-                    "value": .string(next.rawValue),
+                    "value_str": .string(next.rawValue),
                 ])
             }
         )) {
@@ -172,7 +176,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelIdleSleepSeconds = seconds
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("idle_sleep_s"),
-                    "value": .int(seconds),
+                    "value_str": .string("\(seconds)"),
                 ])
                 Task { await store.setIdleTimeoutSeconds(seconds) }
             }
@@ -191,7 +195,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelKeepScreenAwake = awake
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("keep_screen_awake"),
-                    "value": .bool(awake),
+                    "value_str": .string(awake ? "true" : "false"),
                 ])
             }
         )) {
@@ -211,7 +215,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelAllowLanEgress = allow
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("allow_lan_egress"),
-                    "value": .bool(allow),
+                    "value_str": .string(allow ? "true" : "false"),
                 ])
                 Task { await store.setAllowLanEgress(allow) }
             }
@@ -374,11 +378,12 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelLLMPreset = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("fx_llm_preset"),
-                    "value": .string(next.telemetryValue),
+                    "value_str": .string(next.telemetryValue),
                 ])
             }
         )) {
             Text("apple on-device").tag(UnkernelLLMProviderPreset.appleLocal)
+            Text("downloaded (mlx)").tag(UnkernelLLMProviderPreset.onDeviceMLX)
             Text("mac lan (ollama/mlx)").tag(UnkernelLLMProviderPreset.macLan)
             Text("cloud api").tag(UnkernelLLMProviderPreset.cloud)
         } label: {
@@ -389,6 +394,8 @@ struct UnkernelSettingsSection: View {
         switch model.settings.unkernelLLMPreset {
         case .appleLocal:
             appleFoundationModelsBadge
+        case .onDeviceMLX:
+            onDeviceMLXBadge
         case .macLan:
             LabeledContent {
                 TextField(
@@ -439,6 +446,58 @@ struct UnkernelSettingsSection: View {
         case .cloud:
             EmptyView()
         }
+
+        Button {
+            showModelPicker = true
+        } label: {
+            HStack {
+                Label("on-device model picker", systemImage: "square.and.arrow.down.on.square")
+                Spacer(minLength: 6)
+                if model.localModels.snapshot.activeDownloadCount > 0 {
+                    Text("downloading…")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.linkBlue)
+                } else {
+                    Text("\(model.localModels.snapshot.installedModels.count) ready")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .accessibilityIdentifier("settings.unkernel.openModelPicker")
+    }
+
+    private var onDeviceMLXBadge: some View {
+        let mlx = store.llmStatus.mlxStatus
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(mlx.ready ? CobaltColor.success : CobaltColor.collection)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(onDeviceMLXBadgeText(mlx))
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(mlx.ready ? CobaltColor.text : CobaltColor.collection)
+                    .monospacedDigit()
+            }
+            if !mlx.ready, let reason = mlx.reason, !reason.isEmpty {
+                Text(reason.lowercased())
+                    .font(CobaltType.badge)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("settings.unkernel.mlxModelBadge")
+    }
+
+    private func onDeviceMLXBadgeText(_ mlx: UnkernelLocalMLXStatus) -> String {
+        if mlx.ready, let name = mlx.displayName {
+            let ctxK = max(1, mlx.contextWindow / 1024)
+            return "\(name.lowercased()) · \(ctxK)k ctx · mlx"
+        }
+        return "no downloaded mlx model selected"
     }
 
     private var appleFoundationModelsBadge: some View {
@@ -566,15 +625,7 @@ struct UnkernelSettingsSection: View {
     // MARK: - Actions
 
     private func syncLLMSettings() async {
-        let trimmedURL = model.settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedURL = trimmedURL.isEmpty ? nil : URL(string: trimmedURL)
-        let trimmedModel = model.settings.unkernelLANLLMModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedModel = trimmedModel.isEmpty ? "qwen3-coder:30b" : trimmedModel
-        await store.applyLLMSettings(
-            preset: model.settings.unkernelLLMPreset,
-            lanBaseURL: parsedURL,
-            lanModelName: resolvedModel
-        )
+        await model.syncUnkernelLLMSettings()
     }
 
     private func checkForUpdates() async {
@@ -630,21 +681,30 @@ struct UnkernelSettingsSection: View {
         importError = nil
         importNote = nil
         let profile = model.settings.unkernelProfile
+        let startedAt = ContinuousClock.now
         do {
             let name = try await store.importRootfsImage(from: url)
+            let d = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
             let bytes = store.installedImageList.first(where: { $0.name == name })?.bytes ?? 0
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .bytes(bytes),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(true),
             ])
             importNote = "imported \(name)"
         } catch {
+            let d = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .int(0),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
             ])

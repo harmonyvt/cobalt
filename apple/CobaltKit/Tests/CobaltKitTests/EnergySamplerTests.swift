@@ -262,4 +262,80 @@ struct EnergySamplerTests {
         #expect(unionKeys == Set(full.keys))
     }
     #endif
+
+    @Test func unkernelRunningSplitsSliceTagsEventsAndEmitsAvailableMB() throws {
+        var tracker = EnergyTracker()
+        let idle = EnergyWorkload(streams: 0, playerMode: .none, screen: "terminal", net: .wifi, unkernelRunning: false)
+        tracker.start(at: 0, counters: snap(cpuS: 0, wakeups: 0, footprintMb: 120), workload: idle)
+        #expect(!tracker.shouldRunCheckpointTimer)
+
+        // Turning Unkernel VM on closes the idle slice and tags `unkernel_running` + `available_mb`.
+        var vmOn = idle
+        vmOn.unkernelRunning = true
+        var snapWithAvail = snap(cpuS: 2, wakeups: 40, footprintMb: 280)
+        snapWithAvail.availableMemoryBytes = 900 * 1_048_576
+        let toOn = tracker.update(vmOn, at: 15 * sec, counters: snapWithAvail)
+        #expect(toOn.count == 1)
+        #expect(toOn[0].name == "energy_slice")
+        #expect(toOn[0].values["unkernel_running"] == .bool(false))
+        #expect(toOn[0].values["available_mb"] == .int(900))
+        // Checkpoint timer remains strictly gated on `streams > 0`.
+        #expect(!tracker.shouldRunCheckpointTimer)
+
+        // Thermal transition while Unkernel is running carries `unkernel_running: true`.
+        var hotVM = vmOn
+        hotVM.thermal = .serious
+        let thermalEvents = tracker.update(hotVM, at: 25 * sec, counters: snap(cpuS: 6, wakeups: 90, footprintMb: 310))
+        #expect(thermalEvents.count == 1)
+        #expect(thermalEvents[0].name == "thermal_state")
+        #expect(thermalEvents[0].values["unkernel_running"] == .bool(true))
+
+        // Backgrounding ends the session: slice reports `unkernel_running: true`, session reports `unkernel: true`.
+        var bg = hotVM
+        bg.isForeground = false
+        let end = tracker.update(bg, at: 45 * sec, counters: snap(cpuS: 12, wakeups: 140, footprintMb: 320))
+        #expect(end.map(\.name) == ["energy_slice", "session_energy"])
+        #expect(end[0].values["unkernel_running"] == .bool(true))
+        #expect(end[0].values["available_mb"] == nil) // nil when availableMemoryBytes == nil
+        #expect(end[1].values["unkernel"] == .bool(true))
+    }
+
+    @Test func samplerSetUnkernelRunningEmitsSliceTransition() throws {
+        struct Rig: Sendable {
+            var clock: UInt64 = 0
+            var fakeCounters: MachEnergySnapshot
+        }
+        let rig = Mutex(Rig(fakeCounters: snap(cpuS: 1, wakeups: 10, footprintMb: 100)))
+        let emitted = Mutex<[EnergyEmission]>([])
+
+        let sampler = EnergySampler(
+            now: { rig.withLock { $0.clock } },
+            readCounters: { rig.withLock { $0.fakeCounters } }
+        )
+        sampler.emit = { name, values in emitted.withLock { $0.append(EnergyEmission(name: name, values: values)) } }
+        sampler.start { w in
+            w.isForeground = true
+            w.unkernelRunning = false
+        }
+
+        rig.withLock { r in
+            r.clock = 10 * sec
+            r.fakeCounters = snap(cpuS: 2, wakeups: 30, footprintMb: 150)
+        }
+        sampler.setUnkernelRunning(true)
+
+        rig.withLock { r in
+            r.clock = 20 * sec
+            var next = snap(cpuS: 6, wakeups: 90, footprintMb: 340)
+            next.availableMemoryBytes = 1_024 * 1_048_576
+            r.fakeCounters = next
+        }
+        sampler.setUnkernelRunning(false)
+
+        let items = emitted.withLock { $0 }
+        #expect(items.count == 2)
+        #expect(items[0].values["unkernel_running"] == .bool(false))
+        #expect(items[1].values["unkernel_running"] == .bool(true))
+        #expect(items[1].values["available_mb"] == .int(1024))
+    }
 }

@@ -50,11 +50,23 @@ describe("op events", () => {
         expect(opEvent({ op: "x", surface: "app", status: 404, ms: 1, error: "error.not_found" }, 0)).toHaveLength(1);
     });
 
-    it("sends public hosts only when they fail, and never /telemetry", () => {
+    it("sends public hosts only when they fail, never /telemetry, and scopes unkernel.* op dedup", () => {
         expect(worthSending({ op: "share.page", surface: "public", status: 200, ms: 1 })).toBe(false);
         expect(worthSending({ op: "share.page", surface: "public", status: 502, ms: 1 })).toBe(true);
         expect(worthSending({ op: "telemetry", surface: "app", status: 202, ms: 1 })).toBe(false);
         expect(worthSending({ op: "library.list", surface: "tool", status: 200, ms: 1 })).toBe(true);
+
+        // unkernel.manifest / unkernel.asset / unkernel.asset.head: suppress non-5xx non-401 non-service calls
+        for (const op of ["unkernel.manifest", "unkernel.asset", "unkernel.asset.head"]) {
+            for (const status of [200, 206, 304, 400, 404, 416]) {
+                expect(worthSending({ op, surface: "app", status, ms: 1 }), `${op} ${status}`).toBe(false);
+            }
+            expect(worthSending({ op, surface: "app", status: 401, ms: 1 }), `${op} 401 app`).toBe(true);
+            expect(worthSending({ op, surface: "public", status: 401, ms: 1 }), `${op} 401 public`).toBe(true);
+            expect(worthSending({ op, surface: "service", status: 404, ms: 1 }), `${op} 404 service`).toBe(true);
+            expect(worthSending({ op, surface: "app", status: 500, ms: 1 }), `${op} 500`).toBe(true);
+            expect(worthSending({ op, surface: "app", status: 502, ms: 1 }), `${op} 502`).toBe(true);
+        }
     });
 
     it("reads the surface from the caller and the app's client header", () => {
@@ -93,6 +105,54 @@ describe("telemetry mirror", () => {
         expect(out.map((e) => e.event)).toEqual(["app_log", "app_log", "$exception"]);
         expect(out[0].properties).toMatchObject({ level: "warn", cat: "upload", msg: "slow", data_ms: 9000, platform: "ios", app_version: "8.7", $session_id: SESSION, install: SESSION });
         expect(out[2].properties).toMatchObject({ source: "app", crash_kind: "crash", $exception_level: "fatal" });
+    });
+
+    it("resolves per-record session over batch/header fallback and honours explicit null suppression", () => {
+        const HEADER_SESSION = "019a8ff2-7e99-7000-8000-e0457f33a638";
+        const BATCH_SESSION = "019a8ff2-7e99-7000-8000-e0457f33a639";
+        const ITEM_SESSION = "019a8ff2-7e99-7000-8000-e0457f33a63a";
+        const CRASH_SESSION = "019a8ff2-7e99-7000-8000-e0457f33a63b";
+
+        const out = telemetryEvents(
+            {
+                ...batch,
+                session: BATCH_SESSION,
+                events: [
+                    { ts: 1, level: "warn", cat: "net", msg: "per-item", data: null, session: ITEM_SESSION.toUpperCase() },
+                    { ts: 2, level: "error", cat: "net", msg: "explicit-null", data: null, session: null },
+                    { ts: 3, level: "warn", cat: "net", msg: "malformed-falls-back", data: null, session: "not-a-uuid" },
+                    { ts: 4, level: "warn", cat: "net", msg: "omitted-uses-batch", data: null },
+                ],
+                crashes: [
+                    { ts: 5, kind: "crash", summary: "crash-with-session", session: CRASH_SESSION },
+                    { ts: 6, kind: "hang", summary: "crash-null-session", session: null },
+                ],
+            },
+            HEADER_SESSION,
+        );
+        expect(out[0]!.properties.$session_id).toBe(ITEM_SESSION);
+        expect(out[1]!.properties).not.toHaveProperty("$session_id");
+        expect(out[2]!.properties.$session_id).toBe(BATCH_SESSION);
+        expect(out[3]!.properties.$session_id).toBe(BATCH_SESSION);
+        expect(out[4]!.properties.$session_id).toBe(CRASH_SESSION);
+        expect(out[5]!.properties).not.toHaveProperty("$session_id");
+
+        // Explicit batch.session = null suppresses x-capy-session header fallback for omitted items, while per-item still wins
+        const suppressed = telemetryEvents(
+            {
+                ...batch,
+                session: null,
+                events: [
+                    { ts: 1, level: "warn", cat: "net", msg: "suppressed", data: null },
+                    { ts: 2, level: "warn", cat: "net", msg: "item-override", data: null, session: ITEM_SESSION },
+                ],
+                crashes: [{ ts: 3, kind: "crash", summary: "suppressed-crash" }],
+            },
+            HEADER_SESSION,
+        );
+        expect(suppressed[0]!.properties).not.toHaveProperty("$session_id");
+        expect(suppressed[1]!.properties.$session_id).toBe(ITEM_SESSION);
+        expect(suppressed[2]!.properties).not.toHaveProperty("$session_id");
     });
 });
 

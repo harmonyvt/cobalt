@@ -196,6 +196,49 @@ describe("chat: threads", () => {
         expect((await jsonOf(gone)).error.code).toBe("error.chat.not_found");
         expect((await send("/chat/threads/short", "GET")).status).toBe(404);
     });
+
+    it("lists multiple threads in a single D1 query (plus key lookup) with exact message_count and preview", async () => {
+        const { db: timed, stats } = timedDb(db);
+        env = { ...env, DB: timed as unknown as FakeD1 };
+
+        // Seed 4 threads: empty, normal multi-message, latest-empty-text fallback, and an excluded sub-agent thread
+        const tEmpty = await newThread();
+        clock += 10;
+        const tMulti = await newThread();
+        db.raw
+            .prepare("INSERT INTO chat_messages (thread_id, role, text, post_ids, steps, status, created_at, updated_at) VALUES (?, 'user', ?, '[]', '[]', 'done', ?, ?)")
+            .run(tMulti.id, "first question", clock, clock);
+        db.raw
+            .prepare("INSERT INTO chat_messages (thread_id, role, text, post_ids, steps, status, created_at, updated_at) VALUES (?, 'assistant', ?, '[]', '[]', 'done', ?, ?)")
+            .run(tMulti.id, "  final\nanswer  ", clock + 1, clock + 1);
+
+        clock += 10;
+        const tBlankLatest = await newThread();
+        db.raw
+            .prepare("INSERT INTO chat_messages (thread_id, role, text, post_ids, steps, status, created_at, updated_at) VALUES (?, 'user', ?, '[]', '[]', 'done', ?, ?)")
+            .run(tBlankLatest.id, "earlier non-empty text", clock, clock);
+        db.raw
+            .prepare("INSERT INTO chat_messages (thread_id, role, text, post_ids, steps, status, created_at, updated_at) VALUES (?, 'assistant', '', '[]', '[]', 'running', ?, ?)")
+            .run(tBlankLatest.id, clock + 1, clock + 1);
+
+        clock += 10;
+        const tAgent = await newThread();
+        db.raw
+            .prepare("INSERT INTO chat_agents (id, parent, name, task, status, created_at, updated_at) VALUES (?, ?, 'helper', 'work', 'running', ?, ?)")
+            .run(tAgent.id, tMulti.id, clock, clock);
+
+        const before = stats.n;
+        const res = await send("/chat/threads", "GET");
+        expect(res.status).toBe(200);
+        const body = await jsonOf(res);
+        // 1 key lookup + 1 correlated-subquery SELECT across all threads
+        expect(stats.n - before).toBe(2);
+        expect(body.threads.map((x: any) => ({ id: x.id, message_count: x.message_count, preview: x.preview }))).toEqual([
+            { id: tBlankLatest.id, message_count: 2, preview: "earlier non-empty text" },
+            { id: tMulti.id, message_count: 2, preview: "final answer" },
+            { id: tEmpty.id, message_count: 0, preview: "" },
+        ]);
+    });
 });
 
 describe("chat: a reply", () => {

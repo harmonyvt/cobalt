@@ -894,6 +894,36 @@ private actor MockRelayTransferClient: KernelRelayTransferClient {
 
         await client.disconnect()
     }
+
+    @Test func localMcpCountResetPreservesConnectedRelayAttachedCount() async throws {
+        let sock = MockRelaySocket()
+        let factory = MockRelaySocketFactory(script: [.socket(sock)])
+        let (client, engine, _, _, _, base) = try makeHarness(factory: factory)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        await client.connect(
+            apiBaseURL: URL(string: "https://api.capybaraharmony.com")!,
+            bearerToken: "2a4c6e80-1111-4222-8333-444455556666",
+            deviceId: "iphone-16",
+            deviceName: "Harmony's iPhone"
+        )
+        await sock.waitForSentCount(1)
+        for _ in 0..<50 {
+            if await client.currentSnapshot().state == .connected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.currentSnapshot().mcpAttachedCount == 1)
+
+        // Local MCP client attaches and later prunes/stops -> relay stays counted at 1
+        await engine.setLocalMCPAttachedCount(2)
+        #expect(await engine.currentSnapshot().mcpAttachedCount == 3)
+
+        await engine.setLocalMCPAttachedCount(0)
+        #expect(await engine.currentSnapshot().mcpAttachedCount == 1)
+
+        await client.disconnect()
+        #expect(await engine.currentSnapshot().mcpAttachedCount == 0)
+    }
 }
 
 private actor FlagBox {

@@ -5,7 +5,7 @@ RUN_DIR="${COBALT_SVC_RUN_DIR:-/tmp/cobalt-svc}"
 mkdir -p "$RUN_DIR"
 
 usage() {
-    echo "usage: cobalt-svc <start|stop|status> <cobalt|helper|ytdlp|all>" >&2
+    echo "usage: cobalt-svc <start|stop|status> [cobalt|helper|ytdlp|all]" >&2
     exit 2
 }
 
@@ -113,9 +113,15 @@ status_one() {
     return 1
 }
 
-[ "$#" -eq 2 ] || usage
-action="$1"
-target="$2"
+if [ "$#" -eq 1 ] && [ "$1" = "status" ]; then
+    action="status"
+    target="all"
+elif [ "$#" -eq 2 ]; then
+    action="$1"
+    target="$2"
+else
+    usage
+fi
 
 case "$target" in
     all) services="cobalt helper ytdlp" ;;

@@ -10,26 +10,8 @@ import SwiftUI
 struct TerminalScreen: View {
     let model: AppModel
 
-    private enum CompactPane: String, CaseIterable {
-        case chat, shell, activity, files
-    }
-
-    private enum PrimaryPane: String, CaseIterable {
-        case chat, shell
-    }
-
-    private enum InspectorPane: String, CaseIterable {
-        case activity, files, runtime
-    }
-
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.shell) private var shell
-    @State private var compactPane: CompactPane = .shell
-    @State private var primaryPane: PrimaryPane = .shell
-    @State private var inspectorPane: InspectorPane = .activity
-    @State private var showInspector = true
-    @State private var selectedSessionId: String?
-    @State private var fontSize: Int = 13
     @State private var ctrlSticky = false
     @State private var showRuntimePopover = false
     @State private var confirmRestart = false
@@ -37,6 +19,51 @@ struct TerminalScreen: View {
 
     private var store: UnkernelStore { model.unkernel }
     private var snap: UnkernelSnapshot { store.snapshot }
+
+    private var primaryPaneBinding: Binding<TerminalPrimaryPane> {
+        Binding(
+            get: { store.terminalPrimaryPane },
+            set: { next in
+                store.terminalPrimaryPane = next
+                store.terminalCompactPane = next == .chat ? .chat : .shell
+            }
+        )
+    }
+
+    private var compactPaneBinding: Binding<TerminalCompactPane> {
+        Binding(
+            get: { store.terminalCompactPane },
+            set: { next in
+                store.terminalCompactPane = next
+                if next == .chat {
+                    store.terminalPrimaryPane = .chat
+                } else if next == .shell {
+                    store.terminalPrimaryPane = .shell
+                }
+            }
+        )
+    }
+
+    private var inspectorPaneBinding: Binding<TerminalInspectorPane> {
+        Binding(
+            get: { store.terminalInspectorPane },
+            set: { store.terminalInspectorPane = $0 }
+        )
+    }
+
+    private var selectedSessionIdBinding: Binding<String?> {
+        Binding(
+            get: { store.selectedPTYSessionId },
+            set: { store.selectedPTYSessionId = $0 }
+        )
+    }
+
+    private var fontSizeBinding: Binding<Int> {
+        Binding(
+            get: { store.terminalFontSize },
+            set: { store.terminalFontSize = $0 }
+        )
+    }
 
     private var isRegularLayout: Bool {
         #if os(macOS)
@@ -78,20 +105,20 @@ struct TerminalScreen: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 if isRegularLayout {
-                    Picker("workspace", selection: $primaryPane) {
-                        Text("chat").tag(PrimaryPane.chat)
-                        Text("shell").tag(PrimaryPane.shell)
+                    Picker("workspace", selection: primaryPaneBinding) {
+                        Text("chat").tag(TerminalPrimaryPane.chat)
+                        Text("shell").tag(TerminalPrimaryPane.shell)
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .frame(maxWidth: 164)
                     .accessibilityIdentifier("terminal.mode.primary")
                 } else {
-                    Picker("mode", selection: $compactPane) {
-                        Text("chat").tag(CompactPane.chat)
-                        Text("shell").tag(CompactPane.shell)
-                        Text("activity").tag(CompactPane.activity)
-                        Text("files").tag(CompactPane.files)
+                    Picker("mode", selection: compactPaneBinding) {
+                        Text("chat").tag(TerminalCompactPane.chat)
+                        Text("shell").tag(TerminalCompactPane.shell)
+                        Text("activity").tag(TerminalCompactPane.activity)
+                        Text("files").tag(TerminalCompactPane.files)
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
@@ -103,11 +130,11 @@ struct TerminalScreen: View {
             if isRegularLayout {
                 ToolbarItem(placement: .primaryAction) {
                     DuoToolbarButton(
-                        title: showInspector ? "hide inspector" : "show inspector",
+                        title: store.showTerminalInspector ? "hide inspector" : "show inspector",
                         systemImage: Symbol.inspector
                     ) {
                         withAnimation(Motion.card) {
-                            showInspector.toggle()
+                            store.showTerminalInspector.toggle()
                         }
                     }
                     .accessibilityIdentifier("terminal.inspector.toggle")
@@ -116,15 +143,15 @@ struct TerminalScreen: View {
             }
 
             DuoOverflowToolbarMenu("more") {
-                Button("smaller text (\(max(10, fontSize - 1))pt)", systemImage: "textformat.size.smaller") {
-                    fontSize = max(10, fontSize - 1)
+                Button("smaller text (\(max(10, store.terminalFontSize - 1))pt)", systemImage: "textformat.size.smaller") {
+                    store.terminalFontSize = max(10, store.terminalFontSize - 1)
                 }
-                .disabled(fontSize <= 10)
+                .disabled(store.terminalFontSize <= 10)
 
-                Button("larger text (\(min(18, fontSize + 1))pt)", systemImage: "textformat.size.larger") {
-                    fontSize = min(18, fontSize + 1)
+                Button("larger text (\(min(18, store.terminalFontSize + 1))pt)", systemImage: "textformat.size.larger") {
+                    store.terminalFontSize = min(18, store.terminalFontSize + 1)
                 }
-                .disabled(fontSize >= 18)
+                .disabled(store.terminalFontSize >= 18)
 
                 Divider()
 
@@ -174,23 +201,32 @@ struct TerminalScreen: View {
             trackActiveSection()
         }
         .onDisappear {
-            Analytics.screen(model.selectedTab.rawValue)
+            if model.selectedTab != .terminal {
+                store.lastTrackedTerminalSection = nil
+                Analytics.screen(model.selectedTab.rawValue)
+            }
             Breadcrumbs.add("terminal.disappear")
         }
         .onChange(of: store.desiredTerminalSection) { _, _ in
             consumeDesiredSection()
         }
-        .onChange(of: compactPane) { _, next in
+        .onChange(of: store.terminalCompactPane) { _, next in
             guard !isRegularLayout else { return }
             trackSection(next.rawValue)
         }
-        .onChange(of: primaryPane) { _, next in
+        .onChange(of: store.terminalPrimaryPane) { _, next in
             guard isRegularLayout else { return }
             trackSection(next.rawValue)
         }
-        .onChange(of: inspectorPane) { _, next in
+        .onChange(of: store.terminalInspectorPane) { _, next in
             guard isRegularLayout else { return }
-            Breadcrumbs.add("terminal.section", ["section": .string(next.rawValue)])
+            let key = "\(store.terminalPrimaryPane.rawValue):\(next.rawValue)"
+            guard store.lastTrackedTerminalSection != key else { return }
+            store.lastTrackedTerminalSection = key
+            Breadcrumbs.add("terminal.section", [
+                "section": .string(store.terminalPrimaryPane.rawValue),
+                "inspector": .string(next.rawValue),
+            ])
         }
     }
 
@@ -279,7 +315,7 @@ struct TerminalScreen: View {
 
     @ViewBuilder
     private var regularWorkspace: some View {
-        if showInspector {
+        if store.showTerminalInspector {
             DuoSplit(ratio: 0.62, axes: [.horizontal, .vertical], spacing: 0) {
                 primaryPaneContent
             } secondary: {
@@ -292,7 +328,7 @@ struct TerminalScreen: View {
 
     @ViewBuilder
     private var primaryPaneContent: some View {
-        switch primaryPane {
+        switch store.terminalPrimaryPane {
         case .chat:
             fxChatPane
         case .shell:
@@ -302,10 +338,10 @@ struct TerminalScreen: View {
 
     private var trailingInspectorPane: some View {
         VStack(spacing: 0) {
-            Picker("inspector", selection: $inspectorPane) {
-                Text("activity").tag(InspectorPane.activity)
-                Text("files").tag(InspectorPane.files)
-                Text("runtime").tag(InspectorPane.runtime)
+            Picker("inspector", selection: inspectorPaneBinding) {
+                Text("activity").tag(TerminalInspectorPane.activity)
+                Text("files").tag(TerminalInspectorPane.files)
+                Text("runtime").tag(TerminalInspectorPane.runtime)
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
@@ -314,7 +350,7 @@ struct TerminalScreen: View {
 
             Divider().overlay(CobaltColor.hairline)
 
-            switch inspectorPane {
+            switch store.terminalInspectorPane {
             case .activity:
                 TerminalActivityView(events: store.activities) {
                     Task { await store.clearActivityHistory() }
@@ -332,7 +368,7 @@ struct TerminalScreen: View {
 
     @ViewBuilder
     private var compactWorkspace: some View {
-        switch compactPane {
+        switch store.terminalCompactPane {
         case .chat:
             fxChatPane
         case .shell:
@@ -363,14 +399,14 @@ struct TerminalScreen: View {
     private var shellPane: some View {
         TerminalXtermPane(
             model: model,
-            selectedSessionId: $selectedSessionId,
-            fontSize: $fontSize,
+            selectedSessionId: selectedSessionIdBinding,
+            fontSize: fontSizeBinding,
             ctrlSticky: $ctrlSticky,
             controller: controller
         )
         #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if selectedSessionId != nil {
+            if store.selectedPTYSessionId != nil {
                 TerminalKeyBar(
                     ctrlSticky: $ctrlSticky,
                     onSendText: { text in
@@ -414,23 +450,23 @@ struct TerminalScreen: View {
     private func switchToSection(_ target: TargetSection) {
         switch target {
         case .chat:
-            compactPane = .chat
-            primaryPane = .chat
+            store.terminalCompactPane = .chat
+            store.terminalPrimaryPane = .chat
         case .shell:
-            compactPane = .shell
-            primaryPane = .shell
+            store.terminalCompactPane = .shell
+            store.terminalPrimaryPane = .shell
         case .activity:
-            compactPane = .activity
-            inspectorPane = .activity
-            if isRegularLayout && !showInspector { showInspector = true }
+            store.terminalCompactPane = .activity
+            store.terminalInspectorPane = .activity
+            if isRegularLayout && !store.showTerminalInspector { store.showTerminalInspector = true }
         case .files:
-            compactPane = .files
-            inspectorPane = .files
-            if isRegularLayout && !showInspector { showInspector = true }
+            store.terminalCompactPane = .files
+            store.terminalInspectorPane = .files
+            if isRegularLayout && !store.showTerminalInspector { store.showTerminalInspector = true }
         case .runtime:
             if isRegularLayout {
-                inspectorPane = .runtime
-                if !showInspector { showInspector = true }
+                store.terminalInspectorPane = .runtime
+                if !store.showTerminalInspector { store.showTerminalInspector = true }
             } else {
                 showRuntimePopover = true
             }
@@ -459,8 +495,8 @@ struct TerminalScreen: View {
     }
 
     private func openRuntimeInspector() {
-        if isRegularLayout && showInspector {
-            inspectorPane = .runtime
+        if isRegularLayout && store.showTerminalInspector {
+            store.terminalInspectorPane = .runtime
         } else {
             showRuntimePopover = true
         }
@@ -476,23 +512,37 @@ struct TerminalScreen: View {
     }
 
     private func trackActiveSection() {
-        trackSection(isRegularLayout ? primaryPane.rawValue : compactPane.rawValue)
+        trackSection(isRegularLayout ? store.terminalPrimaryPane.rawValue : store.terminalCompactPane.rawValue)
     }
 
     private func trackSection(_ section: String) {
+        let key = isRegularLayout ? "\(section):\(store.terminalInspectorPane.rawValue)" : section
+        guard store.lastTrackedTerminalSection != key else { return }
+        store.lastTrackedTerminalSection = key
         Analytics.screen("terminal.\(section)")
-        Breadcrumbs.add("terminal.section", ["section": .string(section)])
+        if isRegularLayout {
+            Breadcrumbs.add("terminal.section", [
+                "section": .string(section),
+                "inspector": .string(store.terminalInspectorPane.rawValue),
+            ])
+        } else {
+            Breadcrumbs.add("terminal.section", ["section": .string(section)])
+        }
     }
 
-    private func saveFileToLibrary(_ hostURL: URL) {
-        _ = model.importFile(hostURL)
-        shell.showStatus("queued for library")
+    @discardableResult
+    private func saveFileToLibrary(_ hostURL: URL) -> Bool {
+        let queued = model.importFile(hostURL) != nil
+        if queued {
+            shell.showStatus("queued for library")
+        }
+        return queued
     }
 
     private func sendTextToActiveSession(_ text: String) {
         if controller.webView != nil {
             controller.sendText(text)
-        } else if let sid = selectedSessionId {
+        } else if let sid = store.selectedPTYSessionId {
             Task { try? await store.writePTY(sessionId: sid, text: text) }
         }
     }
@@ -500,7 +550,7 @@ struct TerminalScreen: View {
     private func sendControlToActiveSession(_ sig: String) {
         if controller.webView != nil {
             controller.sendControl(sig)
-        } else if let sid = selectedSessionId {
+        } else if let sid = store.selectedPTYSessionId {
             switch sig.uppercased() {
             case "CTRL+C", "SIGINT":
                 Task { try? await store.signalPTY(sessionId: sid, signal: .sigint) }
