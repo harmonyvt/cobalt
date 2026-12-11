@@ -43,7 +43,8 @@ enum TouchProbe {
         let wrapper = hit.map { String(describing: type(of: $0)) == "UIViewControllerWrapperView" } ?? false
         if wrapper { emptyWrapperTapped?() }
         guard dead || wrapper else {
-            // an ordinary tap: the leaf's name is all it costs
+            // an ordinary tap: skip verbose UI telemetry when power policy suppresses it
+            guard AppLifecycle.currentPowerPolicy().allowVerboseUITelemetry else { return }
             var data: [String: TelemetryValue] = ["x": .int(Int(point.x)), "y": .int(Int(point.y))]
             if let hit { data["hit"] = .string(shortName(hit)) }
             Telemetry.log(.info, .ui, "tap", data: data)

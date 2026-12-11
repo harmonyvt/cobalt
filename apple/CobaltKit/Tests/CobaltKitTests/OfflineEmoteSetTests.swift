@@ -402,6 +402,148 @@ struct OfflineEmoteSetEngineTests {
             Issue.record("expected .failed sync job, got \(failJob.state)")
         }
     }
+
+    @Test func globalEmotesSyncCacheOfflineWithoutFavoritesAndSurviveLastFavoriteRemoval() async throws {
+        defer { OfflineEmoteStubProtocol.setHandler(nil) }
+        let root = makeTempDir("offline-global-standalone")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        OfflineEmoteStubProtocol.setHandler { req, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://7tv.io/v3/emote-sets/global" {
+                return (200, Data("""
+                {"id":"01JH0VF0VXCK1WM83GC8WFMCDR","name":"Christmas Global Emotes","emotes":[
+                  {"id":"g1","name":"EZ","flags":0,"data":{"id":"g1","name":"EZ","flags":0,"animated":false,"host":{"url":"//cdn.7tv.app/emote/g1","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}},
+                  {"id":"g2","name":"Clap","flags":0,"data":{"id":"g2","name":"Clap","flags":256,"animated":true,"host":{"url":"//cdn.7tv.app/emote/g2","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}},
+                  {"id":"g3","name":"","flags":0,"data":{"id":"g3","name":"FallbackName","flags":0,"animated":false,"host":{"url":"//cdn.7tv.app/emote/g3","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}}
+                ]}
+                """.utf8))
+            }
+            if url == "https://7tv.io/v3/users/twitch/555" {
+                return (200, Data("""
+                {"id":"u555","emote_set":{"id":"set-555","name":"TempSet","emotes":[
+                  {"id":"c1","name":"OnlyHere","flags":0,"data":{"id":"c1","animated":false,"host":{"url":"//cdn.7tv.app/emote/c1","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}}
+                ]}}
+                """.utf8))
+            }
+            return (404, Data())
+        }
+
+        let cache = EmoteCache(
+            directory: root.appendingPathComponent("lru", isDirectory: true),
+            pinnedDirectory: root.appendingPathComponent("files", isDirectory: true),
+            fetch: { url in Data("webp-\(url.absoluteString)".utf8) }
+        )
+        let engine = OfflineEmoteSetEngine(
+            directory: root,
+            emoteCache: cache,
+            session: OfflineEmoteStubProtocol.makeSession()
+        )
+
+        // With zero favourite streams, syncAllFavorites / syncGlobalEmotes still caches 7TV global emotes offline
+        let snap = await engine.syncAllFavorites(force: true)
+        #expect(snap.favorites.isEmpty)
+        #expect(snap.globalSetName == "Christmas Global Emotes")
+        #expect(snap.globalEmoteCount == 3)
+        #expect(snap.globalCachedEmoteCount == 3)
+        #expect(snap.globalAnimatedEmoteCount == 1)
+        #expect(snap.globalDiskBytes > 0)
+        #expect(snap.isGlobalFullyCached)
+        #expect(!snap.isSyncingGlobal)
+
+        let ezURL = URL(string: "https://cdn.7tv.app/emote/g1/2x.webp")!
+        let clapURL = URL(string: "https://cdn.7tv.app/emote/g2/2x.webp")!
+        #expect(await cache.hasPinned(ezURL))
+        #expect(await cache.hasPinned(clapURL))
+
+        // Cached set persists across relaunch with name fallback + zero-width flag preserved
+        let relaunched = OfflineEmoteSetEngine(
+            directory: root,
+            emoteCache: cache,
+            session: OfflineEmoteStubProtocol.makeSession()
+        )
+        let booted = await relaunched.boot()
+        #expect(booted.globalSetName == "Christmas Global Emotes")
+        #expect(booted.globalEmoteCount == 3)
+        #expect(booted.globalAnimatedEmoteCount == 1)
+        let set = try #require(await relaunched.cachedGlobalEmoteSet())
+        #expect(set.emoteSetName == "Christmas Global Emotes")
+        #expect(set.emoteMap["Clap"]?.zeroWidth == true)
+        #expect(set.emoteMap["FallbackName"]?.id == "g3")
+
+        // Adding then removing the sole favourite prunes channel-only files while KEEPING 7TV global files pinned
+        _ = await relaunched.addFavorite(channel: "tempchan", displayName: "TempChan", platformUserID: "555", syncImmediately: false)
+        _ = await relaunched.syncChannel("tempchan", force: true)
+        let chanURL = URL(string: "https://cdn.7tv.app/emote/c1/2x.webp")!
+        #expect(await cache.hasPinned(chanURL))
+
+        _ = await relaunched.removeFavorite("tempchan")
+        #expect(await !cache.hasPinned(chanURL))
+        #expect(await cache.hasPinned(ezURL))
+        #expect(await cache.hasPinned(clapURL))
+    }
+
+    @Test func kickChatParsesGlobalZeroWidthAndRefragmentsMessagesOnLateLoad() async throws {
+        defer { OfflineEmoteStubProtocol.setHandler(nil) }
+        let root = makeTempDir("kick-global-emotes")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        OfflineEmoteStubProtocol.setHandler { req, _ in
+            if req.url?.absoluteString == "https://7tv.io/v3/emote-sets/global" {
+                return (200, Data("""
+                {"id":"global","name":"Global","emotes":[
+                  {"id":"g1","name":"EZ","flags":0,"data":{"id":"g1","name":"EZ","flags":0,"animated":false,"host":{"url":"//cdn.7tv.app/emote/g1","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}},
+                  {"id":"g2","name":"Clap","flags":0,"data":{"id":"g2","name":"Clap","flags":256,"animated":true,"host":{"url":"//cdn.7tv.app/emote/g2","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}}
+                ]}
+                """.utf8))
+            }
+            return (404, Data())
+        }
+
+        // KickChatParser preserves data.flags bit 256 even when top-level flags is 0
+        let sampleJSON = Data("""
+        {"id":"global","emotes":[
+          {"id":"g2","name":"Clap","flags":0,"data":{"id":"g2","name":"Clap","flags":256,"animated":true,"host":{"url":"//cdn.7tv.app/emote/g2","files":[{"name":"2x.webp","width":64,"height":64,"format":"WEBP"}]}}}
+        ]}
+        """.utf8)
+        let parsed = KickChatParser.parseSevenTvEmotes(sampleJSON, source: .sevenTvGlobal)
+        #expect(parsed["Clap"]?.zeroWidth == true)
+        #expect(parsed["Clap"]?.source == .sevenTvGlobal)
+
+        // KickChatEngine re-fragments earlier lines when 7TV global emotes arrive and exposes them in emotes()
+        let cache = EmoteCache(
+            directory: root.appendingPathComponent("lru", isDirectory: true),
+            pinnedDirectory: root.appendingPathComponent("files", isDirectory: true),
+            fetch: { _ in Data("webp".utf8) }
+        )
+        let offline = OfflineEmoteSetEngine(directory: root, emoteCache: cache, session: OfflineEmoteStubProtocol.makeSession())
+        let address = try #require(StreamAddress.parse("kick:xqc"))
+        let engine = KickChatEngine(
+            address: address,
+            session: OfflineEmoteStubProtocol.makeSession(),
+            assetCache: TwitchChatAssetCache(),
+            offlineEmotes: offline,
+            emoteCache: cache
+        )
+        defer { Task { await engine.stop() } }
+
+        let frame = ##"{"event":"App\\Events\\ChatMessageEvent","data":{"id":"km1","content":"gg EZ Clap","created_at":"2026-12-11T00:00:00Z","sender":{"username":"Viewer","slug":"viewer","identity":{"color":"#FFFFFF"}}}}"##
+        await engine.ingestFrameForTesting(frame)
+        let before = await engine.currentSnapshotForTesting().lines.first?.fragments ?? []
+        #expect(before == [.text("gg EZ Clap")])
+
+        await engine.loadSevenTvEmotesForTesting(kickUserID: nil)
+        let after = await engine.currentSnapshotForTesting().lines.first?.fragments ?? []
+        #expect(after.contains {
+            if case .stack(let base, let overlays) = $0 {
+                return base.name == "EZ" && overlays.map(\.name) == ["Clap"]
+            }
+            return false
+        })
+
+        let list = await engine.emotes()
+        #expect(list.sections.contains { $0.kind == .sevenTvGlobal && $0.emotes.count == 2 })
+    }
 }
 
 // MARK: - Activity Pill, Activity Sheet & UnifiedQueue integration

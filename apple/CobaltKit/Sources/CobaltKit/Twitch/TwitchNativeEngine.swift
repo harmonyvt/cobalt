@@ -231,37 +231,50 @@ public enum TwitchSampleBufferFactory {
     }
 
     private static func makeBlockBuffer(from data: Data) -> CMBlockBuffer? {
-        var blockBuffer: CMBlockBuffer?
         let length = data.count
+        guard length > 0 else { return nil }
+        let nsData = data as NSData
+        let retained = Unmanaged.passRetained(nsData)
+        var blockSource = CMBlockBufferCustomBlockSource(
+            version: kCMBlockBufferCustomBlockSourceVersion,
+            AllocateBlock: nil,
+            FreeBlock: { refCon, _, _ in
+                if let refCon {
+                    Unmanaged<NSData>.fromOpaque(refCon).release()
+                }
+            },
+            refCon: retained.toOpaque()
+        )
+        var blockBuffer: CMBlockBuffer?
         let createStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
+            memoryBlock: UnsafeMutableRawPointer(mutating: nsData.bytes),
             blockLength: length,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
+            blockAllocator: nil,
+            customBlockSource: &blockSource,
             offsetToData: 0,
             dataLength: length,
             flags: 0,
             blockBufferOut: &blockBuffer
         )
-        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else { return nil }
-        let copyStatus = data.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: length
-            )
+        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else {
+            retained.release()
+            return nil
         }
-        return copyStatus == kCMBlockBufferNoErr ? blockBuffer : nil
+        return blockBuffer
     }
 }
 
 // MARK: - Chunked HTTP streamer (URLSessionDataDelegate)
 
-/// Streams HTTP chunked responses (such as `#EXT-X-TWITCH-PREFETCH` segments) immediately as chunks arrive.
+/// Shared HTTP chunked streamer (`#EXT-X-TWITCH-PREFETCH` and completed HLS segments) routing each
+/// `URLSessionDataTask` by task ID so concurrent `TwitchNativeEngine` instances share one `URLSession`
+/// without creating/invalidating ephemeral sessions on channel switches.
 private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = ChunkedStreamSession()
+
     private struct Entry {
+        let ownerID: UUID
         let continuation: AsyncThrowingStream<Data, Error>.Continuation
         let task: URLSessionDataTask
     }
@@ -273,26 +286,26 @@ private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unc
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 20
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
-    func stream(url: URL, headers: [String: String] = [:]) -> AsyncThrowingStream<Data, Error> {
+    func stream(url: URL, headers: [String: String] = [:], ownerID: UUID) -> AsyncThrowingStream<Data, Error> {
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         for (field, value) in headers {
             req.setValue(value, forHTTPHeaderField: field)
         }
-        return stream(request: req)
+        return stream(request: req, ownerID: ownerID)
     }
 
-    func stream(request: URLRequest) -> AsyncThrowingStream<Data, Error> {
+    func stream(request: URLRequest, ownerID: UUID) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream(bufferingPolicy: .unbounded) { continuation in
             let task = session.dataTask(with: request)
             let id = task.taskIdentifier
 
             lock.lock()
-            entries[id] = Entry(continuation: continuation, task: task)
+            entries[id] = Entry(ownerID: ownerID, continuation: continuation, task: task)
             lock.unlock()
 
             continuation.onTermination = { [weak self] _ in
@@ -306,7 +319,12 @@ private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unc
         }
     }
 
-    func fetchData(url: URL, byteRange: TwitchByteRange? = nil, headers: [String: String] = [:]) async throws -> Data {
+    func fetchData(
+        url: URL,
+        byteRange: TwitchByteRange? = nil,
+        headers: [String: String] = [:],
+        ownerID: UUID
+    ) async throws -> Data {
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         for (field, value) in headers {
@@ -316,23 +334,25 @@ private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unc
             req.setValue(byteRange.httpRangeHeader, forHTTPHeaderField: "Range")
         }
         var out = Data()
-        for try await chunk in stream(request: req) {
+        for try await chunk in stream(request: req, ownerID: ownerID) {
             try Task.checkCancellation()
             out.append(chunk)
         }
         return out
     }
 
-    func invalidate() {
+    func cancelTasks(for ownerID: UUID) {
         lock.lock()
-        let current = entries
-        entries.removeAll()
+        var cancelled: [Entry] = []
+        for (id, entry) in entries where entry.ownerID == ownerID {
+            cancelled.append(entry)
+            entries.removeValue(forKey: id)
+        }
         lock.unlock()
-        for entry in current.values {
+        for entry in cancelled {
             entry.task.cancel()
             entry.continuation.finish()
         }
-        session.invalidateAndCancel()
     }
 
     func urlSession(
@@ -505,6 +525,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
     private var isMuted = false
     private var volume: Float = 1.0
     private var isLowLatency = true
+    private var allowLiveEdgeCatchUp = true
     private var firstSamplePTS: Double?
     private var highestVideoPTS: Double?
     private var highestAudioPTS: Double?
@@ -670,8 +691,32 @@ private final class SampleBufferPipeline: @unchecked Sendable {
 
     func setMuted(_ muted: Bool) {
         queue.async {
+            let changed = (self.isMuted != muted)
             self.isMuted = muted
             self.audioRenderer.isMuted = muted
+            if changed {
+                self.pendingAudio.removeAll(keepingCapacity: true)
+                self.pendingAudioHead = 0
+                self.audioRenderer.flush()
+            }
+        }
+    }
+
+    func setAllowLiveEdgeCatchUp(_ allowed: Bool) {
+        queue.async {
+            self.allowLiveEdgeCatchUp = allowed
+            if !allowed, self.clockStarted, !self.isPaused, !self.isInterrupted, !self.isBuffering,
+               abs(self.synchronizer.rate - 1.0) > 0.005 {
+                self.synchronizer.rate = 1.0
+            }
+        }
+    }
+
+    func currentBufferSeconds() async -> Double {
+        await withCheckedContinuation { cont in
+            queue.async {
+                cont.resume(returning: self.currentBufferSecondsOnQueue())
+            }
         }
     }
 
@@ -852,6 +897,16 @@ private final class SampleBufferPipeline: @unchecked Sendable {
                 pendingVideo.append(sb)
 
             case .audio(let frame):
+                let ptsSec = Double(frame.pts90k) / Double(MPEGTSDemuxer.timescale)
+                if skipVideo {
+                    recordAnchorIfNeeded(ptsSeconds: ptsSec)
+                    if firstSamplePTS == nil { firstSamplePTS = ptsSec }
+                }
+                highestAudioPTS = max(highestAudioPTS ?? ptsSec, ptsSec)
+                // Skip AAC sample-buffer construction & audio renderer decoding while muted with active video.
+                if isMuted && !skipVideo {
+                    continue
+                }
                 if frame.audioSpecificConfig != lastASC || audioFormatDesc == nil {
                     guard let desc = TwitchSampleBufferFactory.audioFormatDescription(
                         sampleRate: frame.sampleRate,
@@ -866,12 +921,6 @@ private final class SampleBufferPipeline: @unchecked Sendable {
                       let sb = TwitchSampleBufferFactory.audioSampleBuffer(frame: frame, formatDescription: desc)
                 else { continue }
 
-                let ptsSec = Double(frame.pts90k) / Double(MPEGTSDemuxer.timescale)
-                if skipVideo {
-                    recordAnchorIfNeeded(ptsSeconds: ptsSec)
-                    if firstSamplePTS == nil { firstSamplePTS = ptsSec }
-                }
-                highestAudioPTS = max(highestAudioPTS ?? ptsSec, ptsSec)
                 pendingAudio.append(sb)
             }
         }
@@ -967,6 +1016,19 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         onPlayingChange?(true, activeGeneration)
     }
 
+    private func currentBufferSecondsOnQueue() -> Double {
+        let nowPTS = synchronizer.currentTime().seconds
+        let skipVideo = audioOnly || !videoOutputEnabled
+        let useAudioBuffer = skipVideo || (clockStarted && awaitingKeyframe && highestAudioPTS != nil)
+        let highest: Double? = useAudioBuffer ? highestAudioPTS : (highestVideoPTS ?? highestAudioPTS)
+        if clockStarted, nowPTS.isFinite, let highest {
+            return max(0, highest - nowPTS)
+        } else if let start = firstSamplePTS, let highest {
+            return max(0, highest - start)
+        }
+        return 0
+    }
+
     private func computeTelemetryAndPaceOnQueue() -> TwitchNativeStats {
         if videoOutputEnabled, let vr = videoRenderer {
             recoverVideoRendererIfNeeded(vr)
@@ -978,14 +1040,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         // clock, measure buffer health from audio so playback never falsely pauses/stalls during keyframe re-acquisition.
         let useAudioBuffer = skipVideo || (clockStarted && awaitingKeyframe && highestAudioPTS != nil)
         let highest: Double? = useAudioBuffer ? highestAudioPTS : (highestVideoPTS ?? highestAudioPTS)
-        let bufferSec: Double
-        if clockStarted, nowPTS.isFinite, let highest {
-            bufferSec = max(0, highest - nowPTS)
-        } else if let start = firstSamplePTS, let highest {
-            bufferSec = max(0, highest - start)
-        } else {
-            bufferSec = 0
-        }
+        let bufferSec = currentBufferSecondsOnQueue()
 
         var isStalled = false
 
@@ -1010,7 +1065,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
                 isBuffering = true
                 bufferingSince = .now
                 synchronizer.rate = 0.0
-            } else if isLowLatency {
+            } else if isLowLatency && allowLiveEdgeCatchUp {
                 // Gently speed up with pitch-preserving audio when buffer grows past live target.
                 let desiredRate: Float
                 if bufferSec > 3.2 {
@@ -1102,8 +1157,8 @@ public actor TwitchNativeEngine {
     private let emptyPlaylistRefreshPolls: Int
     private let audioSession: AudioSessionCoordinator
     private let audioClaimID = "twitch.native.\(UUID().uuidString)"
+    private let streamerOwnerID = UUID()
     private let pipeline = SampleBufferPipeline()
-    private var streamer = ChunkedStreamSession()
     private var tsDemuxer = MPEGTSDemuxer()
     private var fmp4Demuxer = FMP4Demuxer()
     private var activeContainer: SegmentContainer = .unknown
@@ -1137,15 +1192,18 @@ public actor TwitchNativeEngine {
     private var selectedVariant: TwitchVariant?
     private var preferredVariantID: String?
     private var startupBudgetHint: TwitchQualityBudgetHint?
+    private var manualQualityOverride = false
 
     private var userPaused = false
     private var isInterrupted = false
     private var isMuted = false
     private var currentVolume: Float = 1.0
+    private var powerPolicy: PowerPolicy = PowerPolicy.forTier(.standard, preference: .auto)
     private var lowPowerMode = false
     private var videoOutputEnabled = true
     private var lastEmittedStats: TwitchNativeStats?
     private var volumeRampTask: Task<Void, Never>?
+    private var burstSleepTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var runTask: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
@@ -1178,6 +1236,8 @@ public actor TwitchNativeEngine {
 
     deinit {
         volumeRampTask?.cancel()
+        burstSleepTask?.cancel()
+        ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
         audioSession.removeObserver(id: audioClaimID)
         audioSession.release(audioClaimID)
     }
@@ -1212,7 +1272,8 @@ public actor TwitchNativeEngine {
         authToken: String?,
         preferredVariantID: String? = nil,
         slotTag: String? = nil,
-        budgetHint: TwitchQualityBudgetHint? = nil
+        budgetHint: TwitchQualityBudgetHint? = nil,
+        manualQualityOverride: Bool = false
     ) {
         let clean = TwitchStreamResolver.sanitize(channel)
         guard !clean.isEmpty else { return }
@@ -1223,6 +1284,7 @@ public actor TwitchNativeEngine {
         self.preferredVariantID = preferredVariantID
         self.diagSlotTag = slotTag
         self.startupBudgetHint = budgetHint
+        self.manualQualityOverride = manualQualityOverride
         self.diagPhase = "resolving"
         self.diagStartInstant = .now
         self.userPaused = false
@@ -1231,6 +1293,7 @@ public actor TwitchNativeEngine {
         generation &+= 1
         let gen = generation
         pipeline.flush(clearImage: true, generation: gen)
+        pipeline.setAllowLiveEdgeCatchUp(powerPolicy.allowLiveEdgeCatchUp)
         pipeline.setVolume(currentVolume)
         pipeline.setMuted(isMuted)
         self.loadingSince = .now
@@ -1259,9 +1322,12 @@ public actor TwitchNativeEngine {
             // Stop active segment downloads while paused so we don't burn data; resume jumps straight to live.
             runTask?.cancel()
             runTask = nil
+            burstSleepTask?.cancel()
+            burstSleepTask = nil
             telemetryTask?.cancel()
             telemetryTask = nil
             cancelOverlap()
+            ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
             audioSession.release(audioClaimID)
         } else {
             // Resuming a live stream restarts cleanly at the live edge.
@@ -1271,7 +1337,15 @@ public actor TwitchNativeEngine {
             let pref = selectedVariant?.id ?? preferredVariantID
             let tag = diagSlotTag
             let hint = startupBudgetHint
-            start(channel: ch, authToken: auth, preferredVariantID: pref, slotTag: tag, budgetHint: hint)
+            let manualOverride = manualQualityOverride
+            start(
+                channel: ch,
+                authToken: auth,
+                preferredVariantID: pref,
+                slotTag: tag,
+                budgetHint: hint,
+                manualQualityOverride: manualOverride
+            )
         }
     }
 
@@ -1351,16 +1425,31 @@ public actor TwitchNativeEngine {
         }
     }
 
-    /// Adjusts LL-HLS polling, overlapped prefetch, and telemetry pacing for iOS Low Power Mode.
-    public func setLowPowerMode(_ enabled: Bool) {
-        guard lowPowerMode != enabled else { return }
-        lowPowerMode = enabled
-        if enabled {
+    /// Updates the full resolved `PowerPolicy` (tier-driven HLS polling, overlap prefetch, burst fetching,
+    /// live-edge speedup/DSP gating, and telemetry pacing).
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        let wasBurst = powerPolicy.useBurstHLSFetching
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+        if !policy.allowHLSOverlapPrefetch || policy.preferStandardHLSSegments {
             cancelOverlap()
         }
+        if wasBurst && !policy.useBurstHLSFetching {
+            burstSleepTask?.cancel()
+            burstSleepTask = nil
+        }
+        pipeline.setAllowLiveEdgeCatchUp(policy.allowLiveEdgeCatchUp)
         if runTask != nil {
             startTelemetryLoop(gen: generation)
         }
+    }
+
+    /// Adjusts LL-HLS polling, overlapped prefetch, and telemetry pacing for iOS Low Power Mode.
+    public func setLowPowerMode(_ enabled: Bool) {
+        let tier: PowerTier = enabled ? .lowPower : .standard
+        let pref: PowerPreference = enabled ? .lowPower : .auto
+        setPowerPolicy(PowerPolicy.forTier(tier, preference: pref))
     }
 
     public func selectVariant(id: String) {
@@ -1370,10 +1459,18 @@ public actor TwitchNativeEngine {
             return
         }
         selectedVariant = match
+        // While paused or interrupted, record the chosen variant without unpausing or restarting segment downloads.
+        if userPaused || isInterrupted {
+            emit(.variants(variants.filter(\.isNativeCompatible), selectedID: match.id))
+            return
+        }
         // Restart playback loop on the new variant without re-resolving GQL/Usher unless needed.
         runTask?.cancel()
+        burstSleepTask?.cancel()
+        burstSleepTask = nil
         telemetryTask?.cancel()
         cancelOverlap()
+        ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
         resetDemuxers(clearInitCache: false)
         resetDiagnostics()
         generation &+= 1
@@ -1399,8 +1496,11 @@ public actor TwitchNativeEngine {
         isInterrupted = false
         guard let variant = selectedVariant, !refreshStream else {
             runTask?.cancel()
+            burstSleepTask?.cancel()
+            burstSleepTask = nil
             telemetryTask?.cancel()
             cancelOverlap()
+            ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
             resetDemuxers(clearInitCache: false)
             resetDiagnostics()
             generation &+= 1
@@ -1414,8 +1514,11 @@ public actor TwitchNativeEngine {
             return
         }
         runTask?.cancel()
+        burstSleepTask?.cancel()
+        burstSleepTask = nil
         telemetryTask?.cancel()
         cancelOverlap()
+        ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
         resetDemuxers(clearInitCache: false)
         resetDiagnostics()
         generation &+= 1
@@ -1456,9 +1559,9 @@ public actor TwitchNativeEngine {
 
     private func activeSegmentStream() -> SegmentStreamer {
         if let customSegmentStreamer { return customSegmentStreamer }
-        let s = streamer
+        let ownerID = streamerOwnerID
         let headers = streamHeaders
-        return { url in s.stream(url: url, headers: headers) }
+        return { url in ChunkedStreamSession.shared.stream(url: url, headers: headers, ownerID: ownerID) }
     }
 
     private func handlePlayingChange(_ playing: Bool, gen: UInt64) {
@@ -1480,9 +1583,12 @@ public actor TwitchNativeEngine {
             // Halt segment pulls AND notify pipeline/UI so the 480-frame cap never overflows during a call/Siri.
             runTask?.cancel()
             runTask = nil
+            burstSleepTask?.cancel()
+            burstSleepTask = nil
             telemetryTask?.cancel()
             telemetryTask = nil
             cancelOverlap()
+            ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
             pipeline.setInterrupted(true, generation: generation)
 
         case .interruptionEnded(let shouldResume):
@@ -1521,10 +1627,10 @@ public actor TwitchNativeEngine {
         let interval: Duration
         if startupTimeout < .seconds(2) {
             interval = .milliseconds(50)
-        } else if lowPowerMode || !videoOutputEnabled || selectedVariant?.isAudioOnly == true {
-            interval = .milliseconds(2000)
         } else {
-            interval = .milliseconds(1000)
+            let policyMs = max(500, powerPolicy.hlsStatsIntervalMs)
+            let conserveFloor = (!videoOutputEnabled || selectedVariant?.isAudioOnly == true) ? 2000 : 1000
+            interval = .milliseconds(max(policyMs, conserveFloor))
         }
         telemetryTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
@@ -1555,13 +1661,14 @@ public actor TwitchNativeEngine {
         let gen = generation
         volumeRampTask?.cancel()
         volumeRampTask = nil
+        burstSleepTask?.cancel()
+        burstSleepTask = nil
         runTask?.cancel()
         runTask = nil
         telemetryTask?.cancel()
         telemetryTask = nil
         cancelOverlap()
-        streamer.invalidate()
-        streamer = ChunkedStreamSession()
+        ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
         resetDemuxers(clearInitCache: true)
         resetDiagnostics()
         pipeline.flush(clearImage: clearImage, generation: gen)
@@ -1573,6 +1680,7 @@ public actor TwitchNativeEngine {
         variants = []
         streamHeaders = [:]
         selectedVariant = nil
+        manualQualityOverride = false
         if releaseAudioClaim {
             userPaused = false
             audioSession.release(audioClaimID)
@@ -1715,7 +1823,7 @@ public actor TwitchNativeEngine {
     private func fetchInitSegmentData(url: URL, byteRange: TwitchByteRange?) async -> InitMapFetchResult {
         let timeout = initMapTimeout
         let custom = customSegmentStreamer
-        let session = streamer
+        let ownerID = streamerOwnerID
         let headers = streamHeaders
         return await withTaskGroup(of: InitMapFetchResult.self) { group in
             group.addTask {
@@ -1735,7 +1843,12 @@ public actor TwitchNativeEngine {
                         }
                         return .data(collected)
                     }
-                    let fetched = try await session.fetchData(url: url, byteRange: byteRange, headers: headers)
+                    let fetched = try await ChunkedStreamSession.shared.fetchData(
+                        url: url,
+                        byteRange: byteRange,
+                        headers: headers,
+                        ownerID: ownerID
+                    )
                     return .data(fetched)
                 } catch {
                     return .failed
@@ -1839,7 +1952,11 @@ public actor TwitchNativeEngine {
         guard let ch = channel else { return }
         diagPhase = "resolving"
         do {
-            let resolved = try await resolver.resolveStream(channel: ch, authToken: authToken)
+            let resolved = try await resolver.resolveStream(
+                channel: ch,
+                authToken: authToken,
+                lowLatency: !powerPolicy.useBurstHLSFetching
+            )
             guard gen == generation, !Task.isCancelled else { return }
 
             let compatible = resolved.variants.filter(\.isNativeCompatible)
@@ -1871,13 +1988,22 @@ public actor TwitchNativeEngine {
         }
     }
 
-    private func pickVariant(from compatible: [TwitchVariant], preferredID: String?) -> TwitchVariant {
-        if let preferredID, let exact = compatible.first(where: { $0.id == preferredID }) {
+    private func pickVariant(
+        from compatible: [TwitchVariant],
+        preferredID: String?,
+        respectPreferredFirst: Bool = false
+    ) -> TwitchVariant {
+        if (respectPreferredFirst || manualQualityOverride),
+           let preferredID,
+           let exact = compatible.first(where: { $0.id == preferredID }) {
             return exact
         }
         if let hint = startupBudgetHint,
            let budgeted = TwitchQualityBudgetPolicy.preferredVariant(from: compatible, hint: hint) {
             return budgeted
+        }
+        if let preferredID, let exact = compatible.first(where: { $0.id == preferredID }) {
+            return exact
         }
         // Default to the best video variant (source / highest bandwidth), never audio-only unless that's all there is.
         if let video = compatible.first(where: { !$0.isAudioOnly }) {
@@ -1948,7 +2074,9 @@ public actor TwitchNativeEngine {
                 let receivedAt = Date.now
                 playlist = try await resolver.fetchMediaPlaylist(url: activeVariant.url, headers: streamHeaders)
                 diagPlaylistPolls += 1
-                diagLowLatency = playlist.isLowLatency
+                let preferStandard = powerPolicy.preferStandardHLSSegments
+                let effectiveLowLatency = !preferStandard && playlist.isLowLatency
+                diagLowLatency = effectiveLowLatency
                 playlistFailures = 0
                 if playlist.hasInitMap {
                     diagHasMap = true
@@ -1956,7 +2084,7 @@ public actor TwitchNativeEngine {
                 if let serverTime = playlist.serverTime {
                     pipeline.updateServerClock(serverTime: serverTime, receivedAt: receivedAt)
                 }
-                pipeline.configure(audioOnly: activeVariant.isAudioOnly, isLowLatency: playlist.isLowLatency)
+                pipeline.configure(audioOnly: activeVariant.isAudioOnly, isLowLatency: effectiveLowLatency)
             } catch TwitchHLSError.offline {
                 // Twitch Weaver variant URLs can 404 after edge reassignment or token expiry even while the
                 // broadcaster is still live: re-resolve Usher once before declaring the stream offline.
@@ -2020,7 +2148,10 @@ public actor TwitchNativeEngine {
                 return
             }
 
-            let all = playlist.allSegments
+            let preferStandard = powerPolicy.preferStandardHLSSegments
+            let burstMode = powerPolicy.useBurstHLSFetching
+            let effectivePrefetch = preferStandard ? [] : playlist.prefetchSegments
+            let all = preferStandard ? playlist.segments : playlist.allSegments
             guard !all.isEmpty else {
                 emptyCandidatePolls += 1
                 if emptyCandidatePolls >= emptyPlaylistRefreshPolls, tokenRefreshes < 3 {
@@ -2033,7 +2164,7 @@ public actor TwitchNativeEngine {
                     }
                 }
                 let waitMs = playlistPollWaitMs(
-                    isLowLatency: true,
+                    isLowLatency: !preferStandard,
                     audioOnly: activeVariant.isAudioOnly,
                     emptyPolls: emptyCandidatePolls
                 )
@@ -2053,20 +2184,26 @@ public actor TwitchNativeEngine {
             // 2. Choose the next segment(s) to consume.
             let candidates: [TwitchSegment]
             if lastConsumedSeq == nil {
-                // First join: try the low-latency prefetch edge first, unless a prefetch failure already sent us
-                // back to the latest completed segment (which reliably begins with SPS/PPS + IDR keyframe).
-                if !startupCompletedFallbackUsed, !playlist.prefetchSegments.isEmpty {
-                    candidates = playlist.prefetchSegments
+                if burstMode {
+                    // Burst mode (Extreme): pull up to 4 completed segments in one radio wake so the modem can sleep.
+                    let burstCount = activeVariant.isAudioOnly ? 6 : 4
+                    candidates = Array(playlist.segments.suffix(burstCount))
+                } else if !preferStandard, !startupCompletedFallbackUsed, !effectivePrefetch.isEmpty {
+                    // First join: try the low-latency prefetch edge first, unless a prefetch failure already sent us
+                    // back to the latest completed segment (which reliably begins with SPS/PPS + IDR keyframe).
+                    candidates = effectivePrefetch
                 } else if let latestCompleted = playlist.segments.last {
-                    candidates = [latestCompleted] + playlist.prefetchSegments
+                    candidates = [latestCompleted] + effectivePrefetch
                 } else {
                     candidates = Array(playlist.segments.suffix(2))
                 }
             } else {
                 var unseen = all.filter(isUnseen)
-                // If we fell far behind the live edge (> 3 segments), skip straight to the live edge.
-                if unseen.count > 3 {
-                    unseen = Array(unseen.suffix(2))
+                let maxWindow = burstMode ? (activeVariant.isAudioOnly ? 8 : 4) : 3
+                // If we fell far behind the live edge, skip straight to the live edge.
+                if unseen.count > maxWindow {
+                    let keepCount = burstMode ? maxWindow : 2
+                    unseen = Array(unseen.suffix(keepCount))
                     let flushed = beginActiveDiscontinuity()
                     pipeline.enqueue(flushed)
                 }
@@ -2086,24 +2223,111 @@ public actor TwitchNativeEngine {
                         continue
                     }
                 }
-                // Already caught up to the latest prefetch segment; wait a beat and poll again.
-                let waitMs = playlistPollWaitMs(
-                    isLowLatency: playlist.isLowLatency,
-                    audioOnly: activeVariant.isAudioOnly,
-                    emptyPolls: emptyCandidatePolls
-                )
-                try? await Task.sleep(for: .milliseconds(waitMs))
+                if burstMode {
+                    await sleepForBurstRadioIdle(audioOnly: activeVariant.isAudioOnly, gen: gen)
+                } else {
+                    // Already caught up to the latest segment; wait a beat and poll again.
+                    let waitMs = playlistPollWaitMs(
+                        isLowLatency: !preferStandard && playlist.isLowLatency,
+                        audioOnly: activeVariant.isAudioOnly,
+                        emptyPolls: emptyCandidatePolls
+                    )
+                    try? await Task.sleep(for: .milliseconds(waitMs))
+                }
                 continue
             }
             emptyCandidatePolls = 0
+
+            // In Extreme burst mode, download all available completed segments (up to 4 video / 8 audio_only or target
+            // buffer) in a single radio wake, then let the cellular radio enter RRC_IDLE until buffer drops below ~4 s.
+            if burstMode {
+                let maxBurst = activeVariant.isAudioOnly ? 8 : 4
+                let targetBufferSec = activeVariant.isAudioOnly ? 20.0 : 10.0
+                var consumedInBurst = 0
+                var burstFailed = false
+                for seg in candidates.prefix(maxBurst) {
+                    guard gen == generation, !Task.isCancelled else { return }
+                    let isFirstJoin = (lastConsumedSeq == nil)
+                    if isFirstJoin {
+                        diagPhase = "first_segment"
+                        diagFirstSegmentIsPrefetch = seg.isPrefetch
+                        diagFirstSegmentIsAd = seg.isAd
+                    }
+                    let keyframeLimit: Duration? = isFirstJoin
+                        ? (startupTimeout < .seconds(2) ? firstJoinPrefetchTimeout : max(firstJoinPrefetchTimeout, .seconds(6)))
+                        : nil
+                    let result = await consumeSegment(
+                        seg,
+                        gen: gen,
+                        firstKeyframeTimeout: keyframeLimit,
+                        audioOnly: activeVariant.isAudioOnly
+                    )
+                    guard gen == generation, !Task.isCancelled else { return }
+                    if let bad = activeUnsupportedVideoCodec {
+                        failSession(gen: gen, reason: "unsupported codec: \(bad)")
+                        return
+                    }
+                    if result.succeeded && result.sampleCount == 0 {
+                        consecutiveEmptySegments += 1
+                        markSeen(seg)
+                        if consecutiveEmptySegments >= 3 {
+                            burstFailed = true
+                            break
+                        }
+                    } else if result.succeeded {
+                        consecutiveEmptySegments = 0
+                        markSeen(seg)
+                        segmentFailures = 0
+                        consumedInBurst += 1
+                    } else {
+                        burstFailed = true
+                        if !isFirstJoin { markSeen(seg) }
+                        break
+                    }
+                    let bufferedNow = await pipeline.currentBufferSeconds()
+                    if bufferedNow >= targetBufferSec {
+                        break
+                    }
+                    // Exit burst early if power policy switched away from Extreme mid-burst.
+                    if !powerPolicy.useBurstHLSFetching {
+                        break
+                    }
+                }
+
+                if burstFailed {
+                    segmentFailures += 1
+                    if segmentFailures >= 2, tokenRefreshes < 3 {
+                        tokenRefreshes += 1
+                        if case .variant(let refreshed) = await refreshStreamURL(preferredID: activeVariant.id, attempt: tokenRefreshes) {
+                            activeVariant = refreshed
+                            segmentFailures = 0
+                            consecutiveEmptySegments = 0
+                            resetSequenceStateForRefresh()
+                            continue
+                        }
+                    }
+                    if segmentFailures >= 4 {
+                        failSession(gen: gen, reason: "segment fetch failed")
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(350))
+                    continue
+                }
+
+                if consumedInBurst > 0 && powerPolicy.useBurstHLSFetching {
+                    await sleepForBurstRadioIdle(audioOnly: activeVariant.isAudioOnly, gen: gen)
+                }
+                continue
+            }
 
             let current = candidates[0]
             let nextSegment = candidates.count > 1 ? candidates[1] : nil
 
             // Start overlapping the next prefetch segment right away so handoff has zero RTT gap
-            // (skipped in Low Power Mode or background/audio-only mode to keep radio/CPU idle).
+            // (skipped whenever PowerPolicy disallows overlap, in standard-segment tiers, or in background/audio-only).
             if let nextSegment, nextSegment.isPrefetch,
-               !lowPowerMode, videoOutputEnabled, !activeVariant.isAudioOnly {
+               powerPolicy.allowHLSOverlapPrefetch, !preferStandard,
+               videoOutputEnabled, !activeVariant.isAudioOnly {
                 let existingSeq = overlappedFetch?.segment.sequence
                 if existingSeq != nextSegment.sequence {
                     cancelOverlap()
@@ -2225,18 +2449,52 @@ public actor TwitchNativeEngine {
         }
     }
 
+    /// Sleeps between Extreme-tier HLS bursts so the cellular radio can drop into `RRC_IDLE` until the
+    /// buffered playback margin nears the ~4 s low-water threshold (interruptible if `powerPolicy` leaves burst mode).
+    private func sleepForBurstRadioIdle(audioOnly: Bool, gen: UInt64) async {
+        guard startupTimeout >= .seconds(2) else {
+            try? await Task.sleep(for: .milliseconds(40))
+            return
+        }
+        let bufferSec = await pipeline.currentBufferSeconds()
+        guard gen == generation, !Task.isCancelled, powerPolicy.useBurstHLSFetching else { return }
+        let lowWaterSec = 4.0
+        let maxSleepSec = audioOnly ? 16.0 : 10.0
+        let pollFloorSec = Double(max(500, powerPolicy.hlsPlaylistPollMs)) / 1000.0
+        let sleepSec: Double
+        if bufferSec > lowWaterSec + 0.5 {
+            sleepSec = min(maxSleepSec, max(pollFloorSec, bufferSec - lowWaterSec))
+        } else {
+            sleepSec = pollFloorSec
+        }
+        let sleepDuration = Duration.milliseconds(Int((sleepSec * 1000).rounded()))
+        let sleeper = Task<Void, Never> {
+            try? await Task.sleep(for: sleepDuration)
+        }
+        burstSleepTask?.cancel()
+        burstSleepTask = sleeper
+        await sleeper.value
+        if burstSleepTask == sleeper {
+            burstSleepTask = nil
+        }
+    }
+
     private func refreshStreamURL(preferredID: String, attempt: Int) async -> RefreshResult {
         guard let ch = channel else { return .failed }
         var refreshData: [String: TelemetryValue] = ["attempt": .int(attempt)]
         if let slot = diagSlotTag { refreshData["slot"] = .string(slot) }
         Telemetry.log(.info, .live, "twitch.native.token_refresh", data: refreshData)
         do {
-            let refreshed = try await resolver.resolveStream(channel: ch, authToken: authToken)
+            let refreshed = try await resolver.resolveStream(
+                channel: ch,
+                authToken: authToken,
+                lowLatency: !powerPolicy.useBurstHLSFetching
+            )
             let compat = refreshed.variants.filter(\.isNativeCompatible)
             guard !compat.isEmpty else { return .failed }
             variants = refreshed.variants
             streamHeaders = refreshed.requiredHeaders
-            let chosen = pickVariant(from: compat, preferredID: preferredID)
+            let chosen = pickVariant(from: compat, preferredID: preferredID, respectPreferredFirst: true)
             selectedVariant = chosen
             emit(.streamURL(refreshed.masterURL))
             return .variant(chosen)
@@ -2441,14 +2699,16 @@ public actor TwitchNativeEngine {
 
     private func playlistPollWaitMs(isLowLatency: Bool, audioOnly: Bool, emptyPolls: Int) -> Int {
         if startupTimeout < .seconds(2) { return 40 }
-        let conserve = lowPowerMode || !videoOutputEnabled || audioOnly
+        let policyBase = max(400, powerPolicy.hlsPlaylistPollMs)
+        let conserve = powerPolicy.isConserving || !videoOutputEnabled || audioOnly
         if conserve {
-            let backoff = emptyPolls > 2 ? min(800, (emptyPolls - 2) * 400) : 0
-            return min(2000, 1200 + backoff)
+            let base = max(policyBase, 1200)
+            let backoff = emptyPolls > 2 ? min(1000, (emptyPolls - 2) * 400) : 0
+            return min(max(base + 800, 2500), base + backoff)
         }
-        let base = isLowLatency ? 650 : 1100
+        let base = max(policyBase, isLowLatency ? 650 : 1100)
         let backoff = emptyPolls > 2 ? min(550, (emptyPolls - 2) * 300) : 0
-        return min(1500, base + backoff)
+        return min(max(base + 550, 1500), base + backoff)
     }
 
     private func pollTelemetry(gen: UInt64) async {
@@ -2476,7 +2736,7 @@ public actor TwitchNativeEngine {
             return
         }
 
-        let delayQuantum: Double = lowPowerMode ? 1.0 : 0.5
+        let delayQuantum: Double = max(0.1, powerPolicy.hlsDelayQuantumSeconds)
         let quantizedDelay = stats.delay.map { ($0 / delayQuantum).rounded() * delayQuantum }
         let quantizedBuffer = (stats.bufferSeconds * 2.0).rounded() / 2.0
         let quantized = TwitchNativeStats(

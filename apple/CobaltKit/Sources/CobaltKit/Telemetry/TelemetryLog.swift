@@ -42,7 +42,15 @@ public final class TelemetryLog: @unchecked Sendable {
     // Confined to `queue`.
     private var sequence = 0
     private var currentLines: Int?
+    private var currentBytes: Int?
+    private var pendingBuffer = Data()
+    private var pendingCount = 0
+    private var flushTimer: DispatchSourceTimer?
     private let encoder = JSONEncoder()
+
+    private static let flushBatchLines = 16
+    private static let flushBatchBytes = 32_768
+    private static let flushDelaySeconds = 2
 
     var currentURL: URL { directory.appendingPathComponent("events.jsonl") }
     var previousURL: URL { directory.appendingPathComponent("events.1.jsonl") }
@@ -58,26 +66,41 @@ public final class TelemetryLog: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
+    deinit {
+        flushTimer?.cancel()
+        flushTimer = nil
+        if !pendingBuffer.isEmpty {
+            append(pendingBuffer, lineCount: pendingCount)
+        }
+    }
+
     // MARK: - Writing
 
-    /// Cheap and callable from anywhere: the time is taken now, the file is written later.
+    /// Cheap and callable from anywhere: the time is taken now, the file is written in coalesced batches.
     public func log(_ level: TelemetryLevel, _ cat: TelemetryCategory, _ msg: String, data: [String: TelemetryValue] = [:]) {
         let ts = Self.nowMillis()
-        queue.async { [self] in write(ts: ts, level, cat, msg, data) }
+        queue.async { [self] in write(ts: ts, level, cat, msg, data, immediate: false) }
     }
 
     /// Waits until everything logged so far is on disk. For a background transition, a crash handler and
     /// tests; never for a hot path.
     public func flush() {
-        if onQueue { return }                      // already on the queue (a handler that fired inside a write): nothing to wait for
-        queue.sync {}
+        if onQueue {
+            flushLocked()
+            return
+        }
+        queue.sync { flushLocked() }
     }
 
     /// Writes the event before returning, for a handler that may be the last code to run. Safe from any
     /// thread, including the log's own queue (it then writes directly instead of waiting on itself).
     public func logNow(_ level: TelemetryLevel, _ cat: TelemetryCategory, _ msg: String, data: [String: TelemetryValue] = [:]) {
         let ts = Self.nowMillis()
-        if onQueue { write(ts: ts, level, cat, msg, data) } else { queue.sync { write(ts: ts, level, cat, msg, data) } }
+        if onQueue {
+            write(ts: ts, level, cat, msg, data, immediate: true)
+        } else {
+            queue.sync { write(ts: ts, level, cat, msg, data, immediate: true) }
+        }
     }
 
     /// Runs `body` on the log's queue and waits (tests).
@@ -85,7 +108,14 @@ public final class TelemetryLog: @unchecked Sendable {
 
     static func nowMillis() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
 
-    private func write(ts: Int64, _ level: TelemetryLevel, _ cat: TelemetryCategory, _ msg: String, _ data: [String: TelemetryValue]) {
+    private func write(
+        ts: Int64,
+        _ level: TelemetryLevel,
+        _ cat: TelemetryCategory,
+        _ msg: String,
+        _ data: [String: TelemetryValue],
+        immediate: Bool
+    ) {
         var event = TelemetryEvent(
             ts: ts, level: level, cat: cat,
             msg: TelemetrySanitize.truncate(msg, TelemetryLimits.messageLength),
@@ -102,10 +132,54 @@ public final class TelemetryLog: @unchecked Sendable {
         }
         guard var bytes = line else { return }
         bytes.append(0x0A)
-        append(bytes)
+        pendingBuffer.append(bytes)
+        pendingCount += 1
+
+        let shouldFlushNow = immediate
+            || level == .warn
+            || level == .error
+            || pendingCount >= Self.flushBatchLines
+            || pendingBuffer.count >= Self.flushBatchBytes
+            || (currentLines ?? 0) + pendingCount >= limits.segmentLines
+            || (currentBytes ?? 0) + pendingBuffer.count >= limits.segmentBytes
+
+        if shouldFlushNow {
+            flushLocked()
+        } else {
+            scheduleFlushTimer()
+        }
     }
 
-    private func append(_ bytes: Data) {
+    private func scheduleFlushTimer() {
+        guard flushTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(
+            deadline: .now() + .seconds(Self.flushDelaySeconds),
+            leeway: .milliseconds(500)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.flushLocked()
+        }
+        timer.resume()
+        flushTimer = timer
+    }
+
+    private func cancelFlushTimer() {
+        flushTimer?.cancel()
+        flushTimer = nil
+    }
+
+    private func flushLocked() {
+        cancelFlushTimer()
+        guard !pendingBuffer.isEmpty else { return }
+        let batch = pendingBuffer
+        let count = pendingCount
+        pendingBuffer = Data()
+        pendingCount = 0
+        append(batch, lineCount: count)
+    }
+
+    private func append(_ bytes: Data, lineCount: Int) {
         let fd = open(currentURL.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return }
         defer { close(fd) }
@@ -113,10 +187,12 @@ public final class TelemetryLog: @unchecked Sendable {
         guard written == bytes.count else { return }
         var info = stat()
         let size = fstat(fd, &info) == 0 ? Int(info.st_size) : 0
-        if let n = currentLines { currentLines = n + 1 } else { currentLines = Self.countLines(currentURL) }
+        currentBytes = size
+        if let n = currentLines { currentLines = n + lineCount } else { currentLines = Self.countLines(currentURL) }
         if size >= limits.segmentBytes || (currentLines ?? 0) >= limits.segmentLines {
             rotate()
             currentLines = nil
+            currentBytes = nil
         }
     }
 
@@ -184,7 +260,13 @@ public final class TelemetryLog: @unchecked Sendable {
         flush()
         try? FileManager.default.removeItem(at: currentURL)
         try? FileManager.default.removeItem(at: previousURL)
-        queue.sync { currentLines = nil }
+        queue.sync {
+            cancelFlushTimer()
+            pendingBuffer = Data()
+            pendingCount = 0
+            currentLines = nil
+            currentBytes = nil
+        }
     }
 }
 

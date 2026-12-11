@@ -24,6 +24,8 @@ struct TwitchChatPane: View {
     var filterTrailingClearance: CGFloat = 0
     let onAddEmote: (ChatEmote) -> Void
 
+    @Environment(\.lifecycle) private var lifecycle
+
     private var store: TwitchStore { model.twitch }
 
     var body: some View {
@@ -37,14 +39,22 @@ struct TwitchChatPane: View {
                 filterTrailingClearance: filterTrailingClearance,
                 onAddEmote: onAddEmote)
         } else {
+            let isPaused = store.isChatPaused
+            let hasLines = !(store.chat?.lines.isEmpty ?? true)
             VStack(spacing: 0) {
-                TwitchChatHeader(status: store.chat?.status ?? .connecting, room: store.chat?.room ?? TwitchRoomState(), showsLabel: showsLabel)
-                if delay > 0 {
+                TwitchChatHeader(
+                    status: store.chat?.status ?? .connecting,
+                    room: store.chat?.room ?? TwitchRoomState(),
+                    showsLabel: showsLabel,
+                    isPaused: isPaused,
+                    isConservingPower: lifecycle.power.isConserving,
+                    onTogglePause: { store.setChatPaused(!store.isChatPaused) })
+                if delay > 0 && hasLines && !isPaused {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        lines(cutoff: context.date.addingTimeInterval(-delay))
+                        lines(cutoff: context.date.addingTimeInterval(-delay), isPaused: isPaused)
                     }
                 } else {
-                    lines(cutoff: nil)
+                    lines(cutoff: delay > 0 ? Date.now.addingTimeInterval(-delay) : nil, isPaused: isPaused)
                 }
                 if includesComposer {
                     TwitchChatComposerDock(model: model, combined: nil, onAddEmote: onAddEmote)
@@ -54,12 +64,15 @@ struct TwitchChatPane: View {
         }
     }
 
-    private func lines(cutoff: Date?) -> some View {
+    private func lines(cutoff: Date?, isPaused: Bool) -> some View {
         TwitchChatLines(
             snapshot: store.chat,
             cutoff: cutoff,
             canAddEmotes: model.sevenTv.isLinked,
             canReply: store.canSend,
+            isChatPaused: isPaused,
+            powerTier: lifecycle.power.tier,
+            onResumeChat: { store.setChatPaused(false) },
             onReply: { store.replyTo = $0 },
             onAddEmote: onAddEmote)
     }
@@ -69,9 +82,12 @@ private struct TwitchChatHeader: View {
     let status: TwitchChatStatus
     let room: TwitchRoomState
     var showsLabel = true
+    var isPaused = false
+    var isConservingPower = false
+    var onTogglePause: (() -> Void)? = nil
 
     var body: some View {
-        if showsLabel || statusText != nil || !modes.isEmpty {
+        if showsLabel || statusText != nil || !modes.isEmpty || isPaused || isConservingPower {
             HStack(spacing: 6) {
                 if showsLabel {
                     Text(Copy.Twitch.chat)
@@ -93,6 +109,24 @@ private struct TwitchChatHeader: View {
                         .padding(.vertical, 2)
                         .background(TwitchChatPalette.twitch.opacity(0.12), in: Capsule())
                 }
+                if let onTogglePause, isConservingPower || isPaused {
+                    Button(action: onTogglePause) {
+                        Label(
+                            isPaused ? Copy.TwitchDualChat.resumeChat : Copy.TwitchDualChat.pauseChat,
+                            systemImage: isPaused ? "play.fill" : "pause.fill"
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isPaused ? Color.white : Color.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isPaused ? TwitchChatPalette.twitch : Color.orange.opacity(0.16),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("twitch.chat.pauseToggle")
+                }
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
@@ -100,6 +134,7 @@ private struct TwitchChatHeader: View {
     }
 
     private var statusText: String? {
+        if isPaused { return nil }
         switch status {
         case .idle, .connecting: return Copy.Twitch.connecting
         case .joined(let canSend): return canSend ? nil : Copy.Twitch.readOnlyChat
@@ -109,6 +144,7 @@ private struct TwitchChatHeader: View {
     }
 
     private var isProblem: Bool {
+        if isPaused { return false }
         switch status {
         case .reconnecting, .failed: return true
         default: return false
@@ -125,20 +161,70 @@ private struct TwitchChatHeader: View {
     }
 }
 
+private struct TwitchChatPausedBanner: View {
+    let tier: PowerTier
+    let onResume: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(tier >= .lowPower
+                    ? Copy.TwitchDualChat.chatPausedTier(tier.label)
+                    : Copy.TwitchDualChat.chatPaused)
+                    .font(Font.cobalt(12.5, .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(Copy.TwitchDualChat.chatPausedHint)
+                    .font(Font.cobalt(11))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button(action: onResume) {
+                Label(Copy.TwitchDualChat.resumeChat, systemImage: "play.fill")
+                    .font(Font.cobalt(12, .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(TwitchChatPalette.twitch, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("twitch.chat.resume")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .mediaGlassCapsule(interactive: false)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
+        .accessibilityIdentifier("twitch.chat.pausedBanner")
+    }
+}
+
 private struct TwitchChatLines: View {
     let snapshot: TwitchChatSnapshot?
     /// Lines newer than this wait (the owner's own show at once); nil shows every line.
     let cutoff: Date?
     let canAddEmotes: Bool
     let canReply: Bool
+    let isChatPaused: Bool
+    let powerTier: PowerTier
+    let onResumeChat: () -> Void
     let onReply: (TwitchChatLine) -> Void
     let onAddEmote: (ChatEmote) -> Void
+
+    @Environment(\.lifecycle) private var lifecycle
 
     /// Kept at the newest line; false once the owner scrolls up.
     @State private var following = true
     @State private var atBottom = true
+    @State private var isChatScrolling = false
     /// The newest line when the owner scrolled away, to count what came since.
     @State private var pausedAt: String?
+    @State private var scrollToBottomTask: Task<Void, Never>?
+    @State private var lastAutoScrollAt: ContinuousClock.Instant = .now
 
     private static let bottom = "twitch-chat-bottom"
 
@@ -163,6 +249,7 @@ private struct TwitchChatLines: View {
                             paint: snapshot?.paints[line.login],
                             sevenTvBadge: snapshot?.sevenTvBadges[line.login],
                             canAddEmotes: canAddEmotes,
+                            paused: isChatScrolling,
                             onReply: canReply ? onReply : nil,
                             onAddEmote: onAddEmote)
                         .equatable()
@@ -180,23 +267,47 @@ private struct TwitchChatLines: View {
                 atBottom = now
             }
             .onScrollPhaseChange { old, new in
+                let scrolling = new == .tracking || new == .interacting || new == .decelerating
+                if isChatScrolling != scrolling {
+                    isChatScrolling = scrolling
+                }
                 if new == .tracking || new == .interacting {
                     if following { pausedAt = lines.last?.id }
                     following = false
+                    scrollToBottomTask?.cancel()
+                    scrollToBottomTask = nil
                 } else if new == .idle, old != .idle {
                     following = atBottom
                     if following { pausedAt = nil }
                 }
             }
             .onChange(of: lines.last?.id) {
-                if following { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                if following && !isChatPaused {
+                    scheduleScrollToBottom(proxy: proxy)
+                }
+            }
+            .onDisappear {
+                scrollToBottomTask?.cancel()
+                scrollToBottomTask = nil
             }
             .overlay(alignment: .bottom) {
-                if !following {
+                if isChatPaused {
+                    TwitchChatPausedBanner(tier: powerTier, onResume: onResumeChat)
+                        .transition(.opacity)
+                } else if !following {
                     Button {
                         following = true
                         pausedAt = nil
-                        withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        scrollToBottomTask?.cancel()
+                        scrollToBottomTask = nil
+                        lastAutoScrollAt = .now
+                        if lifecycle.power.isConserving {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        } else {
+                            withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        }
                     } label: {
                         Label(
                             newSincePause > 0 ? "\(Copy.Twitch.paused) · \(Copy.Twitch.newLines(newSincePause))" : Copy.Twitch.jumpDown,
@@ -215,6 +326,37 @@ private struct TwitchChatLines: View {
             }
         }
     }
+
+    private func scheduleScrollToBottom(proxy: ScrollViewProxy) {
+        let minGapMs = max(60, lifecycle.power.chatPublishGapMs / 2)
+        let minGap = Duration.milliseconds(minGapMs)
+        let elapsed = ContinuousClock.now - lastAutoScrollAt
+        if elapsed >= minGap {
+            scrollToBottomTask?.cancel()
+            scrollToBottomTask = nil
+            lastAutoScrollAt = .now
+            performAutoScroll(proxy: proxy)
+        } else if scrollToBottomTask == nil {
+            let remaining = minGap - elapsed
+            scrollToBottomTask = Task { @MainActor in
+                try? await Task.sleep(for: remaining)
+                scrollToBottomTask = nil
+                guard !Task.isCancelled, following, !isChatPaused else { return }
+                lastAutoScrollAt = .now
+                performAutoScroll(proxy: proxy)
+            }
+        }
+    }
+
+    private func performAutoScroll(proxy: ScrollViewProxy) {
+        if lifecycle.power.isConserving {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(Self.bottom, anchor: .bottom)
+        }
+    }
 }
 
 // MARK: - combined multi-stream chat
@@ -228,9 +370,19 @@ private struct TwitchCombinedChatContent: View {
     let filterTrailingClearance: CGFloat
     let onAddEmote: (ChatEmote) -> Void
 
+    @Environment(\.lifecycle) private var lifecycle
+
     var body: some View {
+        let isPaused = combined.isChatPaused
+        let hasLines = !combined.visibleLines.isEmpty
         VStack(spacing: 0) {
-            TwitchChatHeader(status: combined.headerStatus, room: combined.headerRoom, showsLabel: showsLabel)
+            TwitchChatHeader(
+                status: combined.headerStatus,
+                room: combined.headerRoom,
+                showsLabel: showsLabel,
+                isPaused: isPaused,
+                isConservingPower: lifecycle.power.isConserving,
+                onTogglePause: { combined.setChatPaused(!combined.isChatPaused) })
             if combined.isDualChannel {
                 TwitchDualChatFilterBar(
                     accents: combined.orderedAccents,
@@ -238,12 +390,12 @@ private struct TwitchCombinedChatContent: View {
                     trailingClearance: filterTrailingClearance,
                     onSelect: { combined.setFilter($0) })
             }
-            if delay > 0 {
+            if delay > 0 && hasLines && !isPaused {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     linesView(cutoff: context.date.addingTimeInterval(-delay))
                 }
             } else {
-                linesView(cutoff: nil)
+                linesView(cutoff: delay > 0 ? Date.now.addingTimeInterval(-delay) : nil)
             }
             if includesComposer {
                 TwitchChatComposerDock(model: model, combined: combined, onAddEmote: onAddEmote)
@@ -356,9 +508,14 @@ private struct TwitchCombinedChatLines: View {
     let canAddEmotes: Bool
     let onAddEmote: (ChatEmote) -> Void
 
+    @Environment(\.lifecycle) private var lifecycle
+
     @State private var following = true
     @State private var atBottom = true
+    @State private var isChatScrolling = false
     @State private var pausedAt: String?
+    @State private var scrollToBottomTask: Task<Void, Never>?
+    @State private var lastAutoScrollAt: ContinuousClock.Instant = .now
 
     private static let bottom = "twitch-combined-chat-bottom"
 
@@ -377,6 +534,7 @@ private struct TwitchCombinedChatLines: View {
         let isDual = combined.isDualChannel
         let avoidHues = combined.activeAccentHues
         let canReply = combined.canSendAny
+        let isPaused = combined.isChatPaused
 
         ScrollViewReader { proxy in
             ScrollView {
@@ -390,6 +548,7 @@ private struct TwitchCombinedChatLines: View {
                             channelAccent: isDual ? combined.accent(for: line.channel) : nil,
                             avoidAccentHues: avoidHues,
                             tapToReply: isDual && canReply,
+                            paused: isChatScrolling,
                             onReply: canReply ? { combined.beginReply(to: $0) } : nil,
                             onAddEmote: onAddEmote)
                         .equatable()
@@ -407,28 +566,57 @@ private struct TwitchCombinedChatLines: View {
                 atBottom = now
             }
             .onScrollPhaseChange { old, new in
+                let scrolling = new == .tracking || new == .interacting || new == .decelerating
+                if isChatScrolling != scrolling {
+                    isChatScrolling = scrolling
+                }
                 if new == .tracking || new == .interacting {
                     if following { pausedAt = lines.last?.id }
                     following = false
+                    scrollToBottomTask?.cancel()
+                    scrollToBottomTask = nil
                 } else if new == .idle, old != .idle {
                     following = atBottom
                     if following { pausedAt = nil }
                 }
             }
             .onChange(of: lines.last?.id) {
-                if following { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                if following && !isPaused {
+                    scheduleScrollToBottom(proxy: proxy)
+                }
             }
             .onChange(of: combined.filter) {
                 following = true
                 pausedAt = nil
-                proxy.scrollTo(Self.bottom, anchor: .bottom)
+                scrollToBottomTask?.cancel()
+                scrollToBottomTask = nil
+                lastAutoScrollAt = .now
+                performAutoScroll(proxy: proxy)
+            }
+            .onDisappear {
+                scrollToBottomTask?.cancel()
+                scrollToBottomTask = nil
             }
             .overlay(alignment: .bottom) {
-                if !following {
+                if isPaused {
+                    TwitchChatPausedBanner(tier: lifecycle.power.tier) {
+                        combined.setChatPaused(false)
+                    }
+                    .transition(.opacity)
+                } else if !following {
                     Button {
                         following = true
                         pausedAt = nil
-                        withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        scrollToBottomTask?.cancel()
+                        scrollToBottomTask = nil
+                        lastAutoScrollAt = .now
+                        if lifecycle.power.isConserving {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        } else {
+                            withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                        }
                     } label: {
                         Label(
                             newSincePause > 0 ? "\(Copy.Twitch.paused) · \(Copy.Twitch.newLines(newSincePause))" : Copy.Twitch.jumpDown,
@@ -445,6 +633,37 @@ private struct TwitchCombinedChatLines: View {
                     .transition(.opacity)
                 }
             }
+        }
+    }
+
+    private func scheduleScrollToBottom(proxy: ScrollViewProxy) {
+        let minGapMs = max(60, lifecycle.power.chatPublishGapMs / 2)
+        let minGap = Duration.milliseconds(minGapMs)
+        let elapsed = ContinuousClock.now - lastAutoScrollAt
+        if elapsed >= minGap {
+            scrollToBottomTask?.cancel()
+            scrollToBottomTask = nil
+            lastAutoScrollAt = .now
+            performAutoScroll(proxy: proxy)
+        } else if scrollToBottomTask == nil {
+            let remaining = minGap - elapsed
+            scrollToBottomTask = Task { @MainActor in
+                try? await Task.sleep(for: remaining)
+                scrollToBottomTask = nil
+                guard !Task.isCancelled, following, !combined.isChatPaused else { return }
+                lastAutoScrollAt = .now
+                performAutoScroll(proxy: proxy)
+            }
+        }
+    }
+
+    private func performAutoScroll(proxy: ScrollViewProxy) {
+        if lifecycle.power.isConserving {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(Self.bottom, anchor: .bottom)
         }
     }
 }

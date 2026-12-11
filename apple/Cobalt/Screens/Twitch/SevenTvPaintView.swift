@@ -25,6 +25,15 @@ private enum SevenTvUniformCache {
     }
 }
 
+private func sevenTvSolidFallbackColor(paint: SevenTvPaint, fallback: SevenTvRGBA) -> Color {
+    let packed: UInt32? = paint.color
+        ?? paint.resolvedLayers.last(where: { $0.color != nil })?.color
+        ?? paint.resolvedLayers.last(where: { !$0.stops.isEmpty })?.stops.first?.rgba
+        ?? paint.stops.first?.rgba
+    let rgba = packed.map { SevenTvRGBA.unpack($0, minAlpha: 0.35) } ?? fallback
+    return Color(.sRGB, red: Double(rgba.r), green: Double(rgba.g), blue: Double(rgba.b), opacity: Double(rgba.a))
+}
+
 /// Renders a Twitch username (or any short label) with a 7TV paint powered by `SevenTvPaintShader.metal`.
 struct SevenTvPaintedLabel: View {
     let text: String
@@ -32,16 +41,25 @@ struct SevenTvPaintedLabel: View {
     let paint: SevenTvPaint
     let fallback: SevenTvRGBA
 
+    @Environment(\.lifecycle) private var lifecycle
+
     private var uniforms: SevenTvPaintShaderUniforms {
         SevenTvUniformCache.uniforms(for: paint)
     }
 
     var body: some View {
-        let packed = uniforms
-        if paint.hasAnimatedShader {
-            AnimatedSevenTvPaintLeaf(text: text, font: font, paint: paint, uniforms: packed, fallback: fallback)
+        let power = lifecycle.power
+        if !power.allowPaintShaders {
+            Text(text)
+                .font(font)
+                .foregroundStyle(sevenTvSolidFallbackColor(paint: paint, fallback: fallback))
         } else {
-            StaticSevenTvPaintLeaf(text: text, font: font, paint: paint, uniforms: packed, fallback: fallback)
+            let packed = uniforms
+            if paint.hasAnimatedShader && power.allowAnimatedPaints {
+                AnimatedSevenTvPaintLeaf(text: text, font: font, paint: paint, uniforms: packed, fallback: fallback)
+            } else {
+                StaticSevenTvPaintLeaf(text: text, font: font, paint: paint, uniforms: packed, fallback: fallback)
+            }
         }
     }
 }
@@ -57,15 +75,23 @@ private struct SevenTvPaintModifier: ViewModifier {
     let paint: SevenTvPaint?
     let fallback: SevenTvRGBA
 
+    @Environment(\.lifecycle) private var lifecycle
+
     func body(content: Content) -> some View {
         if let paint {
-            let uniforms = SevenTvUniformCache.uniforms(for: paint)
-            if paint.hasAnimatedShader {
-                AnimatedSevenTvPaintContent { phase in
-                    applyShaders(to: content, uniforms: uniforms, phase: phase)
-                }
+            let power = lifecycle.power
+            if !power.allowPaintShaders {
+                content
+                    .foregroundStyle(sevenTvSolidFallbackColor(paint: paint, fallback: fallback))
             } else {
-                applyShaders(to: content, uniforms: uniforms, phase: 0)
+                let uniforms = SevenTvUniformCache.uniforms(for: paint)
+                if paint.hasAnimatedShader && power.allowAnimatedPaints {
+                    AnimatedSevenTvPaintContent { phase in
+                        applyShaders(to: content, uniforms: uniforms, phase: phase)
+                    }
+                } else {
+                    applyShaders(to: content, uniforms: uniforms, phase: 0)
+                }
             }
         } else {
             content
@@ -111,7 +137,7 @@ private struct StaticSevenTvPaintLeaf: View {
             uniforms: uniforms,
             fallback: fallback,
             phase: 0,
-            allowsImageMotion: lifecycle.isForeground && !lifecycle.shouldConservePower
+            allowsImageMotion: lifecycle.isForeground && lifecycle.power.allowAnimatedEmotes
         )
     }
 }
@@ -135,7 +161,7 @@ private struct AnimatedSevenTvPaintLeaf: View {
                 uniforms: uniforms,
                 fallback: fallback,
                 phase: phase,
-                allowsImageMotion: lifecycle.isForeground && !lifecycle.shouldConservePower
+                allowsImageMotion: lifecycle.isForeground && lifecycle.power.allowAnimatedEmotes
             )
         }
     }
@@ -153,7 +179,7 @@ private struct AnimatedSevenTvPaintContent<Content: View>: View {
     @State private var onScreen = false
 
     private var wantsSlot: Bool {
-        onScreen && !reduceMotion && lifecycle.isForeground && !lifecycle.shouldConservePower
+        onScreen && !reduceMotion && lifecycle.isForeground && lifecycle.power.allowAnimatedPaints
     }
 
     private var shouldAnimate: Bool {
@@ -280,7 +306,7 @@ private struct SevenTvPaintCanvas: View {
                             EmotePicture(
                                 url: url,
                                 animated: animated && allowsImageMotion,
-                                side: 64,
+                                side: 48,
                                 fill: true
                             )
                             .visualEffect { content, proxy in
@@ -313,7 +339,7 @@ private struct SevenTvShadowWrap<Content: View>: View {
     @Environment(\.lifecycle) private var lifecycle
 
     var body: some View {
-        if uniforms.hasShadows && !lifecycle.shouldConservePower {
+        if uniforms.hasShadows && lifecycle.power.allowPaintShadows {
             let padX = CGFloat(uniforms.shadowPadX)
             let padY = CGFloat(uniforms.shadowPadY)
             let shadowFloats = uniforms.shadowFloats

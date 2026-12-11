@@ -300,7 +300,7 @@ public enum TwitchMultiLayout {
 
 /// Pure, testable quality tier budget policy for 1...4 concurrent hardware-decoded Twitch HLS streams.
 /// Protects VideoToolbox decoder headroom, thermal envelope, and network bandwidth while keeping the
-/// spotlight stream crisp (1080p nominal, 720p under thermal pressure).
+/// spotlight stream crisp (1080p nominal, 720p under Low Power / serious thermal, 480p in Extreme).
 public enum TwitchQualityBudgetPolicy {
     /// Maximum target video height in pixels (`nil` means uncapped / source quality).
     public static func maxHeight(
@@ -326,6 +326,52 @@ public enum TwitchQualityBudgetPolicy {
         }
     }
 
+    /// `PowerTier`-aware maximum target video height in pixels (`nil` means uncapped / source quality).
+    public static func maxHeight(
+        streamCount: Int,
+        isSpotlight: Bool,
+        powerTier: PowerTier,
+        dualStageMode: TwitchDualStageMode = .split5050
+    ) -> Int? {
+        switch powerTier {
+        case .standard:
+            switch streamCount {
+            case ...1:
+                return nil
+            case 2:
+                if isSpotlight { return nil }
+                return dualStageMode == .focusInset ? 480 : nil
+            default: // 3 or 4 streams
+                return isSpotlight ? 1080 : 480
+            }
+        case .balanced:
+            switch streamCount {
+            case ...1:
+                return 1080
+            case 2:
+                return isSpotlight ? 1080 : 480
+            default: // 3 or 4 streams
+                return isSpotlight ? 720 : 360
+            }
+        case .lowPower:
+            switch streamCount {
+            case ...1:
+                return 720
+            case 2:
+                return isSpotlight ? 720 : 480
+            default: // 3 or 4 streams
+                return isSpotlight ? 720 : 360
+            }
+        case .extreme:
+            switch streamCount {
+            case ...1:
+                return 480
+            default: // 2, 3, or 4 streams
+                return isSpotlight ? 480 : 360
+            }
+        }
+    }
+
     /// Whether a slot should prefer a 30fps variant over 60fps when multiple variants share the same height.
     public static func preferLowerFrameRate(
         streamCount: Int,
@@ -339,8 +385,39 @@ public enum TwitchQualityBudgetPolicy {
         return false
     }
 
+    /// `PowerTier`-aware frame-rate preference (`true` caps at 30fps when available).
+    public static func preferLowerFrameRate(
+        streamCount: Int,
+        isSpotlight: Bool,
+        powerTier: PowerTier,
+        dualStageMode: TwitchDualStageMode = .split5050
+    ) -> Bool {
+        switch powerTier {
+        case .standard:
+            if streamCount == 2 && !isSpotlight && dualStageMode == .focusInset { return true }
+            if streamCount >= 3 && !isSpotlight { return true }
+            return false
+        case .balanced:
+            if streamCount >= 2 && !isSpotlight { return true }
+            return false
+        case .lowPower, .extreme:
+            return true
+        }
+    }
+
+    /// Selects the best native-compatible video variant within an explicit height cap and frame-rate preference.
+    public static func preferredVariant(
+        from variants: [TwitchVariant],
+        maxHeight capHeight: Int,
+        preferLowerFrameRate prefer30: Bool
+    ) -> TwitchVariant? {
+        let videoVariants = variants.filter { !$0.isAudioOnly && $0.isNativeCompatible }
+        guard !videoVariants.isEmpty else { return nil }
+        return selectVideoVariant(from: videoVariants, capHeight: capHeight, prefer30: prefer30)
+    }
+
     /// Selects the best native-compatible video variant within the budget for the slot.
-    /// Returns `nil` when uncapped (caller keeps default/source variant) or when no video variants exist.
+    /// Returns `nil` when no video variants exist.
     public static func preferredVariant(
         from variants: [TwitchVariant],
         streamCount: Int,
@@ -365,6 +442,64 @@ public enum TwitchQualityBudgetPolicy {
             isThermalThrottled: isThermalThrottled,
             isLowPowerMode: isLowPowerMode
         )
+        return selectVideoVariant(from: videoVariants, capHeight: capHeight, prefer30: prefer30)
+    }
+
+    /// `PowerTier`-aware variant selector honoring stream count, spotlight role, and 2-stream layout mode.
+    public static func preferredVariant(
+        from variants: [TwitchVariant],
+        streamCount: Int,
+        isSpotlight: Bool,
+        powerTier: PowerTier,
+        dualStageMode: TwitchDualStageMode = .split5050
+    ) -> TwitchVariant? {
+        let videoVariants = variants.filter { !$0.isAudioOnly && $0.isNativeCompatible }
+        guard !videoVariants.isEmpty else { return nil }
+        guard let capHeight = maxHeight(
+            streamCount: streamCount,
+            isSpotlight: isSpotlight,
+            powerTier: powerTier,
+            dualStageMode: dualStageMode
+        ) else {
+            return videoVariants.first(where: \.isSource) ?? videoVariants.max(by: { $0.bandwidth < $1.bandwidth })
+        }
+
+        let prefer30 = preferLowerFrameRate(
+            streamCount: streamCount,
+            isSpotlight: isSpotlight,
+            powerTier: powerTier,
+            dualStageMode: dualStageMode
+        )
+        return selectVideoVariant(from: videoVariants, capHeight: capHeight, prefer30: prefer30)
+    }
+
+    public static func preferredVariant(
+        from variants: [TwitchVariant],
+        hint: TwitchQualityBudgetHint
+    ) -> TwitchVariant? {
+        if let tier = hint.powerTier {
+            return preferredVariant(
+                from: variants,
+                streamCount: hint.streamCount,
+                isSpotlight: hint.isSpotlight,
+                powerTier: tier,
+                dualStageMode: hint.dualStageMode
+            )
+        }
+        return preferredVariant(
+            from: variants,
+            streamCount: hint.streamCount,
+            isSpotlight: hint.isSpotlight,
+            isThermalThrottled: hint.isThermalThrottled,
+            isLowPowerMode: hint.isLowPowerMode
+        )
+    }
+
+    private static func selectVideoVariant(
+        from videoVariants: [TwitchVariant],
+        capHeight: Int,
+        prefer30: Bool
+    ) -> TwitchVariant? {
         let eligible = videoVariants.filter { ($0.height ?? 0) > 0 && ($0.height ?? Int.max) <= capHeight }
         let pool = eligible.isEmpty ? videoVariants : eligible
 
@@ -393,19 +528,6 @@ public enum TwitchQualityBudgetPolicy {
             return a.bandwidth < b.bandwidth
         }
     }
-
-    public static func preferredVariant(
-        from variants: [TwitchVariant],
-        hint: TwitchQualityBudgetHint
-    ) -> TwitchVariant? {
-        preferredVariant(
-            from: variants,
-            streamCount: hint.streamCount,
-            isSpotlight: hint.isSpotlight,
-            isThermalThrottled: hint.isThermalThrottled,
-            isLowPowerMode: hint.isLowPowerMode
-        )
-    }
 }
 
 /// Startup quality budget hint passed into `TwitchNativeEngine.start` so companion streams select their
@@ -415,17 +537,23 @@ public struct TwitchQualityBudgetHint: Sendable, Equatable {
     public let isSpotlight: Bool
     public let isThermalThrottled: Bool
     public let isLowPowerMode: Bool
+    public let powerTier: PowerTier?
+    public let dualStageMode: TwitchDualStageMode
 
     public init(
         streamCount: Int,
         isSpotlight: Bool,
         isThermalThrottled: Bool,
-        isLowPowerMode: Bool = false
+        isLowPowerMode: Bool = false,
+        powerTier: PowerTier? = nil,
+        dualStageMode: TwitchDualStageMode = .split5050
     ) {
         self.streamCount = streamCount
         self.isSpotlight = isSpotlight
         self.isThermalThrottled = isThermalThrottled
         self.isLowPowerMode = isLowPowerMode
+        self.powerTier = powerTier
+        self.dualStageMode = dualStageMode
     }
 }
 

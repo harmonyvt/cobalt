@@ -176,6 +176,22 @@ struct TwitchStreamPage: View {
         .onChange(of: title, initial: true) { pane.reportTitle(title, for: paneItem) }
         .onAppear {
             syncWatchSession()
+            syncVisibilityAndBarMode()
+        }
+        .onDisappear {
+            if pane.state == .hidden || pane.state == .bar {
+                store.setChatVisible(false)
+                store.combinedChat.setChatVisible(false)
+            }
+            if shape == .bar && pane.state != .bar {
+                host.setMinimizedBarMode(false)
+            }
+        }
+        .onChange(of: shape) { _, _ in
+            syncVisibilityAndBarMode()
+        }
+        .onChange(of: pane.state) { _, _ in
+            syncVisibilityAndBarMode()
         }
         .onChange(of: sessionKey) { _, _ in
             syncWatchSession()
@@ -196,8 +212,11 @@ struct TwitchStreamPage: View {
             await clipStore.boot()
         }
         // back from studio (a reconnect) or from the background: a session that could not chat is asked again
-        .onChange(of: lifecycle.phase) { _, phase in
-            if phase == .active { Task { await store.load() } }
+        .onChange(of: lifecycle.phase) { old, phase in
+            if old == .background, phase == .active, shape != .bar,
+               (!store.sessionLoaded || store.needsReconnect || store.needsChatScopes || store.session?.credentials == nil) {
+                Task { await store.load() }
+            }
         }
         .sheet(item: $streamPickerMode) { mode in
             let sheetTitle: String = switch mode {
@@ -270,6 +289,17 @@ struct TwitchStreamPage: View {
         #endif
     }
 
+    private var isChatVisible: Bool {
+        shape != .bar && pane.state != .hidden
+    }
+
+    private func syncVisibilityAndBarMode() {
+        let visible = isChatVisible
+        store.setChatVisible(visible)
+        store.combinedChat.setChatVisible(visible)
+        host.setMinimizedBarMode(shape == .bar)
+    }
+
     /// Synchronizes `TwitchStore` and `PaneKeepAlive` for 1...4 streams without dropping surviving live channels.
     private func syncWatchSession() {
         if channels.count >= 2 {
@@ -312,12 +342,12 @@ struct TwitchStreamPage: View {
                         accent: Color(dualRGB: TwitchChannelAccent.secondaryDarkRGB),
                         accessibilityID: "twitch.dual.statusFocusSecondary"
                     )
-                    if host.isThermalThrottled {
-                        Image(systemName: "thermometer.medium")
+                    if host.isThermalThrottled || host.powerPolicy.isConserving {
+                        Image(systemName: host.powerPolicy.isConserving ? "battery.25" : "thermometer.medium")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(host.powerPolicy.isExtreme ? .orange : .yellow)
                             .padding(.trailing, 4)
-                            .accessibilityLabel(Copy.Twitch.thermalSteppedDown)
+                            .accessibilityLabel(host.powerPolicy.isConserving ? host.powerPolicy.tier.label : Copy.Twitch.thermalSteppedDown)
                     }
                 }
                 .padding(3)

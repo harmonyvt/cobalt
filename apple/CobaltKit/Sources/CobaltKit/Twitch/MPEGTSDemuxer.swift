@@ -104,6 +104,8 @@ public struct MPEGTSDemuxer: Sendable {
     // Twitch's MPEG-TS muxer does not align PES boundaries to H.264 Access Unit boundaries:
     // the tail of frame N routinely arrives at the start of PES packet N+1 before frame N+1's AUD.
     private var videoES = Data()
+    private var videoESHead = 0
+    private var videoESDirty = false
     private var videoESBaseOffset: Int64 = 0
     private var videoESWriteOffset: Int64 = 0
     private var videoStartCodeScanPos = 0
@@ -118,6 +120,8 @@ public struct MPEGTSDemuxer: Sendable {
 
     private var audioPES = Data()
     private var hasAudioPES = false
+    private var cachedASCKey: Int = -1
+    private var cachedASCData = Data()
 
     // Shared 90 kHz timeline state (keeps video and audio locked across wraps and discontinuities).
     private var wrapOffset: Int64 = 0
@@ -203,6 +207,10 @@ public struct MPEGTSDemuxer: Sendable {
                 buffer.removeSubrange(0..<offset)
             }
         }
+        if videoESDirty {
+            videoESDirty = false
+            drainVideoES(flushAll: false, into: &samples)
+        }
         return samples
     }
 
@@ -210,8 +218,9 @@ public struct MPEGTSDemuxer: Sendable {
     public mutating func flushSegment() -> [DemuxedSample] {
         var out: [DemuxedSample] = []
         if parsingVideoPESHeader {
-            tryFinishVideoPESHeader(into: &out)
+            tryFinishVideoPESHeader()
         }
+        videoESDirty = false
         drainVideoES(flushAll: true, into: &out)
         videoPESHeaderBuf.removeAll(keepingCapacity: true)
         parsingVideoPESHeader = false
@@ -260,12 +269,12 @@ public struct MPEGTSDemuxer: Sendable {
                 videoPESHeaderBuf.append(payloadPtr, count: payloadLen)
                 parsingVideoPESHeader = true
                 hasActiveVideoPES = false
-                tryFinishVideoPESHeader(into: &out)
+                tryFinishVideoPESHeader()
             } else if parsingVideoPESHeader {
                 videoPESHeaderBuf.append(payloadPtr, count: payloadLen)
-                tryFinishVideoPESHeader(into: &out)
+                tryFinishVideoPESHeader()
             } else if hasActiveVideoPES {
-                appendVideoESBytes(payloadPtr, count: payloadLen, into: &out)
+                appendVideoESBytes(payloadPtr, count: payloadLen)
             }
             return
         }
@@ -447,7 +456,7 @@ public struct MPEGTSDemuxer: Sendable {
 
     // MARK: - H.264 Annex-B -> AVCC (continuous Access Unit assembly across PES boundaries)
 
-    private mutating func tryFinishVideoPESHeader(into out: inout [DemuxedSample]) {
+    private mutating func tryFinishVideoPESHeader() {
         let count = videoPESHeaderBuf.count
         guard count >= 9 else { return }
 
@@ -487,79 +496,91 @@ public struct MPEGTSDemuxer: Sendable {
         if payloadOffset < count {
             headerBuf.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                appendVideoESBytes(base + payloadOffset, count: count - payloadOffset, into: &out)
+                appendVideoESBytes(base + payloadOffset, count: count - payloadOffset)
             }
         }
     }
 
-    private mutating func appendVideoESBytes(
-        _ ptr: UnsafePointer<UInt8>, count: Int, into out: inout [DemuxedSample]
-    ) {
+    private mutating func appendVideoESBytes(_ ptr: UnsafePointer<UInt8>, count: Int) {
         guard count > 0 else { return }
         videoES.append(ptr, count: count)
         videoESWriteOffset += Int64(count)
-        drainVideoES(flushAll: false, into: &out)
+        videoESDirty = true
     }
 
     private mutating func drainVideoES(flushAll: Bool, into out: inout [DemuxedSample]) {
         var es = Data()
         swap(&es, &videoES)
         let total = es.count
-        var i = videoStartCodeScanPos
+        var i = max(videoESHead, videoStartCodeScanPos)
 
-        es.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let limit = flushAll ? (total - 2) : (total - 3)
-            while i < limit {
-                if ptr[i] == 0x00 && ptr[i + 1] == 0x00 {
-                    if ptr[i + 2] == 0x01 {
-                        if let start = currentNALUStart {
-                            let globalOff = videoESBaseOffset + Int64(start)
-                            processVideoNALU(ptr: ptr, start: start, rawEnd: i, globalOffset: globalOff, into: &out)
+        if total > videoESHead {
+            es.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let limit = flushAll ? (total - 2) : (total - 3)
+                while i < limit {
+                    if ptr[i] == 0x00 && ptr[i + 1] == 0x00 {
+                        if ptr[i + 2] == 0x01 {
+                            if let start = currentNALUStart {
+                                let globalOff = videoESBaseOffset + Int64(start)
+                                processVideoNALU(ptr: ptr, start: start, rawEnd: i, globalOffset: globalOff, into: &out)
+                            }
+                            i += 3
+                            currentNALUStart = i
+                            continue
+                        } else if i + 3 < total && ptr[i + 2] == 0x00 && ptr[i + 3] == 0x01 {
+                            if let start = currentNALUStart {
+                                let globalOff = videoESBaseOffset + Int64(start)
+                                processVideoNALU(ptr: ptr, start: start, rawEnd: i, globalOffset: globalOff, into: &out)
+                            }
+                            i += 4
+                            currentNALUStart = i
+                            continue
                         }
-                        i += 3
-                        currentNALUStart = i
-                        continue
-                    } else if i + 3 < total && ptr[i + 2] == 0x00 && ptr[i + 3] == 0x01 {
-                        if let start = currentNALUStart {
-                            let globalOff = videoESBaseOffset + Int64(start)
-                            processVideoNALU(ptr: ptr, start: start, rawEnd: i, globalOffset: globalOff, into: &out)
-                        }
-                        i += 4
-                        currentNALUStart = i
-                        continue
                     }
+                    i += 1
                 }
-                i += 1
-            }
 
-            if flushAll, let start = currentNALUStart, start < total {
-                let globalOff = videoESBaseOffset + Int64(start)
-                processVideoNALU(ptr: ptr, start: start, rawEnd: total, globalOffset: globalOff, into: &out)
+                if flushAll, let start = currentNALUStart, start < total {
+                    let globalOff = videoESBaseOffset + Int64(start)
+                    processVideoNALU(ptr: ptr, start: start, rawEnd: total, globalOffset: globalOff, into: &out)
+                }
             }
         }
 
         if flushAll {
             emitCurrentVideoAU(into: &out)
             es.removeAll(keepingCapacity: true)
+            videoESHead = 0
             videoESBaseOffset = videoESWriteOffset
             videoStartCodeScanPos = 0
             currentNALUStart = nil
             pendingVideoTimestamps.removeAll(keepingCapacity: true)
         } else if let start = currentNALUStart {
-            if start > 0 {
-                es.removeSubrange(0..<start)
-                videoESBaseOffset += Int64(start)
-                videoStartCodeScanPos = max(0, i - start)
+            videoESHead = start
+            videoStartCodeScanPos = max(start, i)
+            if videoESHead >= 65_536 || (videoESHead > 0 && videoESHead * 2 >= es.count) {
+                es.removeSubrange(0..<videoESHead)
+                videoESBaseOffset += Int64(videoESHead)
+                videoStartCodeScanPos = max(0, videoStartCodeScanPos - videoESHead)
                 currentNALUStart = 0
-            } else {
-                videoStartCodeScanPos = max(0, i)
+                videoESHead = 0
             }
-        } else if i > 0 {
+        } else if i > videoESHead {
             let drop = min(i, es.count)
-            es.removeSubrange(0..<drop)
-            videoESBaseOffset += Int64(drop)
-            videoStartCodeScanPos = 0
+            videoESHead = drop
+            videoStartCodeScanPos = drop
+            if videoESHead >= es.count {
+                es.removeAll(keepingCapacity: true)
+                videoESBaseOffset += Int64(videoESHead)
+                videoESHead = 0
+                videoStartCodeScanPos = 0
+            } else if videoESHead >= 65_536 || videoESHead * 2 >= es.count {
+                es.removeSubrange(0..<videoESHead)
+                videoESBaseOffset += Int64(videoESHead)
+                videoStartCodeScanPos = max(0, videoStartCodeScanPos - videoESHead)
+                videoESHead = 0
+            }
         }
 
         swap(&es, &videoES)
@@ -623,7 +644,7 @@ public struct MPEGTSDemuxer: Sendable {
 
     private mutating func emitCurrentVideoAU(into out: inout [DemuxedSample]) {
         defer {
-            currentAUAVCC.removeAll(keepingCapacity: true)
+            currentAUAVCC = Data()
             currentAUIsKeyframe = false
             currentAUHasVCL = false
             currentAUPTS = nil
@@ -688,12 +709,13 @@ public struct MPEGTSDemuxer: Sendable {
 
     private mutating func emitAudioPES(_ pes: Data, into out: inout [DemuxedSample]) {
         guard let header = parsePESHeader(pes), header.payloadOffset < pes.count else { return }
-        let es = pes.subdata(in: header.payloadOffset..<pes.count)
+        var ascKey = cachedASCKey
+        var ascData = cachedASCData
 
-        es.withUnsafeBytes { raw in
+        pes.withUnsafeBytes { raw in
             guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let count = es.count
-            var pos = 0
+            let count = pes.count
+            var pos = header.payloadOffset
             var frameIndex: Int64 = 0
 
             while pos + 7 <= count {
@@ -715,10 +737,14 @@ public struct MPEGTSDemuxer: Sendable {
 
                 if srIdx < Self.sampleRates.count, channels > 0 {
                     let sampleRate = Self.sampleRates[srIdx]
-                    let asc = Data([
-                        UInt8((audioObjectType << 3) | (srIdx >> 1)),
-                        UInt8(((srIdx & 0x01) << 7) | (channels << 3)),
-                    ])
+                    let key = (audioObjectType << 8) | (srIdx << 4) | channels
+                    if key != ascKey {
+                        ascKey = key
+                        ascData = Data([
+                            UInt8((audioObjectType << 3) | (srIdx >> 1)),
+                            UInt8(((srIdx & 0x01) << 7) | (channels << 3)),
+                        ])
+                    }
                     let payloadLen = frameLength - headerSize
                     let aac = Data(bytes: b + pos + headerSize, count: payloadLen)
                     let ticksPerFrame = Int64((1024.0 * 90_000.0 / Double(sampleRate)).rounded())
@@ -729,12 +755,17 @@ public struct MPEGTSDemuxer: Sendable {
                         sampleRate: sampleRate,
                         channels: channels,
                         audioObjectType: audioObjectType,
-                        audioSpecificConfig: asc
+                        audioSpecificConfig: ascData
                     )))
                     frameIndex += 1
                 }
                 pos += frameLength
             }
+        }
+
+        if ascKey != cachedASCKey {
+            cachedASCKey = ascKey
+            cachedASCData = ascData
         }
     }
 }

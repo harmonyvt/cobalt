@@ -78,6 +78,7 @@ struct SettingsGroupPage: View {
                 // hidden posts and auto-hide rules (APP-API-CONTRACT 37.7)
                 HiddenSettingsSection(model: model).id(hasKey)
             case .live:
+                SettingsPowerSection(model: model)
                 SettingsLiveActivitySection(model: model)
                 UnkernelSettingsSection(model: model)
                 if model.unkernel.snapshot.isSupported || model.isPreview {
@@ -102,6 +103,35 @@ struct SettingsGroupPage: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .modifier(AccountPresentations(model: model, account: account, on: group == .account))
+    }
+}
+
+/// Settings › live & integrations: power & battery policy preference (`Auto (Follow iOS)`, `Standard`, `Low Power`, `Extreme Low Power`).
+private struct SettingsPowerSection: View {
+    let model: AppModel
+    @Environment(\.lifecycle) private var lifecycle
+
+    private var settings: CobaltKit.Settings { model.settings }
+
+    var body: some View {
+        Section {
+            Picker(selection: Binding(get: { settings.powerPreference }, set: { settings.powerPreference = $0 })) {
+                ForEach(PowerPreference.allCases, id: \.self) { pref in
+                    Text(Copy.Power.option(pref)).tag(pref)
+                }
+            } label: {
+                Label(Copy.Power.picker, systemImage: "battery.75percent")
+            }
+            if settings.powerPreference == .auto {
+                SettingsRows.row(Copy.Power.activeTier, "gauge.with.dots.needle.33percent") {
+                    SettingsRows.value(lifecycle.power.tier.label)
+                }
+            }
+        } header: {
+            SettingsRows.header(Copy.Power.section)
+        } footer: {
+            SettingsRows.footer(Copy.Power.footer(for: settings.powerPreference))
+        }
     }
 }
 

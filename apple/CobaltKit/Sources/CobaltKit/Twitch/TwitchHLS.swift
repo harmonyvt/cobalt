@@ -583,17 +583,25 @@ public actor TwitchStreamResolver {
         return try await requestToken(channel: clean, authToken: nil)
     }
 
-    /// Fetches and parses the Usher master playlist with `fast_bread=true` (Twitch low-latency HLS),
+    /// Fetches and parses the Usher master playlist (with `fast_bread=true` when `lowLatency` is true),
     /// returning both the signed master URL (useful for AirPlay `AVPlayer` handoff) and parsed variants.
-    public func fetchMasterStream(channel: String, token: TwitchPlaybackToken) async throws -> TwitchResolvedStream {
+    public func fetchMasterStream(
+        channel: String,
+        token: TwitchPlaybackToken,
+        lowLatency: Bool = true
+    ) async throws -> TwitchResolvedStream {
         let clean = Self.sanitize(channel)
         guard !clean.isEmpty else { throw TwitchHLSError.invalidChannel }
         var comps = URLComponents(string: "https://usher.ttvnw.net/api/channel/hls/\(clean).m3u8")!
         let nonce = Int.random(in: 100_000...9_999_999)
-        comps.queryItems = [
+        var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "allow_source", value: "true"),
             URLQueryItem(name: "allow_audio_only", value: "true"),
-            URLQueryItem(name: "fast_bread", value: "true"),
+        ]
+        if lowLatency {
+            queryItems.append(URLQueryItem(name: "fast_bread", value: "true"))
+        }
+        queryItems.append(contentsOf: [
             URLQueryItem(name: "p", value: "\(nonce)"),
             URLQueryItem(name: "platform", value: "web"),
             URLQueryItem(name: "player_backend", value: "mediaplayer"),
@@ -602,7 +610,8 @@ public actor TwitchStreamResolver {
             URLQueryItem(name: "sig", value: token.signature),
             URLQueryItem(name: "supported_codecs", value: "avc1"),
             URLQueryItem(name: "token", value: token.value),
-        ]
+        ])
+        comps.queryItems = queryItems
         guard let url = comps.url else { throw TwitchHLSError.invalidChannel }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("application/vnd.apple.mpegurl, */*", forHTTPHeaderField: "Accept")
@@ -616,9 +625,13 @@ public actor TwitchStreamResolver {
         return TwitchResolvedStream(masterURL: url, variants: variants)
     }
 
-    /// Fetches and parses the Usher master playlist with `fast_bread=true` (Twitch low-latency HLS).
-    public func fetchMasterPlaylist(channel: String, token: TwitchPlaybackToken) async throws -> [TwitchVariant] {
-        try await fetchMasterStream(channel: channel, token: token).variants
+    /// Fetches and parses the Usher master playlist (with `fast_bread=true` when `lowLatency` is true).
+    public func fetchMasterPlaylist(
+        channel: String,
+        token: TwitchPlaybackToken,
+        lowLatency: Bool = true
+    ) async throws -> [TwitchVariant] {
+        try await fetchMasterStream(channel: channel, token: token, lowLatency: lowLatency).variants
     }
 
     /// Fetches and parses a live variant media playlist.
@@ -638,7 +651,11 @@ public actor TwitchStreamResolver {
 
     /// Resolves `channel` (Twitch login, `kick:<slug>`, or `yt:<videoId|@handle|channel/UC...>`)
     /// to its HLS master playlist URL, parsed variants, and any required playback headers.
-    public func resolveStream(channel: String, authToken: String? = nil) async throws -> TwitchResolvedStream {
+    public func resolveStream(
+        channel: String,
+        authToken: String? = nil,
+        lowLatency: Bool = true
+    ) async throws -> TwitchResolvedStream {
         if let address = StreamAddress.parse(channel) {
             switch address.platform {
             case .kick:
@@ -647,16 +664,16 @@ public actor TwitchStreamResolver {
                 return try await YouTubeLiveResolver(fetch: fetch).resolveStream(address: address)
             case .twitch:
                 let token = try await fetchPlaybackToken(channel: address.identifier, authToken: authToken)
-                return try await fetchMasterStream(channel: address.identifier, token: token)
+                return try await fetchMasterStream(channel: address.identifier, token: token, lowLatency: lowLatency)
             }
         }
         let token = try await fetchPlaybackToken(channel: channel, authToken: authToken)
-        return try await fetchMasterStream(channel: channel, token: token)
+        return try await fetchMasterStream(channel: channel, token: token, lowLatency: lowLatency)
     }
 
     /// Resolves `channel` to HLS variants (Twitch Usher, Kick IVS, or YouTube Live).
-    public func resolve(channel: String, authToken: String? = nil) async throws -> [TwitchVariant] {
-        try await resolveStream(channel: channel, authToken: authToken).variants
+    public func resolve(channel: String, authToken: String? = nil, lowLatency: Bool = true) async throws -> [TwitchVariant] {
+        try await resolveStream(channel: channel, authToken: authToken, lowLatency: lowLatency).variants
     }
 
     /// Sanitizes a channel string: preserves canonical `kick:` and `yt:` addresses (including case-sensitive YouTube IDs),

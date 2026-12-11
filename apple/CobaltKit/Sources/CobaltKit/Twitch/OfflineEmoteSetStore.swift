@@ -144,8 +144,13 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
     public var syncingChannels: Set<String>
     public var progressByChannel: [String: EmoteSyncProgress]
     public var syncJobs: [EmoteSyncJob]
+    public var globalSetName: String?
     public var globalEmoteCount: Int
+    public var globalCachedEmoteCount: Int
+    public var globalAnimatedEmoteCount: Int
+    public var globalDiskBytes: Int64
     public var globalSyncedAt: Date?
+    public var isSyncingGlobal: Bool
     public var totalDiskBytes: Int64
 
     public static let empty = OfflineEmoteSetsSnapshot(
@@ -153,8 +158,13 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
         syncingChannels: [],
         progressByChannel: [:],
         syncJobs: [],
+        globalSetName: nil,
         globalEmoteCount: 0,
+        globalCachedEmoteCount: 0,
+        globalAnimatedEmoteCount: 0,
+        globalDiskBytes: 0,
         globalSyncedAt: nil,
+        isSyncingGlobal: false,
         totalDiskBytes: 0
     )
 
@@ -163,16 +173,26 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
         syncingChannels: Set<String> = [],
         progressByChannel: [String: EmoteSyncProgress] = [:],
         syncJobs: [EmoteSyncJob] = [],
+        globalSetName: String? = nil,
         globalEmoteCount: Int = 0,
+        globalCachedEmoteCount: Int = 0,
+        globalAnimatedEmoteCount: Int = 0,
+        globalDiskBytes: Int64 = 0,
         globalSyncedAt: Date? = nil,
+        isSyncingGlobal: Bool = false,
         totalDiskBytes: Int64 = 0
     ) {
         self.favorites = favorites
         self.syncingChannels = syncingChannels
         self.progressByChannel = progressByChannel
         self.syncJobs = syncJobs
+        self.globalSetName = globalSetName
         self.globalEmoteCount = globalEmoteCount
+        self.globalCachedEmoteCount = globalCachedEmoteCount
+        self.globalAnimatedEmoteCount = globalAnimatedEmoteCount
+        self.globalDiskBytes = globalDiskBytes
         self.globalSyncedAt = globalSyncedAt
+        self.isSyncingGlobal = isSyncingGlobal
         self.totalDiskBytes = totalDiskBytes
     }
 
@@ -194,7 +214,12 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
         progressByChannel[StreamAddress.canonicalKey(for: channel)]
     }
 
-    public var isAnySyncing: Bool { !syncingChannels.isEmpty }
+    public var isAnySyncing: Bool { !syncingChannels.isEmpty || isSyncingGlobal }
+
+    /// True when 7TV's global emote set has been synced and every known global emote file is pinned on disk.
+    public var isGlobalFullyCached: Bool {
+        globalSyncedAt != nil && (globalEmoteCount == 0 || globalCachedEmoteCount >= globalEmoteCount)
+    }
 }
 
 /// Codable representation of `ChatEmote` stored inside `OfflineEmoteSet` JSON files.
@@ -303,8 +328,26 @@ public actor OfflineEmoteSetEngine {
     private struct Manifest: Codable {
         var version: Int = 1
         var favorites: [FavoriteStream] = []
+        var globalSetName: String? = nil
         var globalEmoteCount: Int = 0
+        var globalCachedEmoteCount: Int = 0
+        var globalAnimatedEmoteCount: Int = 0
+        var globalDiskBytes: Int64 = 0
         var globalSyncedAt: Date? = nil
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            favorites = try c.decodeIfPresent([FavoriteStream].self, forKey: .favorites) ?? []
+            globalSetName = try c.decodeIfPresent(String.self, forKey: .globalSetName)
+            globalEmoteCount = try c.decodeIfPresent(Int.self, forKey: .globalEmoteCount) ?? 0
+            globalCachedEmoteCount = try c.decodeIfPresent(Int.self, forKey: .globalCachedEmoteCount) ?? 0
+            globalAnimatedEmoteCount = try c.decodeIfPresent(Int.self, forKey: .globalAnimatedEmoteCount) ?? 0
+            globalDiskBytes = try c.decodeIfPresent(Int64.self, forKey: .globalDiskBytes) ?? 0
+            globalSyncedAt = try c.decodeIfPresent(Date.self, forKey: .globalSyncedAt)
+        }
     }
 
     public nonisolated let snapshots: AsyncStream<OfflineEmoteSetsSnapshot>
@@ -322,12 +365,15 @@ public actor OfflineEmoteSetEngine {
     private var cachedSets: [String: OfflineEmoteSet] = [:]
     private var globalSet: OfflineEmoteSet?
     private var syncingChannels: Set<String> = []
+    private var isSyncingGlobal = false
+    private var globalSyncTask: Task<Void, Never>?
     private var progressByChannel: [String: EmoteSyncProgress] = [:]
     private var syncJobsByChannel: [String: EmoteSyncJob] = [:]
     private var syncTasks: [String: Task<Void, Never>] = [:]
     private var syncGeneration: [String: Int] = [:]
     private var totalDiskBytes: Int64 = 0
     private var lowPowerMode = false
+    private var powerPolicy: PowerPolicy
 
     public init(
         directory: URL? = nil,
@@ -350,6 +396,9 @@ public actor OfflineEmoteSetEngine {
         self.emoteCache = emoteCache
         self.session = session
         self.now = now
+        let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.currentPowerPolicy()
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = !initialPolicy.allowBackgroundEmoteSync
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -370,8 +419,13 @@ public actor OfflineEmoteSetEngine {
         return makeSnapshot()
     }
 
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        powerPolicy = policy
+        lowPowerMode = !policy.allowBackgroundEmoteSync
+    }
+
     public func setLowPowerMode(_ enabled: Bool) {
-        lowPowerMode = enabled
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
     }
 
     public func isFavorite(_ channel: String) async -> Bool {
@@ -491,10 +545,55 @@ public actor OfflineEmoteSetEngine {
         return set.emoteMap
     }
 
+    /// Loads the full persisted 7TV global emote set metadata + ordered records from memory or disk (no network).
+    public func cachedGlobalEmoteSet() async -> OfflineEmoteSet? {
+        MainThreadGuard.assertOffMain()
+        await ensureLoaded()
+        return loadGlobalSet()
+    }
+
+    /// Warms `EmoteCache`'s synchronous RAM layer with cached 7TV global animated emotes.
+    public func warmGlobalEmotesInMemory() async {
+        MainThreadGuard.assertOffMain()
+        guard powerPolicy.allowBackgroundEmoteSync else { return }
+        await ensureLoaded()
+        guard let global = loadGlobalSet() else { return }
+        let urls = global.emotes.filter(\.animated).map(\.url)
+        guard !urls.isEmpty else { return }
+        await emoteCache.warmMemory(urls)
+    }
+
+    /// Synchronizes 7TV's global emote set and pins all global emote image files locally (no favourite streams required).
+    @discardableResult
+    public func syncGlobalEmotes(force: Bool = true) async -> OfflineEmoteSetsSnapshot {
+        MainThreadGuard.assertOffMain()
+        await ensureLoaded()
+        if !force, !powerPolicy.allowBackgroundEmoteSync { return makeSnapshot() }
+        if let existing = globalSyncTask {
+            await existing.value
+            return makeSnapshot()
+        }
+        isSyncingGlobal = true
+        publish()
+        let task = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.syncGlobalSet(force: force)
+        }
+        globalSyncTask = task
+        await task.value
+        globalSyncTask = nil
+        isSyncingGlobal = false
+        totalDiskBytes = await emoteCache.prunePinned(keeping: allReferencedURLs())
+        publish()
+        return makeSnapshot()
+    }
+
     /// Warms `EmoteCache`'s synchronous RAM layer with a channel's cached animated emotes (plus global animated emotes)
     /// so `AnimatedEmotePicture` starts animating on the first tick with zero disk or actor latency.
+    /// Skipped when `powerPolicy.allowBackgroundEmoteSync` is false to avoid disk/RAM churn while conserving power.
     public func warmChannelEmotesInMemory(for rawChannel: String) async {
         MainThreadGuard.assertOffMain()
+        guard powerPolicy.allowBackgroundEmoteSync else { return }
         await ensureLoaded()
         let key = StreamAddress.canonicalKey(for: rawChannel)
         var urls: [URL] = []
@@ -521,7 +620,7 @@ public actor OfflineEmoteSetEngine {
         await ensureLoaded()
         let key = StreamAddress.canonicalKey(for: rawChannel)
         guard manifest.favorites.contains(where: { $0.channel == key }) else { return makeSnapshot() }
-        if !force, lowPowerMode { return makeSnapshot() }
+        if !force, !powerPolicy.allowBackgroundEmoteSync { return makeSnapshot() }
         if let existing = syncTasks[key] {
             await existing.value
             return makeSnapshot()
@@ -563,6 +662,7 @@ public actor OfflineEmoteSetEngine {
     }
 
     /// Synchronizes 7TV's global set and all stale favourite streams (or every favourite when `force` is `true`).
+    /// Syncs 7TV's global emote set even when no streams are favourited.
     @discardableResult
     public func syncAllFavorites(
         credentials: TwitchCredentials? = nil,
@@ -571,12 +671,13 @@ public actor OfflineEmoteSetEngine {
     ) async -> OfflineEmoteSetsSnapshot {
         MainThreadGuard.assertOffMain()
         await ensureLoaded()
-        guard !manifest.favorites.isEmpty else { return makeSnapshot() }
-        if !force, lowPowerMode { return makeSnapshot() }
+        if !force, !powerPolicy.allowBackgroundEmoteSync { return makeSnapshot() }
 
         let current = now()
         let globalStale = force
             || manifest.globalSyncedAt == nil
+            || manifest.globalEmoteCount == 0
+            || manifest.globalCachedEmoteCount < manifest.globalEmoteCount
             || current.timeIntervalSince(manifest.globalSyncedAt!) >= staleAfter
 
         let targets = manifest.favorites.filter { fav in
@@ -589,12 +690,15 @@ public actor OfflineEmoteSetEngine {
 
         for fav in targets {
             if Task.isCancelled { break }
-            if !force, lowPowerMode { break }
+            if !force, !powerPolicy.allowBackgroundEmoteSync { break }
             _ = await syncChannel(fav.channel, credentials: credentials, force: force)
         }
 
-        if globalStale, !Task.isCancelled, (force || !lowPowerMode) {
-            await syncGlobalSet()
+        if globalStale, !Task.isCancelled, (force || powerPolicy.allowBackgroundEmoteSync) {
+            isSyncingGlobal = true
+            publish()
+            await syncGlobalSet(force: force)
+            isSyncingGlobal = false
         }
 
         let keep = allReferencedURLs()
@@ -604,7 +708,7 @@ public actor OfflineEmoteSetEngine {
     }
 
     /// Persists live 7TV channel emotes (from initial chat load or live EventAPI `emote_set.update`) whenever the
-    /// channel is favourited, keeping both metadata and pinned image files immediately up to date.
+    /// channel is favourited, keeping metadata up to date and pinning emote files when `powerPolicy.allowBackgroundEmoteSync` allows.
     public func applyLiveChannelEmotes(
         channel rawChannel: String,
         platformUserID: String? = nil,
@@ -631,8 +735,17 @@ public actor OfflineEmoteSetEngine {
         saveSet(set, for: key)
 
         let orderedURLs = set.prioritizedURLs
-        let result = await emoteCache.pinBatch(orderedURLs, concurrency: 4)
-        let bytes = await emoteCache.pinnedDiskBytes(for: orderedURLs)
+        let shouldPin = powerPolicy.allowBackgroundEmoteSync
+        let cachedCount: Int
+        let bytes: Int64
+        if shouldPin {
+            let result = await emoteCache.pinBatch(orderedURLs, concurrency: 4)
+            cachedCount = result.cached
+            bytes = await emoteCache.pinnedDiskBytes(for: orderedURLs)
+        } else {
+            cachedCount = manifest.favorites[idx].cachedEmoteCount
+            bytes = manifest.favorites[idx].diskBytes
+        }
 
         if let currentIdx = manifest.favorites.firstIndex(where: { $0.channel == key }) {
             if let platformUserID, !platformUserID.isEmpty {
@@ -642,37 +755,52 @@ public actor OfflineEmoteSetEngine {
             if let emoteSetName { manifest.favorites[currentIdx].emoteSetName = emoteSetName }
             manifest.favorites[currentIdx].lastSyncedAt = set.syncedAt
             manifest.favorites[currentIdx].emoteCount = records.count
-            manifest.favorites[currentIdx].cachedEmoteCount = result.cached
+            manifest.favorites[currentIdx].cachedEmoteCount = cachedCount
             manifest.favorites[currentIdx].animatedEmoteCount = records.reduce(0) { $0 + ($1.animated ? 1 : 0) }
             manifest.favorites[currentIdx].diskBytes = bytes
             saveManifest()
         }
-        totalDiskBytes = await emoteCache.prunePinned(keeping: allReferencedURLs())
+        if shouldPin {
+            totalDiskBytes = await emoteCache.prunePinned(keeping: allReferencedURLs())
+        }
         publish()
     }
 
-    /// Persists live 7TV global emotes when favourites exist so global animated emotes stay warm offline too.
-    public func applyLiveGlobalEmotes(_ emotes: [String: ChatEmote]) async {
+    /// Persists live 7TV global emotes and pins their image files offline (no favourite streams required).
+    /// Skips background file pinning when `!force && !powerPolicy.allowBackgroundEmoteSync`.
+    public func applyLiveGlobalEmotes(_ emotes: [String: ChatEmote], setName: String? = nil, force: Bool = false) async {
         MainThreadGuard.assertOffMain()
         await ensureLoaded()
         guard !emotes.isEmpty else { return }
+        let resolvedName = setName.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+            ?? globalSet?.emoteSetName
+            ?? manifest.globalSetName
         let records = emotes.values
             .sorted { $0.lowercasedName < $1.lowercasedName }
             .map(CachedEmoteRecord.init(from:))
+        let animatedCount = records.reduce(0) { $0 + ($1.animated ? 1 : 0) }
         let set = OfflineEmoteSet(
             channel: "_global",
+            emoteSetName: resolvedName,
             syncedAt: now(),
             emotes: records
         )
         saveGlobalSet(set)
+        manifest.globalSetName = resolvedName
         manifest.globalEmoteCount = records.count
+        manifest.globalAnimatedEmoteCount = animatedCount
         manifest.globalSyncedAt = set.syncedAt
-        saveManifest()
 
-        if !manifest.favorites.isEmpty {
-            _ = await emoteCache.pinBatch(set.prioritizedURLs, concurrency: 4)
+        let orderedURLs = set.prioritizedURLs
+        if force || powerPolicy.allowBackgroundEmoteSync {
+            let result = await emoteCache.pinBatch(orderedURLs, concurrency: 4)
+            manifest.globalCachedEmoteCount = result.cached
+            manifest.globalDiskBytes = await emoteCache.pinnedDiskBytes(for: orderedURLs)
             totalDiskBytes = await emoteCache.totalPinnedDiskBytes()
+        } else {
+            manifest.globalDiskBytes = await emoteCache.pinnedDiskBytes(for: orderedURLs)
         }
+        saveManifest()
         publish()
     }
 
@@ -718,7 +846,7 @@ public actor OfflineEmoteSetEngine {
 
         // Ensure 7TV global set is cached alongside the first favourite sync.
         if manifest.globalSyncedAt == nil || (force && globalSet == nil) {
-            await syncGlobalSet()
+            await syncGlobalSet(force: force)
         }
 
         guard favorite.supportsSevenTv else {
@@ -828,7 +956,7 @@ public actor OfflineEmoteSetEngine {
         publish()
     }
 
-    private func syncGlobalSet() async {
+    private func syncGlobalSet(force: Bool = false) async {
         guard let data = await httpGet(SevenTvChatWire.globalURL),
               let wire = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.EmoteSet.self, from: data)
         else { return }
@@ -839,7 +967,7 @@ public actor OfflineEmoteSetEngine {
             }
         }
         guard !map.isEmpty else { return }
-        await applyLiveGlobalEmotes(map)
+        await applyLiveGlobalEmotes(map, setName: wire.name, force: force)
     }
 
     private func resolvePlatformIdentity(
@@ -946,13 +1074,23 @@ public actor OfflineEmoteSetEngine {
                let data = try? Data(contentsOf: globalSetFileURL()),
                let decoded = try? JSONDecoder().decode(OfflineEmoteSet.self, from: data) {
                 globalSet = decoded
+                if manifest.globalSetName == nil {
+                    manifest.globalSetName = decoded.emoteSetName
+                }
                 if manifest.globalEmoteCount == 0 {
                     manifest.globalEmoteCount = decoded.emotes.count
+                }
+                if manifest.globalAnimatedEmoteCount == 0 {
+                    manifest.globalAnimatedEmoteCount = decoded.emotes.reduce(0) { $0 + ($1.animated ? 1 : 0) }
                 }
                 if manifest.globalSyncedAt == nil {
                     manifest.globalSyncedAt = decoded.syncedAt
                 }
             }
+        }
+        if let global = globalSet, manifest.globalDiskBytes == 0, !global.emotes.isEmpty {
+            let urls = global.prioritizedURLs
+            manifest.globalDiskBytes = await emoteCache.pinnedDiskBytes(for: urls)
         }
         totalDiskBytes = await emoteCache.totalPinnedDiskBytes()
     }
@@ -1036,7 +1174,7 @@ public actor OfflineEmoteSetEngine {
                 for emote in set.emotes { keep.insert(emote.url) }
             }
         }
-        if !manifest.favorites.isEmpty, let global = loadGlobalSet() {
+        if let global = loadGlobalSet() {
             for emote in global.emotes { keep.insert(emote.url) }
         }
         return keep
@@ -1053,8 +1191,13 @@ public actor OfflineEmoteSetEngine {
             syncingChannels: syncingChannels,
             progressByChannel: progressByChannel,
             syncJobs: sortedJobs,
+            globalSetName: manifest.globalSetName,
             globalEmoteCount: manifest.globalEmoteCount,
+            globalCachedEmoteCount: manifest.globalCachedEmoteCount,
+            globalAnimatedEmoteCount: manifest.globalAnimatedEmoteCount,
+            globalDiskBytes: manifest.globalDiskBytes,
             globalSyncedAt: manifest.globalSyncedAt,
+            isSyncingGlobal: isSyncingGlobal,
             totalDiskBytes: totalDiskBytes
         )
     }

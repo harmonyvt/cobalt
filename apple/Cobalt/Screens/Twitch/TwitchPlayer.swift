@@ -249,6 +249,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         didSet {
             guard dualStageMode != oldValue else { return }
             syncDualPiPLayout()
+            applyQualityBudget()
             Breadcrumbs.add("twitch.stage.layout", [
                 "streams": .int(activeChannels.count),
                 "mode": .string(dualStageMode.rawValue),
@@ -317,10 +318,12 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     private(set) var secondaryHasPlaybackError = false
     private(set) var secondaryVariants: [TwitchVariant] = []
     private(set) var secondarySelectedVariantID: String?
-    /// True while streams have been stepped down under `AppLifecycle.snapshot.shouldThrottle` or Low Power Mode.
+    /// True while streams have been stepped down under `AppLifecycle.snapshot.shouldThrottle` or power conservation.
     private(set) var isThermalThrottled = false
     /// True while iOS Low Power Mode is active (`AppLifecycle.snapshot.isLowPowerMode`).
     private(set) var isLowPowerModeActive = false
+    /// Active resolved power policy propagated from `AppLifecycle.shared.snapshot.power`.
+    private(set) var powerPolicy: PowerPolicy
     private(set) var thermalThrottledSlot: TwitchDualSlot?
     /// True while the owner has manually overridden quality on at least one slot.
     private(set) var hasManualQualityOverrides = false
@@ -362,6 +365,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
     var isAudioOnly: Bool {
         activeMode == .lowLatency && !isAirPlayingVideo && selectedVariant?.isAudioOnly == true
+    }
+
+    var hasAudioOnlyVariant: Bool {
+        activeMode == .lowLatency && !isAirPlayingVideo && variants.contains(where: \.isAudioOnly)
     }
 
     var canTogglePiP: Bool {
@@ -444,6 +451,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     @ObservationIgnored private var preThrottleVariantID: String?
     @ObservationIgnored private var preBudgetVariantIDs: [TwitchStreamSlot: String] = [:]
     @ObservationIgnored private var preBackgroundVariantIDs: [TwitchStreamSlot: String] = [:]
+    @ObservationIgnored private var preBarVariantIDs: [TwitchStreamSlot: String] = [:]
+    @ObservationIgnored private var prePiPVariantIDs: [TwitchStreamSlot: String] = [:]
+    @ObservationIgnored private var extremeAudioOnlyPreVariants: [TwitchStreamSlot: String] = [:]
+    @ObservationIgnored private var extremeDecoderSuspendedSlots: Set<TwitchStreamSlot> = []
+    @ObservationIgnored private var preAudioOnlyVariantID: String?
+    @ObservationIgnored private var isMinimizedBarMode = false
+    @ObservationIgnored private var pipQualityCapHeight: Int? = nil
+    @ObservationIgnored private var isSampleTapAttached = false
     @ObservationIgnored private var budgetRestoreTask: Task<Void, Never>?
     @ObservationIgnored private var extraSlotDelays: [TwitchStreamSlot: Double] = [:]
     @ObservationIgnored private var lastThermalShouldThrottle = false
@@ -522,6 +537,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         let snap = AppLifecycle.shared.snapshot
         self.lastThermalShouldThrottle = snap.shouldThrottle
         self.isLowPowerModeActive = snap.isLowPowerMode
+        self.powerPolicy = snap.power
+        self.isThermalThrottled = snap.shouldThrottle || (snap.power.tier >= .balanced && snap.thermal != .nominal)
 
         let proxy = TwitchMessageProxy()
         self.proxy = proxy
@@ -532,8 +549,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         AppLifecycle.shared.register(self, order: .media)
         AppLifecycle.shared.register(purgeable: self)
         let recorder = clipRecorder
-        let lpm = snap.isLowPowerMode
-        Task { await recorder.setLowPowerMode(lpm) }
+        let initialPolicy = snap.power
+        Task { await recorder.setPowerPolicy(initialPolicy) }
     }
 
     private func configurePiPAndNowPlaying() {
@@ -551,6 +568,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             self.backgroundVideoOffTask?.cancel()
             self.backgroundVideoOffTask = nil
             self.restoreBackgroundAudioVariantsIfNeeded()
+            self.setPiPQualityCap(maxHeight: 480)
             AudioSessionCoordinator.shared.claim(Self.pipAudioClaimID, kind: .playback(allowsPiP: true))
             if self.activeChannels.count >= 3 {
                 // Spotlight PiP (iOS 3–4 streams): keep Spotlight video decoding, pause off-screen video outputs.
@@ -580,9 +598,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             self.isPiPStarting = false
             self.hasPiPClaim = false
             self.isPiPActive = false
+            self.setPiPQualityCap(maxHeight: nil)
             AudioSessionCoordinator.shared.release(Self.pipAudioClaimID)
             if self.activeChannels.count >= 3 {
-                self.setAllActiveVideoOutputs(enabled: true)
+                self.restoreForegroundVideoOutputs()
             }
             self.publishEnergyPlayback()
             Breadcrumbs.add("twitch.pip.failed")
@@ -592,6 +611,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             self.isPiPStarting = false
             self.isPiPActive = false
             self.hasPiPClaim = false
+            self.setPiPQualityCap(maxHeight: nil)
             AudioSessionCoordinator.shared.release(Self.pipAudioClaimID)
             Breadcrumbs.add("twitch.pip.stop", ["restored": .bool(restoredUI)])
             if !restoredUI {
@@ -603,7 +623,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             }
             self.publishEnergyPlayback()
             if restoredUI || !self.claims.isEmpty {
-                self.setAllActiveVideoOutputs(enabled: true)
+                self.restoreForegroundVideoOutputs()
                 for slot in TwitchStreamSlot.slots(forCount: self.activeChannels.count) {
                     self.notifyNativeViewReparented(for: slot)
                 }
@@ -628,6 +648,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         #if os(iOS)
         dualPiPController.onPossibleChange = { [weak self] possible in
             self?.isDualPiPPossible = possible
+        }
+        dualPiPController.onQualityCapChange = { [weak self] maxHeight in
+            self?.setPiPQualityCap(maxHeight: maxHeight)
         }
         dualPiPController.onViewsAdopted = { [weak self] in
             guard let self else { return }
@@ -786,6 +809,46 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
     }
 
+    /// Whether the rolling clip recorder should receive live demuxed media & chat samples.
+    /// Disabled when `powerPolicy.clipBufferSeconds == 0` (unless actively recording), in multi-stream
+    /// (clip UI hidden), or while backgrounded to save CPU and RAM.
+    private var shouldFeedClipRecorder: Bool {
+        guard activeMode == .lowLatency, channel != nil else { return false }
+        if clipCapture.isRecording { return true }
+        guard activeChannels.count <= 1 else { return false }
+        guard !isInBackground else { return false }
+        guard powerPolicy.clipBufferSeconds > 0 else { return false }
+        return true
+    }
+
+    private func syncClipRecorderTap() {
+        let want = shouldFeedClipRecorder
+        if let engine = nativeEngine {
+            if want {
+                if !isSampleTapAttached {
+                    isSampleTapAttached = true
+                    let recorder = clipRecorder
+                    Task {
+                        await engine.setSampleTap { samples in
+                            recorder.enqueueSamples(samples)
+                        }
+                    }
+                }
+            } else if isSampleTapAttached {
+                isSampleTapAttached = false
+                Task {
+                    await engine.setSampleTap(nil)
+                }
+            }
+        } else {
+            isSampleTapAttached = false
+        }
+        if want && attachedModel != nil && !observingChat {
+            observingChat = true
+            observeChatForClipRecorder()
+        }
+    }
+
     /// Attaches the shared `AppModel` so Lock Screen / Control Center Now Playing and clip/chat capture reflect live stream metadata.
     func attachModel(_ model: AppModel) {
         let changed = attachedModel !== model
@@ -796,14 +859,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             observingModel = true
             observeAttachedModel()
         }
-        if changed || !observingChat {
+        if (changed || !observingChat) && shouldFeedClipRecorder {
             observingChat = true
             observeChatForClipRecorder()
         }
     }
 
     private func observeChatForClipRecorder() {
-        guard let model = attachedModel else {
+        guard let model = attachedModel, shouldFeedClipRecorder else {
             observingChat = false
             return
         }
@@ -886,14 +949,28 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             } catch {
                 setClipCaptureError(Self.friendlyClipError(error))
             }
+            syncClipRecorderTap()
         } else {
+            // Ensure the sample tap and chat observer are attached before starting continuous recording even in Extreme mode.
+            if let engine = nativeEngine, !isSampleTapAttached {
+                isSampleTapAttached = true
+                let recorder = clipRecorder
+                await engine.setSampleTap { samples in
+                    recorder.enqueueSamples(samples)
+                }
+            }
             do {
                 try await clipRecorder.startRecording(
                     channel: ch,
                     destinationDir: model.twitchClips.directory
                 )
+                if attachedModel != nil && !observingChat {
+                    observingChat = true
+                    observeChatForClipRecorder()
+                }
             } catch {
                 setClipCaptureError(Self.friendlyClipError(error))
+                syncClipRecorderTap()
             }
         }
     }
@@ -1101,6 +1178,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
         let pip = activeCount > 0 && isPiPOwningViews
         let bgAudio = inBg && activeCount > 0 && !pip && keepsAliveInBackground
+        Analytics.setActiveStreams(activeCount)
         EnergySampler.shared.setPlayback(streams: activeCount, mode: mode, pip: pip, bgAudio: bgAudio)
     }
 
@@ -1233,6 +1311,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     var nativeView: TwitchNativeVideoView {
         if let madeNative { return madeNative }
         let view = TwitchNativeVideoView(frame: .zero)
+        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
         madeNative = view
         return view
     }
@@ -1241,6 +1320,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     var secondaryNativeView: TwitchNativeVideoView {
         if let madeSecondaryNative { return madeSecondaryNative }
         let view = TwitchNativeVideoView(frame: .zero)
+        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
         madeSecondaryNative = view
         return view
     }
@@ -1264,6 +1344,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let runtime = extraSlotRuntime(for: slot)
             if let existing = runtime.madeView { return existing }
             let view = TwitchNativeVideoView(frame: .zero)
+            view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
             runtime.madeView = view
             return view
         }
@@ -1337,15 +1418,6 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         case .a: return nativeEngine
         case .b: return secondaryNativeEngine
         case .c, .d: return extraSlots[slot]?.engine
-        }
-    }
-
-    private func setAllActiveVideoOutputs(enabled: Bool) {
-        let engines = TwitchStreamSlot.slots(forCount: activeChannels.count).compactMap { engine(for: $0) }
-        Task {
-            for eng in engines {
-                await eng.setVideoOutputEnabled(enabled)
-            }
         }
     }
 
@@ -1432,7 +1504,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             if isPiPActive { pipController.stop() }
             stopNative()
         } else {
-            stopEmbed()
+            // Destroy the sticky WKWebView process immediately when returning to native low-latency mode.
+            destroyWebView()
         }
         activeMode = mode
         reset()
@@ -1444,12 +1517,21 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
     func selectVariant(_ id: String) {
         guard activeMode == .lowLatency else { return }
+        let pickingAudioOnly = variants.first(where: { $0.id == id })?.isAudioOnly == true
+        if pickingAudioOnly, !isAudioOnly, let current = selectedVariantID {
+            preAudioOnlyVariantID = current
+        } else if !pickingAudioOnly {
+            preAudioOnlyVariantID = nil
+        }
         preferredQualityID = id
         UserDefaults.standard.set(id, forKey: Self.qualityKey)
         manualQualityOverrides.insert(.a)
         hasManualQualityOverrides = true
         preBudgetVariantIDs.removeValue(forKey: .a)
         preBackgroundVariantIDs.removeValue(forKey: .a)
+        preBarVariantIDs.removeValue(forKey: .a)
+        prePiPVariantIDs.removeValue(forKey: .a)
+        extremeAudioOnlyPreVariants.removeValue(forKey: .a)
         selectedVariantID = id
         if isAudioOnly && isPiPActive {
             pipController.stop()
@@ -1458,6 +1540,35 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         if isAirPlayingVideo { return }
         let engine = nativeEngine
         Task { await engine?.selectVariant(id: id) }
+    }
+
+    /// Quick Audio Only toggle for the player quality menu (restores previous video variant or auto budget on toggle off).
+    func toggleAudioOnly() {
+        guard activeMode == .lowLatency, !isAirPlayingVideo else { return }
+        if isAudioOnly {
+            let restoreTarget = preAudioOnlyVariantID
+            preAudioOnlyVariantID = nil
+            if let target = restoreTarget, variants.contains(where: { $0.id == target && !$0.isAudioOnly }) {
+                selectVariant(target)
+                return
+            }
+            manualQualityOverrides.remove(.a)
+            hasManualQualityOverrides = !manualQualityOverrides.isEmpty
+            if let autoVideo = TwitchQualityBudgetPolicy.preferredVariant(
+                from: variants,
+                streamCount: max(1, activeChannels.count),
+                isSpotlight: true,
+                powerTier: powerPolicy.tier,
+                dualStageMode: dualStageMode
+            ) {
+                selectedVariantID = autoVideo.id
+                let eng = nativeEngine
+                Task { await eng?.selectVariant(id: autoVideo.id) }
+            }
+            syncPiPAndNowPlaying()
+        } else if let audio = variants.first(where: \.isAudioOnly) {
+            selectVariant(audio.id)
+        }
     }
 
     func setMuted(_ muted: Bool) {
@@ -1531,6 +1642,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             PlayerPool.shared.releaseExternalDecoders(id: Self.poolReservationID)
         }
         MotionBudget.shared.setActiveStreamCount(streamCount)
+        MotionBudget.shader.setActiveStreamCount(streamCount)
     }
 
     func play(_ channel: String) {
@@ -1722,7 +1834,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
         allowAirPlayProbe = false
         if activeMode != .lowLatency {
-            stopEmbed()
+            destroyWebView()
             fellBackToEmbed = false
             activeMode = .lowLatency
         }
@@ -1763,6 +1875,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         #endif
 
         applyQualityBudget()
+        syncClipRecorderTap()
+        if isMinimizedBarMode {
+            applyMinimizedBarSlotGating()
+        }
         attachedModel?.twitch.updateCombinedChatFocus(focusedChannel)
         syncPiPAndNowPlaying()
         scheduleSurfaceHealthCheck(reason: "multi_start")
@@ -2010,7 +2126,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
         // Dual-stream always runs on the native low-latency engine pair.
         if activeMode != .lowLatency {
-            stopEmbed()
+            destroyWebView()
             fellBackToEmbed = false
             activeMode = .lowLatency
         }
@@ -2085,7 +2201,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
         #endif
 
-        applyThermalThrottling(shouldThrottle: AppLifecycle.shared.snapshot.shouldThrottle)
+        applyQualityBudget()
+        syncClipRecorderTap()
+        if isMinimizedBarMode {
+            applyMinimizedBarSlotGating()
+        }
         attachedModel?.twitch.updateCombinedChatFocus(focusedChannel)
         syncPiPAndNowPlaying()
         Breadcrumbs.add("twitch.dual.start", ["primary_kept": .bool(primaryAlreadyLive)])
@@ -2107,6 +2227,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
 
         clearThermalThrottling(restoreVariant: false)
+        extremeDecoderSuspendedSlots.removeAll()
+        extremeAudioOnlyPreVariants.removeAll()
         manualQualityOverrides.removeAll()
         hasManualQualityOverrides = false
         dualMixer.handleForegrounded()
@@ -2136,10 +2258,16 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             // Surviving stream stays live with zero flash; ramp audio back to full unmuted gain (unless user muted or suppressed).
             let engine = nativeEngine
             let targetGain: Float = isEffectivelyMuted ? 0.0 : 1.0
+            let videoOn = !isInBackground || isPiPOwningViews
             Task {
                 await engine?.setPaused(userPaused)
-                await engine?.setVideoOutputEnabled(true)
+                await engine?.setVideoOutputEnabled(videoOn)
                 await engine?.rampVolume(to: targetGain, duration: .seconds(0.16), curve: .equalPower, updateMuteOnEndpoints: true)
+            }
+            applyQualityBudget()
+            syncClipRecorderTap()
+            if isMinimizedBarMode {
+                applyMinimizedBarSlotGating()
             }
             syncPiPAndNowPlaying()
             Breadcrumbs.add("twitch.dual.demote", ["kept_live": .bool(true)])
@@ -2203,6 +2331,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         multiMixer.setSpotlight(slot, animated: true)
         attachedModel?.twitch.updateCombinedChatFocus(focusedChannel)
         applyQualityBudget()
+        if isMinimizedBarMode {
+            applyMinimizedBarSlotGating()
+        }
         syncPiPAndNowPlaying()
         Breadcrumbs.add("twitch.stage.spotlight", [
             "slot": .string(slot.letter),
@@ -2229,8 +2360,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         attachedModel?.twitch.updateCombinedChatFocus(focusedChannel)
         syncDualPiPLayout()
         syncNowPlaying()
-        if lastThermalShouldThrottle || isLowPowerModeActive {
-            applyQualityBudget()
+        applyQualityBudget()
+        if isMinimizedBarMode {
+            applyMinimizedBarSlotGating()
         }
         Breadcrumbs.add("twitch.stage.focus", ["slot": .string(slot.rawValue)])
         scheduleSurfaceHealthCheck(reason: "dual_focus")
@@ -2306,6 +2438,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             }()
             _ = await (p, s)
         }
+        if powerPolicy.singleVideoDecoderOnly && activeChannels.count > 1 {
+            applyExtremeSingleDecoderGate()
+        }
         syncNowPlaying()
     }
 
@@ -2341,6 +2476,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 }
             }
         }
+        if powerPolicy.singleVideoDecoderOnly && activeChannels.count > 1 {
+            applyExtremeSingleDecoderGate()
+        }
         syncNowPlaying()
     }
 
@@ -2370,6 +2508,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         hasManualQualityOverrides = true
         preBudgetVariantIDs.removeValue(forKey: slot)
         preBackgroundVariantIDs.removeValue(forKey: slot)
+        preBarVariantIDs.removeValue(forKey: slot)
+        prePiPVariantIDs.removeValue(forKey: slot)
+        extremeAudioOnlyPreVariants.removeValue(forKey: slot)
         switch slot {
         case .a:
             if activeChannels.count <= 1 {
@@ -2485,21 +2626,315 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
     }
 
-    /// Applies automatic quality budgeting across 1–4 streams for thermal pressure, Low Power Mode, and multi-stream
-    /// decoder limits while respecting per-slot manual overrides and using a 2 s hysteresis before stepping back up.
+    /// Minimized `.bar` presentation mode: disables display-sleep prevention, caps the visible thumbnail slot to
+    /// `audio_only` (in `.extreme`) or `≤ 360p30`, and turns off video decoding on hidden companion slots.
+    func setMinimizedBarMode(_ minimized: Bool) {
+        guard isMinimizedBarMode != minimized else { return }
+        isMinimizedBarMode = minimized
+        applyDisplaySleepPolicy()
+        if minimized {
+            applyMinimizedBarSlotGating()
+        } else {
+            restoreMinimizedBarVariantsAndVideo()
+        }
+    }
+
+    private func applyDisplaySleepPolicy() {
+        let preventSleep = !isMinimizedBarMode
+        madeNative?.displayLayer.preventsDisplaySleepDuringVideoPlayback = preventSleep
+        madeSecondaryNative?.displayLayer.preventsDisplaySleepDuringVideoPlayback = preventSleep
+        for slot in [TwitchStreamSlot.c, .d] {
+            extraSlots[slot]?.madeView?.displayLayer.preventsDisplaySleepDuringVideoPlayback = preventSleep
+        }
+    }
+
+    private var visibleBarSlot: TwitchStreamSlot {
+        if activeChannels.count >= 3 { return multiMixer.spotlightSlot }
+        if isDualStream { return dualMixer.focusedSlot.streamSlot }
+        return .a
+    }
+
+    private func applyMinimizedBarSlotGating() {
+        guard isMinimizedBarMode, activeMode == .lowLatency, !activeChannels.isEmpty,
+              !isPiPOwningViews, !isInBackground else { return }
+        let visible = visibleBarSlot
+        let activeSlots = TwitchStreamSlot.slots(forCount: activeChannels.count)
+
+        for slot in activeSlots {
+            guard let eng = engine(for: slot) else { continue }
+            if slot != visible {
+                // Hidden companion slot in mini-bar: disable video output so only the visible thumb decodes.
+                Task { await eng.setVideoOutputEnabled(false) }
+                continue
+            }
+            let allowVideo = !extremeDecoderSuspendedSlots.contains(slot)
+            Task { await eng.setVideoOutputEnabled(allowVideo) }
+
+            guard !manualQualityOverrides.contains(slot),
+                  preBackgroundVariantIDs[slot] == nil,
+                  pipQualityCapHeight == nil else { continue }
+            let st = slotState(for: slot)
+            guard !st.isOffline, !st.hasPlaybackError, !st.variants.isEmpty,
+                  st.selectedVariant?.isAudioOnly != true else { continue }
+
+            let target: TwitchVariant?
+            if powerPolicy.isExtreme, let audio = st.variants.first(where: \.isAudioOnly) {
+                target = audio
+            } else {
+                target = TwitchQualityBudgetPolicy.preferredVariant(
+                    from: st.variants,
+                    maxHeight: 360,
+                    preferLowerFrameRate: true
+                )
+            }
+            if let target, target.id != st.selectedVariantID {
+                if preBarVariantIDs[slot] == nil, let prev = st.selectedVariantID {
+                    preBarVariantIDs[slot] = prev
+                }
+                applyBudgetVariant(target.id, to: slot)
+            }
+        }
+    }
+
+    private func restoreMinimizedBarVariantsAndVideo() {
+        let saved = preBarVariantIDs
+        preBarVariantIDs.removeAll()
+        let count = activeChannels.count
+        if count >= 1 && activeMode == .lowLatency {
+            for (slot, previousID) in saved {
+                guard slot.rawValue < count,
+                      !manualQualityOverrides.contains(slot),
+                      preBackgroundVariantIDs[slot] == nil,
+                      pipQualityCapHeight == nil else { continue }
+                let st = slotState(for: slot)
+                guard !st.isOffline, !st.hasPlaybackError,
+                      st.variants.contains(where: { $0.id == previousID }),
+                      st.selectedVariantID != previousID else { continue }
+                applyBudgetVariant(previousID, to: slot)
+            }
+            restoreForegroundVideoOutputs()
+            applyQualityBudget(allowImmediateRestore: true)
+        }
+    }
+
+    /// Caps active PiP stream(s) to `maxHeight` (e.g. `480p30`) while Picture-in-Picture is active and restores on exit.
+    private func setPiPQualityCap(maxHeight: Int?) {
+        guard pipQualityCapHeight != maxHeight else { return }
+        pipQualityCapHeight = maxHeight
+        let count = activeChannels.count
+        guard count >= 1, activeMode == .lowLatency else {
+            prePiPVariantIDs.removeAll()
+            return
+        }
+
+        if let cap = maxHeight {
+            let pipSlots: [TwitchStreamSlot] = count >= 3
+                ? [multiMixer.spotlightSlot]
+                : TwitchStreamSlot.slots(forCount: count)
+            for slot in pipSlots {
+                guard !manualQualityOverrides.contains(slot),
+                      preBackgroundVariantIDs[slot] == nil else { continue }
+                let st = slotState(for: slot)
+                guard !st.isOffline, !st.hasPlaybackError, !st.variants.isEmpty,
+                      st.selectedVariant?.isAudioOnly != true else { continue }
+                guard let target = TwitchQualityBudgetPolicy.preferredVariant(
+                    from: st.variants,
+                    maxHeight: cap,
+                    preferLowerFrameRate: true
+                ), target.id != st.selectedVariantID else { continue }
+                // Only step down (or keep lower height) if current variant exceeds cap or 30fps.
+                let curH = st.selectedVariant?.height ?? Int.max
+                let curFPS = st.selectedVariant?.frameRate ?? 60
+                if curH > cap || curFPS > 35 {
+                    if prePiPVariantIDs[slot] == nil, let prev = st.selectedVariantID {
+                        prePiPVariantIDs[slot] = prev
+                    }
+                    applyBudgetVariant(target.id, to: slot)
+                }
+            }
+        } else {
+            let saved = prePiPVariantIDs
+            prePiPVariantIDs.removeAll()
+            for (slot, previousID) in saved {
+                guard slot.rawValue < count,
+                      !manualQualityOverrides.contains(slot),
+                      preBackgroundVariantIDs[slot] == nil else { continue }
+                let st = slotState(for: slot)
+                guard !st.isOffline, !st.hasPlaybackError,
+                      st.variants.contains(where: { $0.id == previousID }),
+                      st.selectedVariantID != previousID else { continue }
+                applyBudgetVariant(previousID, to: slot)
+            }
+            applyQualityBudget(allowImmediateRestore: true)
+        }
+    }
+
+    private func restoreForegroundVideoOutputs() {
+        guard activeMode == .lowLatency, !isInBackground, !isAirPlayingVideo else { return }
+        let count = activeChannels.count
+        guard count >= 1 else { return }
+        if isMinimizedBarMode {
+            applyMinimizedBarSlotGating()
+            return
+        }
+        let mixerSuspended: Set<TwitchStreamSlot> = count >= 3
+            ? multiMixer.suspendedSlots
+            : (dualMixer.suspendedSlot.map { [$0.streamSlot] } ?? [])
+        for slot in TwitchStreamSlot.slots(forCount: count) {
+            guard let eng = engine(for: slot) else { continue }
+            let isExtremeCompanionAudioOnly = powerPolicy.singleVideoDecoderOnly
+                && count > 1
+                && extremeAudioOnlyPreVariants[slot] != nil
+            let enabled = !mixerSuspended.contains(slot)
+                && !extremeDecoderSuspendedSlots.contains(slot)
+                && !isExtremeCompanionAudioOnly
+            Task { await eng.setVideoOutputEnabled(enabled) }
+        }
+    }
+
+    /// Enforces `PowerPolicy.singleVideoDecoderOnly` in Extreme Low Power when >1 stream is active:
+    /// keeps the spotlight slot decoding video (`480p30`) and switches companions to `audio_only` (when audible)
+    /// or paused + video-off (when muted), cleanly restoring when leaving `.extreme`.
+    private func applyExtremeSingleDecoderGate() {
+        let count = activeChannels.count
+        let shouldGate = powerPolicy.singleVideoDecoderOnly && count > 1 && activeMode == .lowLatency && !isInBackground
+
+        if !shouldGate {
+            if !extremeDecoderSuspendedSlots.isEmpty {
+                let toRestore = extremeDecoderSuspendedSlots
+                extremeDecoderSuspendedSlots.removeAll()
+                let mixerSuspended: Set<TwitchStreamSlot> = count >= 3
+                    ? multiMixer.suspendedSlots
+                    : (dualMixer.suspendedSlot.map { [$0.streamSlot] } ?? [])
+                for slot in toRestore where slot.rawValue < count && !mixerSuspended.contains(slot) {
+                    guard let eng = engine(for: slot) else { continue }
+                    let allowVideo = !isInBackground && (!isMinimizedBarMode || slot == visibleBarSlot)
+                    let paused = userPaused
+                    Task {
+                        await eng.setVideoOutputEnabled(allowVideo)
+                        await eng.setPaused(paused)
+                    }
+                }
+            }
+            if !extremeAudioOnlyPreVariants.isEmpty {
+                let saved = extremeAudioOnlyPreVariants
+                extremeAudioOnlyPreVariants.removeAll()
+                for (slot, prevID) in saved where slot.rawValue < count {
+                    guard let eng = engine(for: slot) else { continue }
+                    let allowVideo = !isInBackground && (!isMinimizedBarMode || slot == visibleBarSlot)
+                    Task { await eng.setVideoOutputEnabled(allowVideo) }
+                    if !manualQualityOverrides.contains(slot), preBackgroundVariantIDs[slot] == nil {
+                        let st = slotState(for: slot)
+                        if !st.isOffline, !st.hasPlaybackError,
+                           st.variants.contains(where: { $0.id == prevID }),
+                           st.selectedVariantID != prevID {
+                            applyBudgetVariant(prevID, to: slot)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        let spotlight: TwitchStreamSlot = count >= 3
+            ? multiMixer.spotlightSlot
+            : (dualMixer.focusedSlot == .primary ? .a : .b)
+
+        for slot in TwitchStreamSlot.slots(forCount: count) {
+            guard let eng = engine(for: slot) else { continue }
+            if slot == spotlight {
+                // Ensure spotlight decodes video and is active (unless user paused).
+                if extremeDecoderSuspendedSlots.remove(slot) != nil {
+                    let paused = userPaused
+                    Task {
+                        await eng.setVideoOutputEnabled(true)
+                        await eng.setPaused(paused)
+                    }
+                } else if extremeAudioOnlyPreVariants[slot] != nil {
+                    Task { await eng.setVideoOutputEnabled(true) }
+                }
+                if let prevID = extremeAudioOnlyPreVariants.removeValue(forKey: slot),
+                   !manualQualityOverrides.contains(slot) {
+                    let st = slotState(for: slot)
+                    if let budgeted = TwitchQualityBudgetPolicy.preferredVariant(
+                        from: st.variants,
+                        streamCount: count,
+                        isSpotlight: true,
+                        powerTier: powerPolicy.tier,
+                        dualStageMode: dualStageMode
+                    ) {
+                        if st.selectedVariantID != budgeted.id {
+                            applyBudgetVariant(budgeted.id, to: slot)
+                        }
+                    } else if st.variants.contains(where: { $0.id == prevID }), st.selectedVariantID != prevID {
+                        applyBudgetVariant(prevID, to: slot)
+                    }
+                }
+                continue
+            }
+
+            // Companion slot in Extreme mode: audio_only if audible, paused + video-off if muted.
+            let isAudible: Bool
+            if isEffectivelyMuted {
+                isAudible = false
+            } else if count == 2 {
+                isAudible = (slot == .a) ? !dualMixer.gains.primaryMuted : !dualMixer.gains.secondaryMuted
+            } else {
+                isAudible = multiMixer.gains.gain(for: slot) > 0.05
+            }
+
+            if isAudible {
+                if extremeDecoderSuspendedSlots.remove(slot) != nil {
+                    let paused = userPaused
+                    Task {
+                        await eng.setVideoOutputEnabled(false)
+                        await eng.setPaused(paused)
+                    }
+                } else {
+                    Task { await eng.setVideoOutputEnabled(false) }
+                }
+                let st = slotState(for: slot)
+                if !st.isOffline, !st.hasPlaybackError,
+                   let audioVariant = st.variants.first(where: \.isAudioOnly),
+                   st.selectedVariantID != audioVariant.id {
+                    if extremeAudioOnlyPreVariants[slot] == nil, let prev = st.selectedVariantID {
+                        extremeAudioOnlyPreVariants[slot] = prev
+                    }
+                    applyBudgetVariant(audioVariant.id, to: slot)
+                }
+            } else {
+                if extremeDecoderSuspendedSlots.insert(slot).inserted {
+                    Task {
+                        await eng.setVideoOutputEnabled(false)
+                        await eng.setPaused(true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies automatic `PowerTier`-aware quality budgeting across 1–4 streams (including 2-stream Focus+Inset
+    /// companion capping, thermal `.fair`/`.serious`/`.critical`, Low Power, and Extreme single-decoder gating)
+    /// while respecting per-slot manual overrides and using a 2 s hysteresis before stepping back up.
     private func applyQualityBudget(allowImmediateRestore: Bool = false) {
         let count = activeChannels.count
         guard count >= 1, activeMode == .lowLatency else {
             budgetRestoreTask?.cancel()
             budgetRestoreTask = nil
             preBudgetVariantIDs.removeAll()
+            applyExtremeSingleDecoderGate()
             if isThermalThrottled { isThermalThrottled = false }
             thermalThrottledSlot = nil
             return
         }
 
-        let conserve = lastThermalShouldThrottle || isLowPowerModeActive
-        let needsBudget = conserve || count >= 3
+        applyExtremeSingleDecoderGate()
+
+        let tier = powerPolicy.tier
+        let thermalActive = lastThermalShouldThrottle || (tier >= .balanced && AppLifecycle.shared.snapshot.thermal != .nominal)
+        let conserve = tier != .standard || thermalActive
+        let hasFocusInsetCompanionCap = (count == 2 && dualStageMode == .focusInset)
+        let needsBudget = conserve || count >= 3 || hasFocusInsetCompanionCap
         let spotlight: TwitchStreamSlot = count >= 3
             ? multiMixer.spotlightSlot
             : (count == 2 ? (dualMixer.focusedSlot == .primary ? .a : .b) : .a)
@@ -2507,25 +2942,46 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         if needsBudget {
             budgetRestoreTask?.cancel()
             budgetRestoreTask = nil
-            isThermalThrottled = conserve
-            thermalThrottledSlot = (conserve && count == 2) ? dualMixer.focusedSlot.other : nil
+            isThermalThrottled = thermalActive
+            thermalThrottledSlot = (thermalActive && count == 2) ? dualMixer.focusedSlot.other : nil
 
             for slot in TwitchStreamSlot.slots(forCount: count) {
                 guard !manualQualityOverrides.contains(slot) else { continue }
                 guard preBackgroundVariantIDs[slot] == nil else { continue }
+                guard preBarVariantIDs[slot] == nil else { continue }
+                guard prePiPVariantIDs[slot] == nil else { continue }
+                guard !extremeDecoderSuspendedSlots.contains(slot) else { continue }
+                guard extremeAudioOnlyPreVariants[slot] == nil else { continue }
                 let state = slotState(for: slot)
                 guard !state.isOffline, !state.hasPlaybackError, !state.variants.isEmpty else { continue }
                 guard state.selectedVariant?.isAudioOnly != true else { continue }
                 let isSpot = (slot == spotlight)
+
+                let slotCap = TwitchQualityBudgetPolicy.maxHeight(
+                    streamCount: count,
+                    isSpotlight: isSpot,
+                    powerTier: tier,
+                    dualStageMode: dualStageMode
+                )
+                if slotCap == nil {
+                    // Uncapped slot (e.g. hero in 2-stream .focusInset .standard): restore if previously stepped down.
+                    if let previousID = preBudgetVariantIDs.removeValue(forKey: slot),
+                       state.variants.contains(where: { $0.id == previousID }),
+                       state.selectedVariantID != previousID {
+                        applyBudgetVariant(previousID, to: slot)
+                    }
+                    continue
+                }
+
                 guard let target = TwitchQualityBudgetPolicy.preferredVariant(
                     from: state.variants,
                     streamCount: count,
                     isSpotlight: isSpot,
-                    isThermalThrottled: lastThermalShouldThrottle,
-                    isLowPowerMode: isLowPowerModeActive
+                    powerTier: tier,
+                    dualStageMode: dualStageMode
                 ), target.id != state.selectedVariantID else { continue }
 
-                if conserve, preBudgetVariantIDs[slot] == nil, let currentID = state.selectedVariantID {
+                if preBudgetVariantIDs[slot] == nil, let currentID = state.selectedVariantID {
                     preBudgetVariantIDs[slot] = currentID
                 }
                 applyBudgetVariant(target.id, to: slot)
@@ -2533,7 +2989,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             return
         }
 
-        // Neither thermal throttling nor Low Power Mode is active, and streamCount <= 2:
+        // Standard tier with uncapped layout (1 stream or 2-stream split 50/50):
         // restore any stepped-down variants after a short 2 s hysteresis to avoid thrashing on transient flips.
         isThermalThrottled = false
         thermalThrottledSlot = nil
@@ -2542,13 +2998,18 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
         let performRestore: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
-            guard !self.lastThermalShouldThrottle, !self.isLowPowerModeActive, self.activeChannels.count <= 2 else { return }
+            let stillUncapped = self.powerPolicy.tier == .standard
+                && !self.lastThermalShouldThrottle
+                && (self.activeChannels.count <= 1 || (self.activeChannels.count == 2 && self.dualStageMode == .split5050))
+            guard stillUncapped else { return }
             let saved = self.preBudgetVariantIDs
             self.preBudgetVariantIDs.removeAll()
             for (slot, previousID) in saved {
                 guard slot.rawValue < self.activeChannels.count,
                       !self.manualQualityOverrides.contains(slot),
-                      self.preBackgroundVariantIDs[slot] == nil else { continue }
+                      self.preBackgroundVariantIDs[slot] == nil,
+                      self.preBarVariantIDs[slot] == nil,
+                      self.prePiPVariantIDs[slot] == nil else { continue }
                 let state = self.slotState(for: slot)
                 guard !state.isOffline, !state.hasPlaybackError,
                       state.variants.contains(where: { $0.id == previousID }),
@@ -2576,7 +3037,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             "slot": .string(slot.letter),
             "variant": .string(variantID),
             "streams": .int(activeChannels.count),
-            "lpm": .bool(isLowPowerModeActive),
+            "tier": .string(powerPolicy.tier.telemetryName),
             "thermal": .bool(lastThermalShouldThrottle),
         ])
         switch slot {
@@ -2600,8 +3061,6 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     private func startupBudgetHint(for slot: TwitchStreamSlot) -> TwitchQualityBudgetHint? {
         let count = max(1, activeChannels.count)
         guard !manualQualityOverrides.contains(slot) else { return nil }
-        let conserve = lastThermalShouldThrottle || isLowPowerModeActive
-        guard conserve || count >= 3 else { return nil }
         let isSpot: Bool
         if count >= 3 {
             isSpot = (slot == multiMixer.spotlightSlot)
@@ -2611,30 +3070,34 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         } else {
             isSpot = true
         }
+        guard TwitchQualityBudgetPolicy.maxHeight(
+            streamCount: count,
+            isSpotlight: isSpot,
+            powerTier: powerPolicy.tier,
+            dualStageMode: dualStageMode
+        ) != nil else {
+            return nil
+        }
         return TwitchQualityBudgetHint(
             streamCount: count,
             isSpotlight: isSpot,
             isThermalThrottled: lastThermalShouldThrottle,
-            isLowPowerMode: isLowPowerModeActive
+            isLowPowerMode: isLowPowerModeActive,
+            powerTier: powerPolicy.tier,
+            dualStageMode: dualStageMode
         )
     }
 
-    /// Pushes Low Power Mode state to every active native stream engine and the rolling clip recorder.
-    private func syncPowerModeToEngines(_ enabled: Bool) {
+    /// Pushes the resolved `PowerPolicy` to every active native stream engine and the rolling clip recorder.
+    private func syncPowerPolicyToEngines(_ policy: PowerPolicy) {
         let engines = TwitchStreamSlot.slots(forCount: max(1, activeChannels.count)).compactMap { engine(for: $0) }
         let recorder = clipRecorder
         Task {
-            await recorder.setLowPowerMode(enabled)
+            await recorder.setPowerPolicy(policy)
             for eng in engines {
-                await eng.setLowPowerMode(enabled)
+                await eng.setPowerPolicy(policy)
             }
         }
-    }
-
-    /// Steps down stream quality under thermal pressure or Low Power Mode and restores once pressure clears.
-    private func applyThermalThrottling(shouldThrottle: Bool) {
-        lastThermalShouldThrottle = shouldThrottle
-        applyQualityBudget()
     }
 
     private func clearThermalThrottling(restoreVariant: Bool) {
@@ -2727,8 +3190,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let authToken = await self.twitchAuthToken()
             guard !Task.isCancelled, self.nativeSessionID == sessionID,
                   self.activeMode == .lowLatency, self.channel == channel else { return }
-            let videoEnabled = !self.isInBackground || self.isPiPActive || self.hasPiPClaim
-            let lpm = self.isLowPowerModeActive
+            let videoEnabled = (!self.isInBackground || self.isPiPActive || self.hasPiPClaim)
+                && (!self.isMinimizedBarMode || self.visibleBarSlot == .a)
+            let policy = self.powerPolicy
             let initialGain: Float = if self.isEffectivelyMuted {
                 0.0
             } else if self.activeChannels.count >= 3 {
@@ -2740,16 +3204,27 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             }
             let initialMuted = initialGain <= 0.0001
             let recorder = self.clipRecorder
+            let feedClip = self.shouldFeedClipRecorder
+            let manualOverride = self.manualQualityOverrides.contains(.a)
             await recorder.reset(for: channel)
-            await recorder.setLowPowerMode(lpm)
-            await engine.setSampleTap { samples in
-                recorder.enqueueSamples(samples)
+            await recorder.setPowerPolicy(policy)
+            self.isSampleTapAttached = feedClip
+            if feedClip {
+                await engine.setSampleTap { samples in
+                    recorder.enqueueSamples(samples)
+                }
+                if self.attachedModel != nil && !self.observingChat {
+                    self.observingChat = true
+                    self.observeChatForClipRecorder()
+                }
+            } else {
+                await engine.setSampleTap(nil)
             }
             await engine.setEventHandler { event in
                 continuation.yield(event)
             }
             await engine.attach(videoRenderer: rendererBox)
-            await engine.setLowPowerMode(lpm)
+            await engine.setPowerPolicy(policy)
             await engine.setVideoOutputEnabled(videoEnabled)
             await engine.setVolume(initialGain)
             await engine.setMuted(initialMuted)
@@ -2758,7 +3233,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 authToken: authToken,
                 preferredVariantID: preferredQuality,
                 slotTag: "A",
-                budgetHint: budgetHint
+                budgetHint: budgetHint,
+                manualQualityOverride: manualOverride
             )
         }
     }
@@ -2802,8 +3278,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let authToken = await self.twitchAuthToken()
             guard !Task.isCancelled, self.secondaryNativeSessionID == sessionID,
                   self.activeMode == .lowLatency, self.secondaryChannel == channel else { return }
-            let videoEnabled = !self.isInBackground || self.isPiPActive || self.hasPiPClaim
-            let lpm = self.isLowPowerModeActive
+            let videoEnabled = (!self.isInBackground || self.isPiPActive || self.hasPiPClaim)
+                && (!self.isMinimizedBarMode || self.visibleBarSlot == .b)
+            let policy = self.powerPolicy
+            let manualOverride = self.manualQualityOverrides.contains(.b)
             let initialGain: Float = if self.isEffectivelyMuted {
                 0.0
             } else if self.activeChannels.count >= 3 {
@@ -2816,7 +3294,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 continuation.yield(event)
             }
             await engine.attach(videoRenderer: rendererBox)
-            await engine.setLowPowerMode(lpm)
+            await engine.setPowerPolicy(policy)
             await engine.setVideoOutputEnabled(videoEnabled)
             await engine.setVolume(initialGain)
             await engine.setMuted(initialMuted)
@@ -2825,7 +3303,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 authToken: authToken,
                 preferredVariantID: preferredQuality,
                 slotTag: "B",
-                budgetHint: budgetHint
+                budgetHint: budgetHint,
+                manualQualityOverride: manualOverride
             )
         }
     }
@@ -2874,15 +3353,17 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let authToken = await self.twitchAuthToken()
             guard !Task.isCancelled, runtime.sessionID == sessionID,
                   self.activeMode == .lowLatency, runtime.channel == channel else { return }
-            let videoEnabled = !self.isInBackground || (self.isPiPActive && self.multiMixer.spotlightSlot == slot)
-            let lpm = self.isLowPowerModeActive
+            let videoEnabled = (!self.isInBackground || (self.isPiPActive && self.multiMixer.spotlightSlot == slot))
+                && (!self.isMinimizedBarMode || self.visibleBarSlot == slot)
+            let policy = self.powerPolicy
+            let manualOverride = self.manualQualityOverrides.contains(slot)
             let initialGain: Float = self.isEffectivelyMuted ? 0.0 : self.multiMixer.gains.gain(for: slot)
             let initialMuted = initialGain <= 0.0001
             await engine.setEventHandler { event in
                 continuation.yield(event)
             }
             await engine.attach(videoRenderer: rendererBox)
-            await engine.setLowPowerMode(lpm)
+            await engine.setPowerPolicy(policy)
             await engine.setVideoOutputEnabled(videoEnabled)
             await engine.setVolume(initialGain)
             await engine.setMuted(initialMuted)
@@ -2891,7 +3372,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 authToken: authToken,
                 preferredVariantID: nil,
                 slotTag: slot.letter,
-                budgetHint: budgetHint
+                budgetHint: budgetHint,
+                manualQualityOverride: manualOverride
             )
         }
     }
@@ -3005,13 +3487,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     /// Reads Twitch's `auth-token` cookie from WebKit's persistent store without instantiating a `WKWebView`.
-    /// Uses an in-memory cache for instant channel switches and bounds the WebKit XPC lookup so a stalled
-    /// `WKHTTPCookieStore` can never freeze native startup before `TwitchNativeEngine` starts its watchdog.
+    /// Cached for the session (invalidated on sign-in popup close) so channel switches never wake WebKit XPC.
     private func twitchAuthToken(timeout: Duration = .milliseconds(1200)) async -> String? {
         if hasCachedAuthToken {
-            let cached = cachedAuthToken
-            refreshCachedAuthToken()
-            return cached
+            return cachedAuthToken
         }
         return await withCheckedContinuation { continuation in
             final class ResumeGate: @unchecked Sendable {
@@ -3035,16 +3514,6 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                     gate.resumed = true
                     continuation.resume(returning: token)
                 }
-            }
-        }
-    }
-
-    private func refreshCachedAuthToken() {
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            let token = cookies.first(where: { $0.name == "auth-token" && $0.domain.contains("twitch.tv") })?.value
-            Task { @MainActor in
-                self?.cachedAuthToken = token
-                self?.hasCachedAuthToken = true
             }
         }
     }
@@ -3083,6 +3552,19 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         made?.loadHTMLString("<html><body style=\"background:#000\"></body></html>", baseURL: nil)
     }
 
+    /// Immediately destroys the sticky `WKWebView` (and its WebContent process) when switching to native playback or purging.
+    private func destroyWebView() {
+        pageLoaded = false
+        readyCheck?.cancel()
+        readyCheck = nil
+        guard let view = made else { return }
+        made = nil
+        view.stopLoading()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: TwitchEmbed.handler)
+        view.uiDelegate = nil
+        view.removeFromSuperview()
+    }
+
     /// Stops whichever engine(s) are active. Views nobody wants go after `releaseAfter`.
     func stop() {
         if isPiPActive {
@@ -3103,6 +3585,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         surfaceHealthTask = nil
         activeSurfaceIDBySlot.removeAll()
         clearThermalThrottling(restoreVariant: false)
+        extremeDecoderSuspendedSlots.removeAll()
+        extremeAudioOnlyPreVariants.removeAll()
+        preBarVariantIDs.removeAll()
+        prePiPVariantIDs.removeAll()
+        preBackgroundVariantIDs.removeAll()
+        preAudioOnlyVariantID = nil
+        pipQualityCapHeight = nil
+        isSampleTapAttached = false
         dualMixer.handleForegrounded()
         multiMixer.handleForegrounded()
         channel = nil
@@ -3156,7 +3646,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             }
             syncPiPAndNowPlaying()
             if activeChannels.count >= 3 {
-                let suspended = multiMixer.suspendedSlots
+                let suspended = multiMixer.suspendedSlots.union(extremeDecoderSuspendedSlots)
                 let activeEngines = TwitchStreamSlot.slots(forCount: activeChannels.count)
                     .filter { !suspended.contains($0) }
                     .compactMap { engine(for: $0) }
@@ -3169,11 +3659,12 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 let primaryEngine = nativeEngine
                 let secondaryEngine = isDualStream ? secondaryNativeEngine : nil
                 let suspendedSlot = dualMixer.suspendedSlot
+                let extremeSuspended = extremeDecoderSuspendedSlots
                 Task {
-                    if suspendedSlot != .primary {
+                    if suspendedSlot != .primary && !extremeSuspended.contains(.a) {
                         await primaryEngine?.setPaused(paused)
                     }
-                    if let secondaryEngine, suspendedSlot != .secondary {
+                    if let secondaryEngine, suspendedSlot != .secondary && !extremeSuspended.contains(.b) {
                         await secondaryEngine.setPaused(paused)
                     }
                 }
@@ -3531,16 +4022,28 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     // MARK: the app's state
 
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
+        let powerChanged = (powerPolicy != snapshot.power)
         let lpmChanged = (isLowPowerModeActive != snapshot.isLowPowerMode)
         let thermalChanged = (lastThermalShouldThrottle != snapshot.shouldThrottle)
         lastThermalShouldThrottle = snapshot.shouldThrottle
         if lpmChanged {
             isLowPowerModeActive = snapshot.isLowPowerMode
-            syncPowerModeToEngines(snapshot.isLowPowerMode)
             Breadcrumbs.add("twitch.power.lpm", ["on": .bool(snapshot.isLowPowerMode)])
         }
-        if lpmChanged || thermalChanged {
+        if powerChanged {
+            powerPolicy = snapshot.power
+            syncPowerPolicyToEngines(snapshot.power)
+            syncClipRecorderTap()
+            Breadcrumbs.add("twitch.power.tier", [
+                "tier": .string(snapshot.power.tier.telemetryName),
+                "pref": .string(snapshot.power.preference.rawValue),
+            ])
+        }
+        if powerChanged || lpmChanged || thermalChanged {
             applyQualityBudget()
+            if isMinimizedBarMode {
+                applyMinimizedBarSlotGating()
+            }
         }
         switch event {
         case .didEnterBackground, .hidden: suspend()
@@ -3570,6 +4073,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     /// are immediately suspended (`dualMixer`/`multiMixer.handleBackgrounded`).
     private func suspend() {
         isInBackground = true
+        syncClipRecorderTap()
         guard !suspended else { return }
         if keepsAliveInBackground {
             if activeChannels.count >= 3 {
@@ -3595,30 +4099,51 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                     guard let self, !Task.isCancelled, self.isInBackground,
                           !self.isPiPOwningViews, !TwitchTV.shared.onTV else { return }
                     let activeSlots = TwitchStreamSlot.slots(forCount: max(1, self.activeChannels.count))
-                    var audioOnlySwitches: [(TwitchStreamSlot, String, TwitchNativeEngine)] = []
+                    let mixerSuspended: Set<TwitchStreamSlot> = self.activeChannels.count >= 3
+                        ? self.multiMixer.suspendedSlots
+                        : (self.dualMixer.suspendedSlot.map { [$0.streamSlot] } ?? [])
+                    let skippedSlots = mixerSuspended.union(self.extremeDecoderSuspendedSlots)
+
+                    var backgroundSwitches: [(TwitchStreamSlot, String, TwitchNativeEngine)] = []
+                    var activeEngines: [TwitchNativeEngine] = []
                     for slot in activeSlots {
-                        guard let eng = self.engine(for: slot) else { continue }
+                        // Never touch companion slots suspended by dualMixer/multiMixer or Extreme single-decoder gate.
+                        guard !skippedSlots.contains(slot), let eng = self.engine(for: slot) else { continue }
+                        activeEngines.append(eng)
                         let st = self.slotState(for: slot)
-                        if let audioVariant = st.variants.first(where: \.isAudioOnly),
-                           st.selectedVariantID != audioVariant.id {
+                        let targetVariant: TwitchVariant?
+                        if let audioVariant = st.variants.first(where: \.isAudioOnly) {
+                            targetVariant = audioVariant
+                        } else {
+                            // Kick / YouTube / untranscoded Twitch without audio_only: step down to the lowest-bandwidth
+                            // variant while video output is disabled, and restore cleanly on foreground.
+                            targetVariant = st.variants
+                                .filter { !$0.isAudioOnly && $0.isNativeCompatible }
+                                .min { a, b in
+                                    let ah = a.height ?? Int.max
+                                    let bh = b.height ?? Int.max
+                                    if ah != bh { return ah < bh }
+                                    return a.bandwidth < b.bandwidth
+                                }
+                        }
+                        if let target = targetVariant, st.selectedVariantID != target.id {
                             if self.preBackgroundVariantIDs[slot] == nil, let prev = st.selectedVariantID {
                                 self.preBackgroundVariantIDs[slot] = prev
                             }
-                            audioOnlySwitches.append((slot, audioVariant.id, eng))
+                            backgroundSwitches.append((slot, target.id, eng))
                         }
                     }
-                    for (slot, audioID, _) in audioOnlySwitches {
-                        self.setSlotSelectedVariantID(audioID, for: slot)
+                    for (slot, targetID, _) in backgroundSwitches {
+                        self.setSlotSelectedVariantID(targetID, for: slot)
                     }
-                    let engines = activeSlots.compactMap { self.engine(for: $0) }
-                    for (_, audioID, eng) in audioOnlySwitches {
-                        await eng.selectVariant(id: audioID)
+                    for (_, targetID, eng) in backgroundSwitches {
+                        await eng.selectVariant(id: targetID)
                     }
-                    for eng in engines {
+                    for eng in activeEngines {
                         await eng.setVideoOutputEnabled(false)
                     }
-                    if !audioOnlySwitches.isEmpty {
-                        Breadcrumbs.add("twitch.background.audio_only", ["slots": .int(audioOnlySwitches.count)])
+                    if !backgroundSwitches.isEmpty {
+                        Breadcrumbs.add("twitch.background.audio_only", ["slots": .int(backgroundSwitches.count)])
                     }
                 }
             }
@@ -3647,8 +4172,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
     }
 
-    /// Restores any slots switched to `audio_only` during background audio back to their video variant
-    /// (respecting current Low Power Mode / thermal budget unless manually overridden).
+    /// Restores any slots switched to `audio_only` or lowest-bandwidth during background audio back to their
+    /// video variant (respecting current `PowerPolicy` budget unless manually overridden).
     private func restoreBackgroundAudioVariantsIfNeeded() {
         guard !preBackgroundVariantIDs.isEmpty else { return }
         let saved = preBackgroundVariantIDs
@@ -3657,7 +4182,6 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         let spotlight: TwitchStreamSlot = count >= 3
             ? multiMixer.spotlightSlot
             : (count == 2 ? (dualMixer.focusedSlot == .primary ? .a : .b) : .a)
-        let conserve = lastThermalShouldThrottle || isLowPowerModeActive
 
         for (slot, previousID) in saved {
             guard slot.rawValue < count, let eng = engine(for: slot) else { continue }
@@ -3665,15 +4189,21 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             guard !st.isOffline, !st.hasPlaybackError else { continue }
 
             var targetID = previousID
-            if !manualQualityOverrides.contains(slot) && (conserve || count >= 3),
+            if !manualQualityOverrides.contains(slot),
+               TwitchQualityBudgetPolicy.maxHeight(
+                streamCount: count,
+                isSpotlight: slot == spotlight,
+                powerTier: powerPolicy.tier,
+                dualStageMode: dualStageMode
+               ) != nil,
                let budgeted = TwitchQualityBudgetPolicy.preferredVariant(
                 from: st.variants,
                 streamCount: count,
                 isSpotlight: slot == spotlight,
-                isThermalThrottled: lastThermalShouldThrottle,
-                isLowPowerMode: isLowPowerModeActive
+                powerTier: powerPolicy.tier,
+                dualStageMode: dualStageMode
                ) {
-                if conserve && preBudgetVariantIDs[slot] == nil {
+                if preBudgetVariantIDs[slot] == nil {
                     preBudgetVariantIDs[slot] = previousID
                 }
                 targetID = budgeted.id
@@ -3700,29 +4230,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
         if activeMode == .lowLatency && channel != nil && !isAirPlayingVideo {
             restoreBackgroundAudioVariantsIfNeeded()
-            if activeChannels.count >= 3 {
-                let suspendedSlots = multiMixer.suspendedSlots
-                let enginesToEnable = TwitchStreamSlot.slots(forCount: activeChannels.count)
-                    .filter { !suspendedSlots.contains($0) }
-                    .compactMap { engine(for: $0) }
-                Task {
-                    for eng in enginesToEnable {
-                        await eng.setVideoOutputEnabled(true)
-                    }
-                }
-            } else {
-                let primary = nativeEngine
-                let secondary = secondaryNativeEngine
-                let allowSecondary = isDualStream && dualMixer.suspendedSlot != .secondary
-                Task {
-                    await primary?.setVideoOutputEnabled(true)
-                    if allowSecondary {
-                        await secondary?.setVideoOutputEnabled(true)
-                    }
-                }
-            }
+            applyExtremeSingleDecoderGate()
+            restoreForegroundVideoOutputs()
         }
 
+        syncClipRecorderTap()
         publishEnergyPlayback()
         guard suspended else { return }
         suspended = false
@@ -3751,6 +4263,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         if level == .memoryWarning {
             lastThermalShouldThrottle = true
             applyQualityBudget()
+            if !clipCapture.isRecording {
+                let recorder = clipRecorder
+                Task { await recorder.clearRollingBuffer() }
+            }
         }
         releaseResources()
     }
@@ -3781,14 +4297,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         #else
         dualFloatingPanel.close(restoredUI: false)
         #endif
-        if let view = made {
-            made = nil
-            pageLoaded = false
-            view.stopLoading()
-            view.configuration.userContentController.removeScriptMessageHandler(forName: TwitchEmbed.handler)
-            view.uiDelegate = nil
-            view.removeFromSuperview()
-        }
+        destroyWebView()
         if let native = madeNative {
             madeNative = nil
             native.removeFromSuperview()
@@ -3894,7 +4403,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let now = Date.now
             let since = behindSince ?? now
             behindSince = since
-            if autoCatchUp, !isCatchingUp,
+            if autoCatchUp,
+               powerPolicy.allowLiveEdgeCatchUp,
+               !isInBackground,
+               !isCatchingUp,
                now.timeIntervalSince(since) >= Self.autoAfterSeconds,
                now.timeIntervalSince(lastJump) >= Self.autoCooldown {
                 jumpToLive()
@@ -3936,8 +4448,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 hasLoggedVariants = true
                 Breadcrumbs.add("twitch.native.variants", ["count": .int(list.count)])
             }
-            if activeChannels.count >= 3 || isLowPowerModeActive || lastThermalShouldThrottle {
-                applyQualityBudget()
+            applyQualityBudget()
+            if isMinimizedBarMode {
+                applyMinimizedBarSlotGating()
             }
             syncPiPAndNowPlaying()
         case .playing:
@@ -4034,8 +4547,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         case .variants(let list, let selectedID):
             secondaryVariants = list
             secondarySelectedVariantID = selectedID
-            if activeChannels.count >= 3 || isLowPowerModeActive || lastThermalShouldThrottle {
-                applyQualityBudget()
+            applyQualityBudget()
+            if isMinimizedBarMode {
+                applyMinimizedBarSlotGating()
             }
             syncPiPAndNowPlaying()
         case .playing:
@@ -4115,8 +4629,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             state.variants = list
             state.selectedVariantID = selectedID
             if state != existing { extraSlotStates[slot] = state }
-            if activeChannels.count >= 3 || isLowPowerModeActive || lastThermalShouldThrottle {
-                applyQualityBudget()
+            applyQualityBudget()
+            if isMinimizedBarMode {
+                applyMinimizedBarSlotGating()
             }
             syncPiPAndNowPlaying()
         case .playing:
@@ -4676,6 +5191,23 @@ private struct TwitchNativeControlBar: View {
         !host.userPaused && (host.isPlaying || host.isLoading || host.isBuffering)
     }
 
+    private var powerStatusHeader: (label: String, icon: String, tint: Color)? {
+        switch host.powerPolicy.tier {
+        case .extreme:
+            let label = host.isAudioOnly ? Copy.Twitch.powerExtremeAudioOnly : Copy.Twitch.powerExtremeCap
+            return (label, "battery.25", .orange)
+        case .lowPower:
+            return (Copy.Twitch.powerLowPowerCap, "battery.25", .yellow)
+        case .balanced:
+            return (Copy.Twitch.powerThermalBalancedCap, "thermometer.medium", .yellow)
+        case .standard:
+            if host.isThermalThrottled {
+                return (Copy.Twitch.thermalSteppedDown, "thermometer.medium", .yellow)
+            }
+            return nil
+        }
+    }
+
     var body: some View {
         MediaGlassGroup(spacing: 8) {
             HStack(spacing: 4) {
@@ -4741,7 +5273,24 @@ private struct TwitchNativeControlBar: View {
                         .accessibilityHidden(true)
 
                     Menu {
-                        if host.isLowPowerModeActive {
+                        if host.hasAudioOnlyVariant {
+                            Button {
+                                host.toggleAudioOnly()
+                                onInteract()
+                            } label: {
+                                if host.isAudioOnly {
+                                    Label(Copy.Twitch.restoreVideo, systemImage: Symbol.Twitch.quality)
+                                } else {
+                                    Label(
+                                        host.powerPolicy.isExtreme ? Copy.Twitch.audioOnlyRecommended : Copy.Twitch.audioOnly,
+                                        systemImage: Symbol.Twitch.audioOnly
+                                    )
+                                }
+                            }
+                            Divider()
+                        }
+
+                        if let header = powerStatusHeader {
                             Section {
                                 ForEach(host.variants) { variant in
                                     Button {
@@ -4756,7 +5305,7 @@ private struct TwitchNativeControlBar: View {
                                     }
                                 }
                             } header: {
-                                Label("Low Power Mode · 720p cap", systemImage: "battery.25")
+                                Label(header.label, systemImage: header.icon)
                             }
                             if host.hasManualQualityOverrides {
                                 Divider()
@@ -4764,7 +5313,7 @@ private struct TwitchNativeControlBar: View {
                                     host.resetAutoQuality()
                                     onInteract()
                                 } label: {
-                                    Label("Restore Auto Cap", systemImage: "arrow.counterclockwise")
+                                    Label(Copy.Twitch.qualityResetAuto, systemImage: "arrow.counterclockwise")
                                 }
                             }
                         } else {
@@ -4783,10 +5332,10 @@ private struct TwitchNativeControlBar: View {
                         }
                     } label: {
                         HStack(spacing: 3) {
-                            if host.isLowPowerModeActive {
-                                Image(systemName: "battery.25")
+                            if let header = powerStatusHeader {
+                                Image(systemName: header.icon)
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.yellow)
+                                    .foregroundStyle(header.tint)
                             }
                             Text(host.selectedVariant?.shortLabel ?? Copy.Twitch.quality)
                                 .font(Font.cobalt(11.5, .semibold).monospacedDigit())

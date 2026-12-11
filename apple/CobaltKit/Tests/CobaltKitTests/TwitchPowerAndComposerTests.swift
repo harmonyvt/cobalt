@@ -74,6 +74,15 @@ struct TwitchPowerAndComposerTests {
         #expect(multiSpotNominal?.id == "chunked")
         let multiSpotLPM = TwitchQualityBudgetPolicy.preferredVariant(from: variants, streamCount: 3, isSpotlight: true, isThermalThrottled: false, isLowPowerMode: true)
         #expect(multiSpotLPM?.id == "720p30")
+
+        // Tier-aware budgets: Extreme caps single stream to 480p30 and companions to 360p30;
+        // Standard dual focusInset caps inset companion to 480p30.
+        let extremeSingle = TwitchQualityBudgetPolicy.preferredVariant(from: variants, streamCount: 1, isSpotlight: true, powerTier: .extreme)
+        #expect(extremeSingle?.id == "480p30")
+        let extremeCompanion = TwitchQualityBudgetPolicy.preferredVariant(from: variants, streamCount: 2, isSpotlight: false, powerTier: .extreme)
+        #expect(extremeCompanion?.id == "360p30")
+        let insetCompanion = TwitchQualityBudgetPolicy.preferredVariant(from: variants, streamCount: 2, isSpotlight: false, powerTier: .standard, dualStageMode: .focusInset)
+        #expect(insetCompanion?.id == "480p30")
     }
 
     // MARK: - MotionBudget Lifecycle Power Conservation

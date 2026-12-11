@@ -368,6 +368,25 @@ public final class Settings {
         set { withMutation(keyPath: \.haptics) { defaults.set(newValue, forKey: "haptics") } }
     }
 
+    // MARK: power & battery
+
+    nonisolated public static let powerPreferenceKey = "power.preference"
+
+    /// User-selected power preference (`auto`, `standard`, `lowPower`, `extreme`). Defaults to `.auto` (Follow iOS).
+    public var powerPreference: PowerPreference {
+        get {
+            access(keyPath: \.powerPreference)
+            return defaults.string(forKey: Settings.powerPreferenceKey)
+                .flatMap(PowerPreference.init(rawValue:)) ?? .auto
+        }
+        set {
+            withMutation(keyPath: \.powerPreference) {
+                defaults.set(newValue.rawValue, forKey: Settings.powerPreferenceKey)
+            }
+            AppLifecycle.shared.feed(.powerPreferenceChanged(newValue))
+        }
+    }
+
     /// The Mac menu bar icon. On by default. The Mac settings row is the only control; iOS never reads it.
     /// Closing the window leaves the app running while this is on (`MenuBarPresence`).
     ///

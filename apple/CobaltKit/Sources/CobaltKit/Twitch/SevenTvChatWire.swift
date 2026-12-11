@@ -75,11 +75,12 @@ enum SevenTvChatWire {
         var data: EmoteData?
 
         func emote(global: Bool) -> ChatEmote? {
-            guard let id = id ?? data?.id, let name, !name.isEmpty, let (url, aspect) = data?.host?.picture() else { return nil }
+            let resolvedName = (name?.isEmpty == false ? name : data?.name) ?? ""
+            guard let id = id ?? data?.id, !resolvedName.isEmpty, let (url, aspect) = data?.host?.picture() else { return nil }
             // the set entry's flag 1 or the emote's own flag 256 (1 << 8): zero-width
             let zero = ((flags ?? 0) & 1) != 0 || ((data?.flags ?? 0) & 256) != 0
             return ChatEmote(
-                id: id, name: name, url: url, animated: data?.animated ?? false, zeroWidth: zero, aspect: aspect,
+                id: id, name: resolvedName, url: url, animated: data?.animated ?? false, zeroWidth: zero, aspect: aspect,
                 source: global ? .sevenTvGlobal : .sevenTv)
         }
     }

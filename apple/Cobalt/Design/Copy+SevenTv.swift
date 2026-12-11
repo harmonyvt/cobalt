@@ -324,6 +324,24 @@ extension Copy {
 
         // the Mac's middle column
         static let more = "more"
+        static let globalEmotes = "7tv global"
+        static let globalSection = "global"
+        static let globalSubtitle = "works in every 7tv channel"
+        static let globalOfflineCached = "cached offline"
+        static let globalSyncing = "syncing…"
+        static let globalSync = "sync"
+        static let globalNotSynced = "tap sync to cache 7tv global emotes offline"
+        static let globalEmpty = "no global emotes cached yet"
+        static let globalFilterMiss = "no global emote by that name"
+        static func globalSummary(count: Int, animated: Int, bytes: Int64) -> String {
+            var parts: [String] = [count == 1 ? "1 emote" : "\(count) emotes"]
+            if animated > 0 { parts.append("\(animated) animated") }
+            if bytes > 0 { parts.append("\(Copy.Storage.size(bytes)) offline") }
+            return parts.joined(separator: " · ")
+        }
+        static func globalCardA11y(count: Int, cached: Bool) -> String {
+            cached ? "7tv global, \(count) emotes, cached offline" : "7tv global, \(count) emotes"
+        }
         static let searchSevenTv = "search 7tv"
         static let uploadFromLibrary = "upload from library"
         static let addEmotes = "add emotes"

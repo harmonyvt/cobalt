@@ -255,24 +255,16 @@ public struct SevenTvPaint: Sendable, Hashable {
         animation.isAnimated
     }
 
-    /// Default subtle GPU animation inferred from a paint's geometry when none is specified explicitly:
-    /// repeating gradients smoothly drift along their cycle; rich 3+ stop gradients get a refined metallic shimmer;
-    /// plain colours and simple 2-stop gradients stay static (zero clock overhead).
+    /// Default GPU shader animation when none is specified explicitly: static linear, radial, and image paints
+    /// stay static (`.none`) so they don't run continuous Metal `TimelineView` clocks and multi-tap shadow passes.
+    /// Paints only animate when the wire payload explicitly specifies an `animation` block.
     public static func defaultAnimation(
         kind: Kind,
         repeats: Bool,
         stops: [Stop],
         layers: [Layer] = []
     ) -> Animation {
-        let active: [Layer] = layers.isEmpty
-            ? [Layer(kind: kind, repeats: repeats, stops: stops)]
-            : layers
-        if active.contains(where: { ($0.kind == .linear || $0.kind == .radial) && $0.repeats && $0.stops.count >= 2 }) {
-            return Animation(mode: .drift, speed: 0.16, intensity: 0.85)
-        }
-        if active.contains(where: { ($0.kind == .linear || $0.kind == .radial) && $0.stops.count >= 3 }) {
-            return Animation(mode: .shimmer, speed: 0.22, intensity: 0.30)
-        }
+        _ = (kind, repeats, stops, layers)
         return .none
     }
 
@@ -515,6 +507,10 @@ public struct TwitchChatSnapshot: Sendable, Equatable {
     public var sevenTvBadges: [String: ChatBadge]
     /// Bumped when the emote list changes (the composer re-reads `emotes`).
     public var emotesVersion: Int
+    /// Monotonic revision incremented on every engine mutation so `@MainActor` consumers can skip deep equality diffs.
+    public var version: UInt64 = 0
+    /// Monotonic revision incremented only when `lines` changes (allows skipping O(N) line merges on cosmetic-only ticks).
+    public var linesVersion: UInt64 = 0
 
     public init(channel: String) {
         self.channel = channel
@@ -524,6 +520,8 @@ public struct TwitchChatSnapshot: Sendable, Equatable {
         self.paints = [:]
         self.sevenTvBadges = [:]
         self.emotesVersion = 0
+        self.version = 0
+        self.linesVersion = 0
     }
 
     public var canSend: Bool {
@@ -670,6 +668,8 @@ public struct TwitchUserEmote: Sendable, Hashable {
 // MARK: - splitting a message
 
 public enum ChatFragmenter {
+    private static let mentionTrimSet = CharacterSet(charactersIn: ",.!?:;")
+
     /// Splits `text` into fragments: Twitch emotes at their ranges first, then each other word looked up in `named`
     /// (7TV, channel over global), `@mentions` and links. Zero-width emotes are stacked onto the emote before them.
     public static func fragments(
@@ -677,8 +677,17 @@ public enum ChatFragmenter {
     ) -> [ChatFragment] {
         let scalars = Array(text.unicodeScalars)
         var out: [ChatFragment] = []
+        var textBuffer = ""
         var cursor = 0
+
+        func flushText() {
+            guard !textBuffer.isEmpty else { return }
+            out.append(.text(textBuffer))
+            textBuffer.removeAll(keepingCapacity: true)
+        }
+
         func push(_ emote: ChatEmote) {
+            flushText()
             if emote.zeroWidth, let last = out.last {
                 switch last {
                 case .emote(let base):
@@ -692,20 +701,31 @@ public enum ChatFragmenter {
             }
             out.append(.emote(emote))
         }
+
+        func isHTTPURLPrefix(_ word: String) -> Bool {
+            guard let first = word.first, first == "h" || first == "H", word.count > 7 else { return false }
+            return word.range(of: "https://", options: [.anchored, .caseInsensitive]) != nil
+                || word.range(of: "http://", options: [.anchored, .caseInsensitive]) != nil
+        }
+
         func append(word: String) {
             if let emote = named[word] {
                 push(emote)
             } else if word.hasPrefix("@"), word.count > 1 {
-                let name = word.dropFirst().trimmingCharacters(in: CharacterSet(charactersIn: ",.!?:;"))
+                flushText()
+                let name = word.dropFirst().trimmingCharacters(in: Self.mentionTrimSet)
                 out.append(.mention(name))
-            } else if word.lowercased().hasPrefix("http://") || word.lowercased().hasPrefix("https://"), let url = URL(string: word) {
+            } else if isHTTPURLPrefix(word), let url = URL(string: word) {
+                flushText()
                 out.append(.link(url))
-            } else if case .text(let prior)? = out.last {
-                out[out.count - 1] = .text(prior + " " + word)
             } else {
-                out.append(.text(word))
+                if !textBuffer.isEmpty {
+                    textBuffer.append(" ")
+                }
+                textBuffer.append(word)
             }
         }
+
         func words(_ from: Int, _ to: Int) {
             guard from < to else { return }
             var s = String.UnicodeScalarView()
@@ -714,6 +734,7 @@ public enum ChatFragmenter {
                 append(word: String(word))
             }
         }
+
         for r in ranges where r.start >= cursor && r.end < scalars.count {
             words(cursor, r.start)
             var s = String.UnicodeScalarView()
@@ -722,6 +743,7 @@ public enum ChatFragmenter {
             cursor = r.end + 1
         }
         words(cursor, scalars.count)
+        flushText()
         return out
     }
 

@@ -19,7 +19,7 @@ public actor EmoteCache {
             ? nil
             : AppGroup.directory("EmoteSets").appendingPathComponent("files", isDirectory: true)
         let cache = EmoteCache(pinnedDirectory: pinned)
-        Task { @MainActor in
+        Task { @MainActor [weak cache] in
             PurgeHook.register { [weak cache] _ in cache?.purgeMemory() }
         }
         return cache
@@ -312,9 +312,7 @@ public actor EmoteCache {
     /// The shared cache does nothing here under test, so a test of the client never reaches 7TV's CDN.
     public func prefetch(_ urls: [URL]) {
         if self === EmoteCache.shared, RunningTests.now { return }
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return }
-        let thermal = ProcessInfo.processInfo.thermalState
-        if thermal == .serious || thermal == .critical { return }
+        guard AppLifecycle.currentPowerPolicy().allowBackgroundEmoteSync else { return }
         for url in urls where !queued.contains(url) && queue.count < Self.queueMax {
             queued.insert(url)
             queue.append(url)
@@ -327,7 +325,7 @@ public actor EmoteCache {
 
     private func drain() async {
         while !queue.isEmpty {
-            if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            if !AppLifecycle.currentPowerPolicy().allowBackgroundEmoteSync {
                 queue.removeAll()
                 queued.removeAll()
                 break

@@ -36,7 +36,16 @@ public struct TwitchUserEmoteBundle: Sendable, Equatable {
 ///
 /// Uses single-flight deduplication so two engines starting simultaneously share a single network fetch.
 public actor TwitchChatAssetCache {
-    public static let shared = TwitchChatAssetCache()
+    public static let shared: TwitchChatAssetCache = {
+        let cache = TwitchChatAssetCache()
+        Task { @MainActor [weak cache] in
+            PurgeHook.register { [weak cache] level in
+                guard let cache else { return }
+                Task { await cache.purge(level) }
+            }
+        }
+        return cache
+    }()
 
     private struct Timed<Value: Sendable>: Sendable {
         var value: Value

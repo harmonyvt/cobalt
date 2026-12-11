@@ -46,6 +46,12 @@ public final class TwitchStore {
     /// Multi-stream combined chat coordinator (manages up to 4 chat sockets, accents, filters, and foolproof composer locking).
     public let combinedChat: TwitchCombinedChatModel
     public private(set) var chat: TwitchChatSnapshot?
+    /// Separated single-stream chat capabilities/status so readers of `store.canSend` or headers do NOT observe `store.chat`.
+    public private(set) var chatCanSend: Bool = false
+    public private(set) var chatStatus: TwitchChatStatus = .idle
+    public private(set) var chatRoom: TwitchRoomState = TwitchRoomState()
+    /// True when the user explicitly paused live chat (suspends active single/combined chat sockets).
+    public private(set) var isChatPaused: Bool = false
     public private(set) var emotes = TwitchEmoteList()
     /// Favourited streams and their offline synced 7TV emote sets (durable local cache).
     public private(set) var offlineEmotes: OfflineEmoteSetsSnapshot = .empty
@@ -61,7 +67,8 @@ public final class TwitchStore {
     public var favorites: [FavoriteStream] { offlineEmotes.favorites }
 
     /// Chat can send: signed in with the chat scopes and joined on a platform that supports sending.
-    public var canSend: Bool { isDualStream ? combinedChat.canSendAny : (chat?.canSend == true) }
+    /// Reads `chatCanSend` / `combinedChat.canSendAny` so callers do NOT observe `store.chat` line updates.
+    public var canSend: Bool { isDualStream ? combinedChat.canSendAny : chatCanSend }
     /// Signed in, but the studio's connection predates the chat scopes: connect twitch again in studio.
     public var needsChatScopes: Bool { session?.connected == true && session?.reconnect != true && session?.canChat != true }
     public var needsReconnect: Bool { session?.reconnect == true }
@@ -78,13 +85,22 @@ public final class TwitchStore {
     @ObservationIgnored private var listen: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var emotesVersion = -1
+    @ObservationIgnored private var chatVersion: UInt64 = 0
     @ObservationIgnored private var lowPowerMode = false
+    @ObservationIgnored private var powerPolicy: PowerPolicy
+    @ObservationIgnored private var chatVisible = true
+    @ObservationIgnored private var isForeground = true
+    @ObservationIgnored private var isClipRecordingChat = false
+    @ObservationIgnored private var followingFetchedAt: Date?
+    @ObservationIgnored private var followingTask: Task<Void, Never>?
+    @ObservationIgnored private var lastFavoriteSyncAt: Date?
     /// When `GET /stage/twitch/session` was last asked, so a session that cannot chat yet is asked again (after a
     /// reconnect in studio) without asking on every appearance.
     @ObservationIgnored var sessionFetchedAt: Date?  // internal: tests age it past `recheckAfter`
     /// The open channel's chat signed in with chat scopes (false: read-only or anonymous).
     @ObservationIgnored private var engineCanChat = false
     static let recheckAfter: TimeInterval = 15
+    static let followingCooldown: TimeInterval = 20
 
     static let recentsKey = "twitchRecentChannels"
     static let recentsMax = 8
@@ -95,15 +111,25 @@ public final class TwitchStore {
         self.offlineEmotesEngine = emotesEngine
         self.combinedChat = TwitchCombinedChatModel(offlineEmotes: emotesEngine)
         self.recents = context.settings.defaults.stringArray(forKey: Self.recentsKey) ?? []
-        let conserve = AppLifecycle.shared.snapshot.shouldConservePower
-        self.lowPowerMode = conserve
-        self.combinedChat.setLowPowerMode(conserve)
+        let initialSnap = AppLifecycle.shared.snapshot
+        let initialPolicy = initialSnap.power
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = initialPolicy.isConserving
+        self.isForeground = initialSnap.phase != .background
+        self.combinedChat.setPowerPolicy(initialPolicy)
+        self.combinedChat.setForeground(self.isForeground)
         AppLifecycle.shared.register(self, order: .media)
+        let isLiveEnv = !context.isPreview && !RunningTests.now
         self.offlineEmotesListen = Task { [weak self] in
-            await emotesEngine.setLowPowerMode(conserve)
+            await emotesEngine.setPowerPolicy(initialPolicy)
             let initial = await emotesEngine.boot()
             if let self, initial != self.offlineEmotes {
                 self.offlineEmotes = initial
+            }
+            if isLiveEnv, initial.globalSyncedAt == nil, initialPolicy.allowBackgroundEmoteSync {
+                Task(priority: .utility) {
+                    _ = await emotesEngine.syncGlobalEmotes(force: false)
+                }
             }
             for await snap in emotesEngine.snapshots {
                 guard let self else { return }
@@ -114,15 +140,55 @@ public final class TwitchStore {
         }
     }
 
+    private var shouldSuspendChat: Bool {
+        !isClipRecordingChat && (!isForeground || !chatVisible || isChatPaused)
+    }
+
+    /// Propagates the resolved `PowerPolicy` to single/combined chat engines and `OfflineEmoteSetEngine`.
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+        combinedChat.setPowerPolicy(policy)
+        let emotesEngine = offlineEmotesEngine
+        Task { await emotesEngine.setPowerPolicy(policy) }
+        if let active = engine {
+            Task { await active.setPowerPolicy(policy) }
+        }
+    }
+
     /// Propagates power-conservation / Low Power Mode to active single or combined chat engines.
     public func setLowPowerMode(_ enabled: Bool) {
-        guard lowPowerMode != enabled else { return }
-        lowPowerMode = enabled
-        combinedChat.setLowPowerMode(enabled)
-        let emotesEngine = offlineEmotesEngine
-        Task { await emotesEngine.setLowPowerMode(enabled) }
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
+    }
+
+    /// Pauses or resumes live chat sockets at the user's request.
+    public func setChatPaused(_ paused: Bool) {
+        guard isChatPaused != paused else { return }
+        isChatPaused = paused
+        combinedChat.setChatPaused(paused)
+        syncChatSuspension()
+    }
+
+    /// Updates whether the chat pane is visible on screen (hidden in `.bar` mode suspends sockets).
+    public func setChatVisible(_ visible: Bool) {
+        guard chatVisible != visible else { return }
+        chatVisible = visible
+        combinedChat.setChatVisible(visible)
+        syncChatSuspension()
+    }
+
+    /// Optional guard keeping chat unsuspended when a clip recording explicitly captures live chat.
+    public func setClipRecordingChat(_ recording: Bool) {
+        guard isClipRecordingChat != recording else { return }
+        isClipRecordingChat = recording
+        syncChatSuspension()
+    }
+
+    private func syncChatSuspension() {
+        let suspended = shouldSuspendChat
         if let active = engine {
-            Task { await active.setLowPowerMode(enabled) }
+            Task { await active.setSuspended(suspended) }
         }
     }
 
@@ -155,7 +221,20 @@ public final class TwitchStore {
         }
     }
 
-    /// Refreshes one favourite stream's offline 7TV emote set (or every favourite when `channel` is `nil`).
+    /// Refreshes 7TV's global emote set and caches every global emote file offline (no favourite streams required).
+    public func syncGlobalEmotes(force: Bool = true) {
+        let emotesEngine = offlineEmotesEngine
+        Task {
+            _ = await emotesEngine.syncGlobalEmotes(force: force)
+        }
+    }
+
+    /// Reads the cached offline 7TV global emote set (name, timestamp, ordered records) off the main thread.
+    public func cachedGlobalEmoteSet() async -> OfflineEmoteSet? {
+        await offlineEmotesEngine.cachedGlobalEmoteSet()
+    }
+
+    /// Refreshes one favourite stream's offline 7TV emote set (or every favourite + 7TV global when `channel` is `nil`).
     public func syncFavoriteEmotes(channel rawChannel: String? = nil, force: Bool = true) {
         let emotesEngine = offlineEmotesEngine
         let creds = session?.credentials
@@ -197,8 +276,14 @@ public final class TwitchStore {
     /// asks the server even when the last answer is recent (pull to refresh).
     public func load(force: Bool = false) async {
         await refreshSessionIfNeeded(force: force)
-        await loadFollowing()
+        await loadFollowing(force: force)
         rejoinIfChatGained()
+        let now = ctx.clock.now()
+        let shouldSyncFavorites = force
+            || lastFavoriteSyncAt == nil
+            || now.timeIntervalSince(lastFavoriteSyncAt!) >= Self.followingCooldown
+        guard shouldSyncFavorites else { return }
+        lastFavoriteSyncAt = now
         let emotesEngine = offlineEmotesEngine
         let creds = session?.credentials
         let liveFavorites = following.filter { offlineEmotes.isFavorite($0.login) }
@@ -214,16 +299,32 @@ public final class TwitchStore {
         }
     }
 
-    public func loadFollowing() async {
+    public func loadFollowing(force: Bool = false) async {
         guard let creds = session?.credentials else {
             followingLoaded = true
             return
         }
+        if let existing = followingTask {
+            await existing.value
+            return
+        }
+        let now = ctx.clock.now()
+        if !force, let at = followingFetchedAt, now.timeIntervalSince(at) < Self.followingCooldown {
+            return
+        }
         let gen = generation
-        let live = await TwitchDirectory(credentials: creds).followedLive()
-        guard gen == generation else { return }
-        if live != following { following = live }
-        followingLoaded = true
+        let task = Task { [weak self] in
+            let live = await TwitchDirectory(credentials: creds).followedLive()
+            guard let self, gen == self.generation else { return }
+            if live != self.following { self.following = live }
+            self.followingLoaded = true
+            self.followingFetchedAt = self.ctx.clock.now()
+        }
+        followingTask = task
+        await task.value
+        if followingTask == task {
+            followingTask = nil
+        }
     }
 
     private func refreshSessionIfNeeded(force: Bool = false) async {
@@ -279,23 +380,36 @@ public final class TwitchStore {
         if let preservedStream { streamInfos[login] = preservedStream }
         remember(login)
         let gen = generation
-        let lpm = lowPowerMode
-        Task {
+        let policy = powerPolicy
+        let suspended = shouldSuspendChat
+        Task { [weak self] in
+            guard let self else { return }
             if platform == .twitch {
-                await refreshSessionIfNeeded()
-                guard gen == generation, activeChannels == [login] else { return }
+                await self.refreshSessionIfNeeded()
+                guard gen == self.generation, self.activeChannels == [login] else { return }
             }
-            let creds = platform == .twitch ? session?.credentials : nil
+            let creds = platform == .twitch ? self.session?.credentials : nil
             let engine = LiveChatEngineFactory.make(
                 channel: login,
                 credentials: creds,
-                offlineEmotes: offlineEmotesEngine)
+                offlineEmotes: self.offlineEmotesEngine)
             self.engine = engine
-            engineCanChat = creds?.canChat == true
-            listen = Task { [weak self] in
+            self.engineCanChat = creds?.canChat == true
+            self.chatVersion = 0
+            self.listen = Task { [weak self] in
                 for await snap in engine.snapshots {
                     guard let self, gen == self.generation else { return }
-                    if snap != self.chat { self.chat = snap }
+                    if snap.version != 0 {
+                        if snap.version != self.chatVersion {
+                            self.chatVersion = snap.version
+                            self.chat = snap
+                        }
+                    } else if snap != self.chat {
+                        self.chat = snap
+                    }
+                    if self.chatCanSend != snap.canSend { self.chatCanSend = snap.canSend }
+                    if self.chatStatus != snap.status { self.chatStatus = snap.status }
+                    if self.chatRoom != snap.room { self.chatRoom = snap.room }
                     if snap.emotesVersion != self.emotesVersion {
                         self.emotesVersion = snap.emotesVersion
                         let list = await engine.emotes()
@@ -303,7 +417,10 @@ public final class TwitchStore {
                     }
                 }
             }
-            if lpm { await engine.setLowPowerMode(true) }
+            await engine.setPowerPolicy(policy)
+            if suspended || self.shouldSuspendChat {
+                await engine.setSuspended(true)
+            }
             await engine.start()
             if platform == .twitch {
                 if let creds {
@@ -311,32 +428,32 @@ public final class TwitchStore {
                     async let info = dir.channel(login: login)
                     async let live = dir.stream(login: login)
                     let (i, l) = await (info, live)
-                    guard gen == generation, activeChannels == [login] else { return }
+                    guard gen == self.generation, self.activeChannels == [login] else { return }
                     if let i {
-                        channelInfos[login] = i
-                        if offlineEmotes.isFavorite(login) {
-                            await offlineEmotesEngine.updateMetadata(channel: login, displayName: i.displayName, platformUserID: i.id)
+                        self.channelInfos[login] = i
+                        if self.offlineEmotes.isFavorite(login) {
+                            await self.offlineEmotesEngine.updateMetadata(channel: login, displayName: i.displayName, platformUserID: i.id)
                         }
                     } else {
-                        channelInfos.removeValue(forKey: login)
+                        self.channelInfos.removeValue(forKey: login)
                     }
-                    if let l { streamInfos[login] = l } else { streamInfos.removeValue(forKey: login) }
+                    if let l { self.streamInfos[login] = l } else { self.streamInfos.removeValue(forKey: login) }
                 }
             } else {
                 if let meta = await ExternalLiveDirectory.fetchMetadata(for: login) {
-                    guard gen == generation, activeChannels == [login] else { return }
-                    channelInfos[login] = meta.asChannelInfo
-                    if offlineEmotes.isFavorite(login) {
-                        await offlineEmotesEngine.updateMetadata(
+                    guard gen == self.generation, self.activeChannels == [login] else { return }
+                    self.channelInfos[login] = meta.asChannelInfo
+                    if self.offlineEmotes.isFavorite(login) {
+                        await self.offlineEmotesEngine.updateMetadata(
                             channel: login,
                             displayName: meta.displayName,
                             platformUserID: meta.kickUserID.map(String.init)
                         )
                     }
                     if let live = meta.asStreamInfo {
-                        streamInfos[login] = live
+                        self.streamInfos[login] = live
                     } else {
-                        streamInfos.removeValue(forKey: login)
+                        self.streamInfos.removeValue(forKey: login)
                     }
                 }
             }
@@ -383,6 +500,10 @@ public final class TwitchStore {
         if let singleEngine = engine { Task { await singleEngine.stop() } }
         engine = nil
         chat = nil
+        chatCanSend = false
+        chatStatus = .idle
+        chatRoom = TwitchRoomState()
+        chatVersion = 0
         emotes = TwitchEmoteList()
         emotesVersion = -1
         replyTo = nil
@@ -408,7 +529,10 @@ public final class TwitchStore {
         let gen = generation
         let focused = rawFocused.map(StreamAddress.canonicalKey(for:)) ?? normalized[0]
         let initialNames = displayNamesMap(for: normalized)
-        combinedChat.setLowPowerMode(lowPowerMode)
+        combinedChat.setPowerPolicy(powerPolicy)
+        combinedChat.setForeground(isForeground)
+        combinedChat.setChatVisible(chatVisible)
+        combinedChat.setChatPaused(isChatPaused)
         if session != nil || !hasTwitchChannel {
             let creds = session?.credentials
             engineCanChat = creds?.canChat == true
@@ -529,6 +653,10 @@ public final class TwitchStore {
         channelInfos = [:]
         streamInfos = [:]
         chat = nil
+        chatCanSend = false
+        chatStatus = .idle
+        chatRoom = TwitchRoomState()
+        chatVersion = 0
         emotes = TwitchEmoteList()
         emotesVersion = -1
         replyTo = nil
@@ -589,6 +717,10 @@ public final class TwitchStore {
 
     func reset() {
         close()
+        followingTask?.cancel()
+        followingTask = nil
+        followingFetchedAt = nil
+        lastFavoriteSyncAt = nil
         session = nil
         sessionLoaded = false
         following = []
@@ -621,15 +753,29 @@ public final class TwitchStore {
 extension TwitchStore: LifecycleAware {
     public func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
         switch event {
-        case .lowPowerModeChanged, .thermalChanged:
-            setLowPowerMode(snapshot.shouldConservePower)
+        case .didEnterBackground, .hidden:
+            isForeground = false
+            setPowerPolicy(snapshot.power)
+            combinedChat.setForeground(false)
+            syncChatSuspension()
+        case .willEnterForeground, .unhidden:
+            isForeground = true
+            setPowerPolicy(snapshot.power)
+            combinedChat.setForeground(true)
+            syncChatSuspension()
         case .becameActive:
+            isForeground = true
+            setPowerPolicy(snapshot.power)
+            combinedChat.setForeground(true)
+            syncChatSuspension()
             if !activeChannels.isEmpty {
                 syncActiveStreamPresence()
             }
+        case .memoryWarning, .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged:
+            setPowerPolicy(snapshot.power)
         case .willTerminate:
             ActiveStreamPresence.clear(defaults: ctx.settings.defaults)
-        default:
+        case .willResignActive:
             break
         }
     }

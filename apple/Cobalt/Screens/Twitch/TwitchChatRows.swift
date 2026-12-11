@@ -23,6 +23,8 @@ struct TwitchChatRow: View, Equatable {
     var avoidAccentHues: [Double] = []
     /// When true (dual-stream mode), tapping any non-deleted chat line locks composer target to that line's channel.
     var tapToReply: Bool = false
+    /// When true (e.g. chat scroll gesture in flight), pauses animated emotes without recreating row view state.
+    var paused: Bool = false
 
     var onReply: ((TwitchChatLine) -> Void)?
     var onAddEmote: ((ChatEmote) -> Void)?
@@ -35,9 +37,11 @@ struct TwitchChatRow: View, Equatable {
             && a.channelAccent == b.channelAccent
             && a.avoidAccentHues == b.avoidAccentHues
             && a.tapToReply == b.tapToReply
+            && a.paused == b.paused
     }
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.lifecycle) private var lifecycle
 
     var body: some View {
         switch line.kind {
@@ -102,9 +106,16 @@ struct TwitchChatRow: View, Equatable {
             .padding(.trailing, 8)
             .padding(.vertical, line.mentionsMe ? 4 : 3)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(rowWash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background {
+                if let wash = rowWash {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(wash)
+                }
+            }
             .overlay(alignment: .leading) {
-                leadingRail
+                if hasLeadingRail {
+                    leadingRail
+                }
             }
             .opacity(line.deleted ? 0.45 : 1)
             .contentShape(Rectangle())
@@ -126,8 +137,8 @@ struct TwitchChatRow: View, Equatable {
         )
     }
 
-    /// Option 1: directional left-to-right ambient wash that fades softly across the row (zero heavy box outline).
-    private var rowWash: LinearGradient {
+    /// Directional left-to-right ambient wash only for highlighted rows (`mentionsMe` or `mine`); normal rows draw no wash.
+    private var rowWash: LinearGradient? {
         if line.mentionsMe {
             return LinearGradient(
                 colors: [
@@ -148,7 +159,7 @@ struct TwitchChatRow: View, Equatable {
                 endPoint: .trailing
             )
         }
-        return LinearGradient(colors: [.clear, .clear], startPoint: .leading, endPoint: .trailing)
+        return nil
     }
 
     /// Option 1: detached inset vertical Capsule rail (`2.5–3pt`) that never curves with corner clipping.
@@ -213,30 +224,150 @@ struct TwitchChatRow: View, Equatable {
         return Color(.sRGB, red: Double(c.r), green: Double(c.g), blue: Double(c.b), opacity: Double(c.a))
     }
 
-    private var nameStyle: AnyShapeStyle {
-        if let paint, let style = TwitchChatPalette.style(for: paint) { return style }
-        return AnyShapeStyle(fallbackNameColor)
+    private var plainNameColor: Color {
+        if let paint {
+            let packed: UInt32? = paint.color
+                ?? paint.resolvedLayers.last(where: { $0.color != nil })?.color
+                ?? paint.resolvedLayers.last(where: { !$0.stops.isEmpty })?.stops.first?.rgba
+                ?? paint.stops.first?.rgba
+            if let packed {
+                return TwitchChatPalette.rgba(packed)
+            }
+        }
+        return fallbackNameColor
     }
 
-    private var message: some View {
-        TwitchFlow(spacing: 4, lineSpacing: 2) {
-            if let accent = channelAccent {
-                channelMarkBadge(accent)
+    private var usesPaintShader: Bool {
+        paint != nil && lifecycle.power.allowPaintShaders
+    }
+
+    private var nameStyle: AnyShapeStyle {
+        if let paint, lifecycle.power.allowPaintShaders, let style = TwitchChatPalette.style(for: paint) {
+            return style
+        }
+        return AnyShapeStyle(plainNameColor)
+    }
+
+    /// Coalesced flow items merging consecutive plain `.word` tokens into compact wrapped text runs so rows create
+    /// 5–10× fewer SwiftUI subviews while preserving inline wrapping, `@mention` pills, emotes, and links.
+    private enum CoalescedPiece {
+        case textRun(String)
+        case mention(String)
+        case link(URL)
+        case emote(ChatEmote, [ChatEmote])
+    }
+
+    private var isPlainTextOnly: Bool {
+        channelAccent == nil
+            && !line.mentionsMe
+            && line.badges.isEmpty
+            && sevenTvBadge == nil
+            && !usesPaintShader
+            && (line.kind == .message || line.kind == .action)
+            && line.renderPieces.allSatisfy {
+                if case .word = $0 { return true }
+                return false
             }
-            if line.mentionsMe {
-                mentionMicroBadge
+    }
+
+    private var coalescedPieces: [CoalescedPiece] {
+        var out: [CoalescedPiece] = []
+        out.reserveCapacity(max(1, line.renderPieces.count / 3))
+        var run = ""
+        var wordsInRun = 0
+        let maxRunChars = 28
+        let maxWordsPerRun = 5
+
+        func flushRun() {
+            if !run.isEmpty {
+                out.append(.textRun(run))
+                run.removeAll(keepingCapacity: true)
+                wordsInRun = 0
             }
-            ForEach(Array(line.badges.enumerated()), id: \.offset) { _, badge in
-                badgeView(badge)
+        }
+
+        for piece in line.renderPieces {
+            switch piece {
+            case .word(let w):
+                if run.isEmpty {
+                    run = w
+                    wordsInRun = 1
+                } else if run.count + 1 + w.count <= maxRunChars && wordsInRun < maxWordsPerRun {
+                    run.append(" ")
+                    run.append(w)
+                    wordsInRun += 1
+                } else {
+                    flushRun()
+                    run = w
+                    wordsInRun = 1
+                }
+            case .mention(let m):
+                flushRun()
+                out.append(.mention(m))
+            case .link(let url):
+                flushRun()
+                out.append(.link(url))
+            case .emote(let base, let over):
+                flushRun()
+                out.append(.emote(base, over))
             }
-            if let sevenTvBadge { badgeView(sevenTvBadge) }
-            nameView
-            if line.kind == .message {
-                Text(":").font(TwitchChatMetrics.font).foregroundStyle(CobaltColor.caption).padding(.leading, -4)
+        }
+        flushRun()
+        return out
+    }
+
+    @ViewBuilder private var message: some View {
+        if isPlainTextOnly {
+            plainTextMessage
+        } else {
+            let pieces = coalescedPieces
+            TwitchFlow(spacing: 4, lineSpacing: 2) {
+                if let accent = channelAccent {
+                    channelMarkBadge(accent)
+                }
+                if line.mentionsMe {
+                    mentionMicroBadge
+                }
+                ForEach(Array(line.badges.enumerated()), id: \.offset) { _, badge in
+                    badgeView(badge)
+                }
+                if let sevenTvBadge { badgeView(sevenTvBadge) }
+                nameWithOptionalColonView
+                ForEach(Array(pieces.enumerated()), id: \.offset) { _, piece in
+                    pieceView(piece)
+                }
             }
-            ForEach(Array(line.renderPieces.enumerated()), id: \.offset) { _, piece in
-                pieceView(piece)
-            }
+        }
+    }
+
+    /// Single-`Text` fast path for plain-text lines (zero `TwitchFlow` layout passes, 1 subview total).
+    private var plainTextMessage: some View {
+        let body = line.renderPieces.compactMap { piece -> String? in
+            if case .word(let w) = piece { return w }
+            return nil
+        }.joined(separator: " ")
+
+        let namePart = Text(line.displayName)
+            .font(TwitchChatMetrics.font.weight(.bold))
+            .foregroundStyle(plainNameColor)
+
+        if line.kind == .action {
+            let bodyPart = Text(body.isEmpty ? "" : " \(body)")
+                .font(TwitchChatMetrics.font)
+                .foregroundStyle(plainNameColor)
+                .strikethrough(line.deleted)
+            return Text("\(namePart)\(bodyPart)")
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let colonPart = Text(body.isEmpty ? ":" : ": ")
+                .font(TwitchChatMetrics.font)
+                .foregroundStyle(CobaltColor.caption)
+            let bodyPart = Text(body)
+                .font(TwitchChatMetrics.font)
+                .foregroundStyle(CobaltColor.text)
+                .strikethrough(line.deleted)
+            return Text("\(namePart)\(colonPart)\(bodyPart)")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -269,32 +400,43 @@ struct TwitchChatRow: View, Equatable {
             .help(accent.displayName)
     }
 
-    @ViewBuilder private var nameView: some View {
-        if let paint {
+    @ViewBuilder private var nameWithOptionalColonView: some View {
+        if let paint, lifecycle.power.allowPaintShaders {
             SevenTvPaintedLabel(
                 text: line.displayName,
                 font: TwitchChatMetrics.font.weight(.bold),
                 paint: paint,
                 fallback: fallbackNameRGBA
             )
+            if line.kind == .message {
+                Text(":").font(TwitchChatMetrics.font).foregroundStyle(CobaltColor.caption).padding(.leading, -4)
+            }
+        } else if line.kind == .message {
+            let namePart = Text(line.displayName)
+                .font(TwitchChatMetrics.font.weight(.bold))
+                .foregroundStyle(plainNameColor)
+            let colonPart = Text(":")
+                .font(TwitchChatMetrics.font)
+                .foregroundStyle(CobaltColor.caption)
+            Text("\(namePart)\(colonPart)")
         } else {
             Text(line.displayName)
                 .font(TwitchChatMetrics.font.weight(.bold))
-                .foregroundStyle(fallbackNameColor)
+                .foregroundStyle(plainNameColor)
         }
     }
 
     private func badgeView(_ badge: ChatBadge) -> some View {
-        EmotePicture(url: badge.url, animated: badge.animated, side: TwitchChatMetrics.badge)
+        EmotePicture(url: badge.url, animated: badge.animated, side: TwitchChatMetrics.badge, paused: paused)
             .frame(width: TwitchChatMetrics.badge, height: TwitchChatMetrics.badge)
             .accessibilityLabel(badge.title)
             .help(badge.title)
     }
 
-    @ViewBuilder private func pieceView(_ piece: ChatRenderPiece) -> some View {
+    @ViewBuilder private func pieceView(_ piece: CoalescedPiece) -> some View {
         switch piece {
-        case .word(let w):
-            Text(w)
+        case .textRun(let run):
+            Text(run)
                 .font(TwitchChatMetrics.font)
                 .foregroundStyle(line.kind == .action ? nameStyle : AnyShapeStyle(CobaltColor.text))
                 .strikethrough(line.deleted)
@@ -313,7 +455,7 @@ struct TwitchChatRow: View, Equatable {
                 .foregroundStyle(CobaltColor.linkBlue)
                 .lineLimit(1)
         case .emote(let base, let over):
-            TwitchEmoteView(emote: base, over: over)
+            TwitchEmoteView(emote: base, over: over, paused: paused)
         }
     }
 }
@@ -323,6 +465,7 @@ struct TwitchEmoteView: View {
     let emote: ChatEmote
     var over: [ChatEmote] = []
     var height: CGFloat = TwitchChatMetrics.emote
+    var paused: Bool = false
 
     private var width: CGFloat { height * CGFloat(max(0.5, min(4, emote.aspect))) }
 
@@ -339,8 +482,9 @@ struct TwitchEmoteView: View {
     }
 
     private func picture(_ e: ChatEmote, width: CGFloat) -> some View {
-        // EmotePicture is square: a wide emote gets a square as wide as it, cropped to the line's height
-        EmotePicture(url: e.url, animated: e.animated, side: width)
+        // Clamp decode side to <= 52 pt (<= 156 px at 3x) so wide emotes stay inside the 160 px cached fast path
+        // while still displaying at full `width × height`.
+        EmotePicture(url: e.url, animated: e.animated, side: min(width, 52), paused: paused, fixedFrame: false)
             .frame(width: width, height: height)
             .clipped()
     }

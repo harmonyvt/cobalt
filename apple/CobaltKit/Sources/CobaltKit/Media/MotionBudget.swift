@@ -41,11 +41,20 @@ public final class MotionBudget: LifecycleAware {
     private var dynamicLimitOverride: Int?
     private var line: [WeakTicket] = []
     private var lowPower: Bool
+    private var powerScale: Double = 1.0
 
-    /// Active animated emote limit after accounting for concurrent multi-stream playback.
+    /// Active animated emote limit after accounting for concurrent multi-stream playback and `PowerPolicy.emoteMotionScale`.
     public var effectiveLimit: Int {
-        guard let override = dynamicLimitOverride else { return limit }
-        return min(limit, max(0, override))
+        guard !lowPower, powerScale > 0 else { return 0 }
+        let base: Int
+        if let override = dynamicLimitOverride {
+            base = min(limit, max(0, override))
+        } else {
+            base = limit
+        }
+        guard base > 0 else { return 0 }
+        let scaled = Int((Double(base) * powerScale).rounded(.down))
+        return max(1, min(base, scaled))
     }
 
     private struct WeakTicket {
@@ -56,20 +65,28 @@ public final class MotionBudget: LifecycleAware {
     public init(limit: Int, watchPower: Bool = true) {
         self.limit = max(0, limit)
         if watchPower {
-            let snap = AppLifecycle.shared.snapshot
-            self.lowPower = snap.shouldConservePower || ProcessInfo.processInfo.isLowPowerModeEnabled
+            let policy = AppLifecycle.currentPowerPolicy()
+            self.powerScale = policy.emoteMotionScale
+            self.lowPower = !policy.allowAnimatedEmotes || policy.emoteMotionScale <= 0
             AppLifecycle.shared.register(self, order: .media)
         } else {
+            self.powerScale = 1.0
             self.lowPower = false
         }
     }
 
     public func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
-        setLowPower(snapshot.shouldConservePower || !snapshot.isForeground)
+        let policy = snapshot.power
+        let nextScale = policy.emoteMotionScale
+        let nextLowPower = !snapshot.isForeground || !policy.allowAnimatedEmotes || nextScale <= 0
+        guard nextScale != powerScale || nextLowPower != lowPower else { return }
+        powerScale = nextScale
+        lowPower = nextLowPower
+        recompute()
     }
 
     /// Tightens animated emote budget when 3+ live Twitch streams are decoding concurrently so busy multi-channel
-    /// chats stay at 60/120 fps on iPhone and iPad/Mac.
+    /// chats stay at 60/120 fps on iPhone and iPad/Mac. Keeps `.shader` scaled alongside `.shared`.
     public func setActiveStreamCount(_ count: Int) {
         let nextOverride: Int?
         if count >= 3 {
@@ -77,14 +94,18 @@ public final class MotionBudget: LifecycleAware {
         } else {
             nextOverride = nil
         }
-        guard nextOverride != dynamicLimitOverride else { return }
-        dynamicLimitOverride = nextOverride
-        recompute()
+        if nextOverride != dynamicLimitOverride {
+            dynamicLimitOverride = nextOverride
+            recompute()
+        }
+        if self === MotionBudget.shared {
+            MotionBudget.shader.setActiveStreamCount(count)
+        }
     }
 
     /// The ticket wants to move (on screen and animated) or not any more. Granting is the ticket's `granted`.
     public func want(_ ticket: MotionTicket, _ wants: Bool) {
-        let slots = lowPower ? 0 : effectiveLimit
+        let slots = effectiveLimit
         if wants {
             var write = 0
             var compactedUnderSlots = false
@@ -137,7 +158,7 @@ public final class MotionBudget: LifecycleAware {
     private func recompute() {
         // a ticket whose view went away without saying so leaves the line here
         line.removeAll { $0.ticket == nil }
-        syncGrants(slots: lowPower ? 0 : effectiveLimit)
+        syncGrants(slots: effectiveLimit)
     }
 
     private func syncGrants(slots: Int) {

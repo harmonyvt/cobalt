@@ -92,7 +92,7 @@ public final class TelemetryService {
         uploadSoon()
     }
 
-    func enteredBackground() {
+    func enteredBackground(deferUpload: Bool = false) {
         Telemetry.log(.info, .app, "app background", data: Telemetry.memoryData())
         #if os(iOS)
         // iOS: this is where "running" ends. The Mac keeps running behind other apps, so only a
@@ -100,6 +100,7 @@ public final class TelemetryService {
         runtime.markClean()
         #endif
         Telemetry.flush()
+        guard !deferUpload else { return }
         uploadWithGrace()
     }
 
@@ -145,11 +146,11 @@ extension TelemetryService: LifecycleAware {
         switch event {
         case .becameActive: becameActive()
         #if os(iOS)
-        case .didEnterBackground: enteredBackground()
+        case .didEnterBackground: enteredBackground(deferUpload: snapshot.power.deferBackgroundTelemetryUpload)
         #else
         // the Mac's "background" has always been "another app is in front" (it used NSApplicationDidResignActive);
         // the listener hears the Will form, a moment earlier
-        case .willResignActive: enteredBackground()
+        case .willResignActive: enteredBackground(deferUpload: snapshot.power.deferBackgroundTelemetryUpload)
         #endif
         case .willTerminate: terminating()
         case .memoryWarning: memoryWarning()

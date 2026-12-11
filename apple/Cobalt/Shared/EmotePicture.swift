@@ -13,6 +13,12 @@ struct EmotePicture: View {
     var animated: Bool
     var side: CGFloat = 64
     var fill: Bool = false
+    /// Temporarily pauses animation (e.g. while actively scrolling chat or the emote picker) without flipping view
+    /// identity or destroying `@State` — holds the current frame and releases the shared motion slot until resumed.
+    var paused: Bool = false
+    /// When `false`, skips pinning `.frame(width: side, height: side)` so wide emotes can clamp decode `side`
+    /// while letting the caller size the display frame independently.
+    var fixedFrame: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
@@ -27,11 +33,11 @@ struct EmotePicture: View {
     @ViewBuilder private var mediaBody: some View {
         // Static badges/emotes (the vast majority of chat rows) render `EmoteStill` directly with zero
         // `MotionTicket` or `.onScrollVisibilityChange` observers, avoiding AttributeGraph storms on rotation.
-        if animated && !reduceMotion && lifecycle.isForeground && !lifecycle.shouldConservePower, let url {
-            AnimatedEmotePicture(url: url, side: side, maxPixel: maxPixel, fill: fill)
+        if animated && !reduceMotion && lifecycle.isForeground && lifecycle.power.allowAnimatedEmotes, let url {
+            AnimatedEmotePicture(url: url, side: side, maxPixel: maxPixel, fill: fill, paused: paused, fixedFrame: fixedFrame)
         } else {
             EmoteStill(url: url, maxPixel: maxPixel, fill: fill)
-                .frame(width: fill ? nil : side, height: fill ? nil : side)
+                .frame(width: (fill || !fixedFrame) ? nil : side, height: (fill || !fixedFrame) ? nil : side)
         }
     }
 }
@@ -41,21 +47,27 @@ private struct AnimatedEmotePicture: View {
     let side: CGFloat
     let maxPixel: Int
     var fill: Bool = false
+    var paused: Bool = false
+    var fixedFrame: Bool = true
 
     @State private var lease = EmoteAnimationLease()
     @State private var onScreen = false
+    @State private var frozenFrame: ImageBox?
 
     private var active: SharedEmoteAnimation? { lease.active }
     private var liveFrame: ImageBox? {
         guard let active, active.isGranted, active.hasFrame else { return nil }
         return active.image
     }
+    private var displayFrame: ImageBox? {
+        liveFrame ?? frozenFrame
+    }
 
     var body: some View {
         ZStack {
             // The still leaves once a live animation frame is ready. An emote's frames are transparent, so a first
             // frame left underneath shows as a second, frozen copy.
-            if let frame = liveFrame {
+            if let frame = displayFrame {
                 if fill {
                     Color.clear
                         .overlay {
@@ -73,27 +85,48 @@ private struct AnimatedEmotePicture: View {
                 EmoteStill(url: url, maxPixel: maxPixel, fill: fill)
             }
         }
-        .frame(width: fill ? nil : side, height: fill ? nil : side)
-        .onChange(of: url) { _, _ in syncLease() }
-        .onChange(of: maxPixel) { _, _ in syncLease() }
+        .frame(width: (fill || !fixedFrame) ? nil : side, height: (fill || !fixedFrame) ? nil : side)
+        .onChange(of: url) { _, _ in
+            frozenFrame = nil
+            syncLease()
+        }
+        .onChange(of: maxPixel) { _, _ in
+            frozenFrame = nil
+            syncLease()
+        }
+        .onChange(of: paused) { _, isPaused in
+            if isPaused {
+                if let frame = liveFrame {
+                    frozenFrame = frame
+                }
+            }
+            syncLease()
+        }
+        .onChange(of: active?.hasFrame ?? false) { _, hasFrame in
+            if hasFrame, !paused, frozenFrame != nil {
+                frozenFrame = nil
+            }
+        }
         .onAppear {
             onScreen = true
             syncLease()
         }
         .onDisappear {
             onScreen = false
+            frozenFrame = nil
             lease.release()
         }
         // a lazy grid keeps a few rows past the edge alive: those give their slot back too
         .onScrollVisibilityChange(threshold: 0.1) { visible in
             guard visible != onScreen else { return }
             onScreen = visible
+            if !visible { frozenFrame = nil }
             syncLease()
         }
     }
 
     private func syncLease() {
-        lease.update(url: url, maxPixel: maxPixel, want: onScreen)
+        lease.update(url: url, maxPixel: maxPixel, want: onScreen && !paused)
     }
 }
 

@@ -322,7 +322,7 @@ struct TwitchEmotePicker: View {
             onPick(emote)
         } label: {
             VStack(spacing: 4) {
-                EmotePicture(url: emote.url, animated: emote.animated && !isScrolling, side: tileImageSize)
+                EmotePicture(url: emote.url, animated: emote.animated, side: tileImageSize, paused: isScrolling)
                     .opacity(locked ? 0.35 : 1)
                 Text(emote.name)
                     .font(Font.cobalt(10, .medium))

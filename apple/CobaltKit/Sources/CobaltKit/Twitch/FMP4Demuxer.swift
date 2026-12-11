@@ -176,6 +176,7 @@ public struct FMP4Demuxer: Sendable {
     private var lastDecodeTimeByTrack: [UInt32: Int64] = [:]
 
     private var buffer = Data()
+    private var bufferHead = 0
     private var segmentByteOffset: Int64 = 0
     private var pendingMoof: PendingMoof?
 
@@ -260,6 +261,7 @@ public struct FMP4Demuxer: Sendable {
     public mutating func flushSegment() -> [DemuxedSample] {
         let samples = drainBuffer(eof: true)
         buffer.removeAll(keepingCapacity: true)
+        bufferHead = 0
         segmentByteOffset = 0
         pendingMoof = nil
         return samples
@@ -290,12 +292,12 @@ public struct FMP4Demuxer: Sendable {
 
     private mutating func drainBuffer(eof: Bool) -> [DemuxedSample] {
         var samples: [DemuxedSample] = []
-        var consumed = 0
         let total = buffer.count
+        var consumed = bufferHead
 
         buffer.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var pos = 0
+            var pos = bufferHead
             while pos + 8 <= total {
                 let size32 = Self.readUInt32BE(base, at: pos)
                 let boxType = Self.readUInt32BE(base, at: pos + 4)
@@ -363,12 +365,16 @@ public struct FMP4Demuxer: Sendable {
             }
         }
 
-        if consumed > 0 {
-            segmentByteOffset += Int64(consumed)
-            if consumed >= total {
+        if consumed > bufferHead {
+            bufferHead = consumed
+            if bufferHead >= total {
+                segmentByteOffset += Int64(bufferHead)
                 buffer.removeAll(keepingCapacity: true)
-            } else {
-                buffer.removeSubrange(0..<consumed)
+                bufferHead = 0
+            } else if bufferHead >= 65_536 || bufferHead * 2 >= total {
+                segmentByteOffset += Int64(bufferHead)
+                buffer.removeSubrange(0..<bufferHead)
+                bufferHead = 0
             }
         }
         return samples
@@ -1175,6 +1181,37 @@ public struct FMP4Demuxer: Sendable {
         _ ptr: UnsafePointer<UInt8>, length: Int, nalLengthSize: Int
     ) -> (avcc: Data, hasIDR: Bool) {
         let lenBytes = (nalLengthSize == 1 || nalLengthSize == 2 || nalLengthSize == 4) ? nalLengthSize : 4
+
+        // Fast path: 4-byte AVCC sample containing strictly VCL slices (no non-VCL to strip or SPS/PPS to extract).
+        if lenBytes == 4 {
+            var scanPos = 0
+            var allVCL = true
+            var sawVCL = false
+            var fastHasIDR = false
+            while scanPos + 4 <= length {
+                let naluLen = Int(Self.readUInt32BE(ptr, at: scanPos))
+                scanPos += 4
+                guard naluLen > 0, scanPos + naluLen <= length else {
+                    allVCL = false
+                    break
+                }
+                let nalType = ptr[scanPos] & 0x1F
+                if nalType == 5 {
+                    fastHasIDR = true
+                    sawVCL = true
+                } else if nalType >= 1 && nalType <= 4 {
+                    sawVCL = true
+                } else {
+                    allVCL = false
+                    break
+                }
+                scanPos += naluLen
+            }
+            if allVCL && sawVCL && scanPos == length {
+                return (Data(bytes: ptr, count: length), fastHasIDR)
+            }
+        }
+
         var out = Data()
         out.reserveCapacity(length)
         var hasIDR = false

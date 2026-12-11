@@ -158,6 +158,8 @@ public struct EnergyWorkload: Sendable, Equatable {
     public var thermal: EnergyThermal
     public var lpm: Bool
     public var isForeground: Bool
+    public var powerTier: String
+    public var powerPref: String
 
     public init(
         streams: Int = 0,
@@ -169,7 +171,9 @@ public struct EnergyWorkload: Sendable, Equatable {
         net: EnergyNetwork = .other,
         thermal: EnergyThermal = .nominal,
         lpm: Bool = false,
-        isForeground: Bool = true
+        isForeground: Bool = true,
+        powerTier: String = "standard",
+        powerPref: String = "auto"
     ) {
         self.streams = max(0, streams)
         self.playerMode = playerMode
@@ -181,6 +185,8 @@ public struct EnergyWorkload: Sendable, Equatable {
         self.thermal = thermal
         self.lpm = lpm
         self.isForeground = isForeground
+        self.powerTier = powerTier
+        self.powerPref = powerPref
     }
 
     /// True while the app is doing active foreground, PiP or background-audio work.
@@ -196,6 +202,7 @@ public struct EnergyWorkload: Sendable, Equatable {
             || replay != other.replay
             || isForeground != other.isForeground
             || net != other.net
+            || powerTier != other.powerTier
     }
 }
 
@@ -459,6 +466,8 @@ struct EnergyTracker: Sendable {
             "thermal": .string(sliceWorkload.thermal.rawValue),
             "lpm": .bool(sliceWorkload.lpm),
             "fg": .bool(sliceWorkload.isForeground),
+            "power_tier": .string(sliceWorkload.powerTier),
+            "power_pref": .string(sliceWorkload.powerPref),
         ]
         if let dEnergyNj {
             values["energy_mj"] = .double(round1(Double(dEnergyNj) / 1_000_000))
@@ -488,6 +497,8 @@ struct EnergyTracker: Sendable {
             "thermal": .string(workload.thermal.rawValue),
             "lpm": .bool(workload.lpm),
             "fg": .bool(workload.isForeground),
+            "power_tier": .string(workload.powerTier),
+            "power_pref": .string(workload.powerPref),
         ]
     }
 
@@ -652,13 +663,21 @@ public final class EnergySampler: @unchecked Sendable {
         update { $0.replay = active }
     }
 
-    /// Updates lifecycle phase, thermal state and Low Power Mode from `AppLifecycle`.
-    public func setLifecycle(isForeground: Bool, thermal: ProcessInfo.ThermalState, lpm: Bool) {
+    /// Updates lifecycle phase, thermal state, Low Power Mode, and resolved power policy from `AppLifecycle`.
+    public func setLifecycle(
+        isForeground: Bool,
+        thermal: ProcessInfo.ThermalState,
+        lpm: Bool,
+        powerTier: String? = nil,
+        powerPref: String? = nil
+    ) {
         let mapped = EnergyThermal(thermal)
         update {
             $0.isForeground = isForeground
             $0.thermal = mapped
             $0.lpm = lpm
+            if let powerTier { $0.powerTier = powerTier }
+            if let powerPref { $0.powerPref = powerPref }
         }
     }
 

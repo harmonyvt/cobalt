@@ -44,10 +44,14 @@ final class AnimationBudget: Purgeable, LifecycleAware {
     @ObservationIgnored private var settled = true
     @ObservationIgnored private var reduceMotion = false
     @ObservationIgnored private var sceneActive = true
-    @ObservationIgnored private var lowPower = AppLifecycle.shared.snapshot.shouldConservePower || ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservationIgnored private var lowPower = AnimationBudget.isPowerPaused(AppLifecycle.currentPowerPolicy())
     @ObservationIgnored private var networkOK = true
     @ObservationIgnored private var settleTask: Task<Void, Never>?
     @ObservationIgnored private var signals: SystemSignals?
+
+    private static func isPowerPaused(_ policy: PowerPolicy) -> Bool {
+        !policy.allowAnimatedEmotes || !policy.allowDecorativeMotion
+    }
 
     init(limit: Int) {
         self.limit = limit
@@ -57,7 +61,7 @@ final class AnimationBudget: Purgeable, LifecycleAware {
     }
 
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
-        setLowPower(snapshot.shouldConservePower)
+        setLowPower(Self.isPowerPaused(snapshot.power))
     }
 
     /// A memory warning (or the app leaving the screen) stops every moving tile: their decoded frames go with their
@@ -69,7 +73,7 @@ final class AnimationBudget: Purgeable, LifecycleAware {
     /// Starts listening to the network path. Safe to call twice.
     func start() {
         guard signals == nil else { return }
-        lowPower = AppLifecycle.shared.snapshot.shouldConservePower || ProcessInfo.processInfo.isLowPowerModeEnabled
+        setLowPower(Self.isPowerPaused(AppLifecycle.currentPowerPolicy()))
         signals = SystemSignals(
             network: { [weak self] ok in Task { @MainActor in self?.setNetworkOK(ok) } })
     }

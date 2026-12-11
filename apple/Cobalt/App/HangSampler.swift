@@ -24,12 +24,26 @@ final class HangSampler: @unchecked Sendable {
         var samples: [(atMs: Int, frames: [String])]
     }
 
+    private enum ModeRaw {
+        static let active = 0
+        static let relaxed = 1
+        static let paused = 2
+
+        static func from(_ mode: HangSamplerMode) -> Int {
+            switch mode {
+            case .active: active
+            case .relaxed: relaxed
+            case .paused: paused
+            }
+        }
+    }
+
     private let startedFlag = Mutex(false)
     private var mainThread: thread_t = 0
     private var stackLow: UInt = 0
     private var stackHigh: UInt = 0
     private let buffer = UnsafeMutablePointer<UInt>.allocate(capacity: HangSampler.maxFrames)
-    private let appActive = Atomic<Bool>(true)
+    private let modeRaw = Atomic<Int>(ModeRaw.active)
     private let mainBusy = Atomic<Bool>(false)
     private let busySinceNs = Atomic<UInt64>(0)
     private let idleAtNs = Atomic<UInt64>(0)
@@ -43,14 +57,14 @@ final class HangSampler: @unchecked Sendable {
 
     private static let maxFrames = 48
     #if DEBUG
-    private static let pollNs: UInt64 = 50_000_000
     private static let alarmMs = 100
     private static let alarmLog = Logger(subsystem: "com.capybaraharmony.cobalt", category: "main-thread")
-    #else
-    private static let pollNs: UInt64 = 100_000_000
     #endif
-    private static let idleGraceNs: UInt64 = 250_000_000
-    private static let sampleAtMs = [250, 700, 1500]
+    /// Stay in coarse threshold-timed sleep across brief periodic UI turns (e.g. 150 ms chat ticks) so the
+    /// main-thread observer never takes `wakeCondition` until the main thread has been truly idle for 500 ms.
+    private static let idleGraceNs: UInt64 = 500_000_000
+    private static let activeSampleAtMs = [250, 700, 1500]
+    private static let relaxedSampleAtMs = [500, 1000, 2000]
 
     #if os(iOS)
     /// iOS user addresses fit in 36 bits; anything above is a pointer-authentication signature on a saved return address.
@@ -69,7 +83,9 @@ final class HangSampler: @unchecked Sendable {
         }
         guard first else { return }
         self.onHang = onHang
-        appActive.store(AppLifecycle.shared.snapshot.isActive, ordering: .sequentiallyConsistent)
+        let snap = AppLifecycle.shared.snapshot
+        let initialMode: HangSamplerMode = snap.isActive ? snap.power.hangSamplerMode : .paused
+        modeRaw.store(ModeRaw.from(initialMode), ordering: .sequentiallyConsistent)
         mainThread = mach_thread_self()
         let me = pthread_self()
         stackHigh = UInt(bitPattern: pthread_get_stackaddr_np(me))
@@ -81,18 +97,24 @@ final class HangSampler: @unchecked Sendable {
         thread.start()
     }
 
+    /// Configures the watcher for the current power tier (`.paused` sleeps indefinitely with 0 wakeups/sec).
+    @MainActor
+    func setMode(_ mode: HangSamplerMode) {
+        let next = ModeRaw.from(mode)
+        let prev = modeRaw.exchange(next, ordering: .sequentiallyConsistent)
+        guard prev != next else { return }
+        if next == ModeRaw.paused {
+            mainBusy.store(false, ordering: .sequentiallyConsistent)
+        }
+        wakeCondition.lock()
+        wakeCondition.signal()
+        wakeCondition.unlock()
+    }
+
     /// Pauses the watcher completely (0 wakeups/sec) while the app is inactive, hidden, in PiP, or in background.
     @MainActor
     func setActive(_ active: Bool) {
-        let prev = appActive.exchange(active, ordering: .sequentiallyConsistent)
-        guard prev != active else { return }
-        if !active {
-            mainBusy.store(false, ordering: .sequentiallyConsistent)
-        } else if samplerSleeping.exchange(false, ordering: .sequentiallyConsistent) {
-            wakeCondition.lock()
-            wakeCondition.signal()
-            wakeCondition.unlock()
-        }
+        setMode(active ? .active : .paused)
     }
 
     // MARK: RunLoop observation (main thread, lock-free on the hot path)
@@ -108,13 +130,13 @@ final class HangSampler: @unchecked Sendable {
                 let wasBusy = self.mainBusy.exchange(false, ordering: .sequentiallyConsistent)
                 self.idleAtNs.store(now, ordering: .releasing)
                 #if DEBUG
-                if wasBusy, self.appActive.load(ordering: .relaxed) {
+                if wasBusy, self.modeRaw.load(ordering: .relaxed) != ModeRaw.paused {
                     let start = self.busySinceNs.load(ordering: .acquiring)
                     if start > 0, now > start {
                         let ms = Int((now - start) / 1_000_000)
                         if ms >= HangSampler.alarmMs {
                             self.pendingAlarmMs.store(ms, ordering: .releasing)
-                            if self.samplerSleeping.exchange(false, ordering: .sequentiallyConsistent) {
+                            if self.samplerSleeping.load(ordering: .sequentiallyConsistent) {
                                 self.wakeCondition.lock()
                                 self.wakeCondition.signal()
                                 self.wakeCondition.unlock()
@@ -126,12 +148,12 @@ final class HangSampler: @unchecked Sendable {
                 _ = wasBusy
                 #endif
             } else {
-                guard self.appActive.load(ordering: .relaxed) else { return }
+                guard self.modeRaw.load(ordering: .relaxed) != ModeRaw.paused else { return }
                 let alreadyBusy = self.mainBusy.load(ordering: .relaxed)
                 if !alreadyBusy {
                     self.busySinceNs.store(now, ordering: .releasing)
                     self.mainBusy.store(true, ordering: .sequentiallyConsistent)
-                    if self.samplerSleeping.exchange(false, ordering: .sequentiallyConsistent) {
+                    if self.samplerSleeping.load(ordering: .sequentiallyConsistent) {
                         self.wakeCondition.lock()
                         self.wakeCondition.signal()
                         self.wakeCondition.unlock()
@@ -151,10 +173,11 @@ final class HangSampler: @unchecked Sendable {
         var trackedStartNs: UInt64 = 0
         var lastActiveNs = DispatchTime.now().uptimeNanoseconds
         var lastTick = lastActiveNs
+        var expectedSleepNs: UInt64 = 0
         var samples: [(atMs: Int, frames: [UInt])] = []
 
         while true {
-            let active = appActive.load(ordering: .sequentiallyConsistent)
+            let mode = modeRaw.load(ordering: .sequentiallyConsistent)
             let busy = mainBusy.load(ordering: .sequentiallyConsistent)
 
             #if DEBUG
@@ -164,22 +187,28 @@ final class HangSampler: @unchecked Sendable {
             }
             #endif
 
-            if !active {
+            if mode == ModeRaw.paused {
                 samples = []
                 trackedStartNs = 0
                 sleepUntilWoken()
                 lastTick = DispatchTime.now().uptimeNanoseconds
                 lastActiveNs = lastTick
+                expectedSleepNs = 0
                 continue
             }
 
             let now = DispatchTime.now().uptimeNanoseconds
+            let samplePoints = mode == ModeRaw.relaxed ? HangSampler.relaxedSampleAtMs : HangSampler.activeSampleAtMs
+            let thresholdNs = UInt64(samplePoints[0]) * 1_000_000
+
             // If the whole process was suspended, discard any in-flight samples.
-            if now >= lastTick, now - lastTick > 1_000_000_000 {
+            if now >= lastTick, now - lastTick > max(1_500_000_000, expectedSleepNs + 1_000_000_000) {
                 samples = []
                 trackedStartNs = 0
             }
             lastTick = now
+
+            var sleepNs = thresholdNs
 
             if busy {
                 lastActiveNs = now
@@ -191,11 +220,17 @@ final class HangSampler: @unchecked Sendable {
                     }
                     trackedStartNs = start
                 }
-                if trackedStartNs > 0, now > trackedStartNs {
+                if trackedStartNs > 0, now >= trackedStartNs {
                     let stallMs = Int((now - trackedStartNs) / 1_000_000)
-                    if samples.count < HangSampler.sampleAtMs.count, stallMs >= HangSampler.sampleAtMs[samples.count] {
+                    if samples.count < samplePoints.count, stallMs >= samplePoints[samples.count] {
                         let frames = sample()
                         if !frames.isEmpty { samples.append((stallMs, frames)) }
+                    }
+                    if samples.count < samplePoints.count {
+                        let nextTargetNs = UInt64(samplePoints[samples.count]) * 1_000_000
+                        let afterNow = DispatchTime.now().uptimeNanoseconds
+                        let elapsed = afterNow >= trackedStartNs ? afterNow - trackedStartNs : 0
+                        sleepNs = nextTargetNs > elapsed ? max(25_000_000, nextTargetNs - elapsed) : 25_000_000
                     }
                 }
             } else {
@@ -204,23 +239,34 @@ final class HangSampler: @unchecked Sendable {
                     samples = []
                 }
                 trackedStartNs = 0
-                if now >= lastActiveNs, now - lastActiveNs >= HangSampler.idleGraceNs {
+                let lastIdle = max(lastActiveNs, idleAtNs.load(ordering: .acquiring))
+                if now >= lastIdle, now - lastIdle >= HangSampler.idleGraceNs {
                     sleepUntilWoken()
                     lastTick = DispatchTime.now().uptimeNanoseconds
                     lastActiveNs = lastTick
+                    expectedSleepNs = 0
                     continue
                 }
             }
 
-            usleep(UInt32(HangSampler.pollNs / 1000))
+            expectedSleepNs = sleepNs
+            sleepFor(ns: sleepNs, expectedMode: mode)
         }
+    }
+
+    private func sleepFor(ns: UInt64, expectedMode: Int) {
+        let deadline = Date(timeIntervalSinceNow: Double(ns) / 1_000_000_000)
+        wakeCondition.lock()
+        defer { wakeCondition.unlock() }
+        guard modeRaw.load(ordering: .sequentiallyConsistent) == expectedMode else { return }
+        _ = wakeCondition.wait(until: deadline)
     }
 
     private func sleepUntilWoken() {
         wakeCondition.lock()
         samplerSleeping.store(true, ordering: .sequentiallyConsistent)
         let shouldWakeNow: Bool
-        if appActive.load(ordering: .sequentiallyConsistent) {
+        if modeRaw.load(ordering: .sequentiallyConsistent) != ModeRaw.paused {
             #if DEBUG
             let hasAlarm = pendingAlarmMs.load(ordering: .acquiring) >= HangSampler.alarmMs
             #else

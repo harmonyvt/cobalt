@@ -46,7 +46,7 @@ final class TwitchDualPiPContentViewController: AVPictureInPictureVideoCallViewC
         view.backgroundColor = .black
         view.clipsToBounds = true
         view.addSubview(insetBorderView)
-        preferredContentSize = CGSize(width: 1920, height: 1080)
+        preferredContentSize = CGSize(width: 854, height: 480)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -66,7 +66,7 @@ final class TwitchDualPiPContentViewController: AVPictureInPictureVideoCallViewC
         self.secondaryView = secondaryView
         self.focusedSlot = focusedSlot
         self.layoutMode = layoutMode
-        preferredContentSize = CGSize(width: 1920, height: 1080)
+        preferredContentSize = CGSize(width: 854, height: 480)
         if isAdoptingViews {
             ensureAdoptedAndLaidOut()
         }
@@ -231,6 +231,9 @@ final class TwitchDualPiPContentViewController: AVPictureInPictureVideoCallViewC
 /// Manages `AVPictureInPictureController` backed by `TwitchDualPiPContentViewController` for dual-stream PiP on iOS.
 @MainActor
 final class TwitchDualPiPController {
+    /// Maximum video height requested while dual-stream PiP is active (480p30 matches the small floating PiP window).
+    static let pipMaxVideoHeight = 480
+
     private(set) var isPossible = false
     private(set) var isStarting = false
     private(set) var isActive = false
@@ -245,6 +248,9 @@ final class TwitchDualPiPController {
     var onFailedToStart: ((Error) -> Void)?
     var onRestoreUI: ((@escaping @MainActor (Bool) -> Void) -> Void)?
     var onViewsAdopted: (() -> Void)?
+    /// Notifies `TwitchPlayerHost` to cap dual-PiP streams to `480p30` while PiP is active and restore on exit.
+    var onQualityCapChange: ((Int?) -> Void)?
+    private var hasActiveQualityCap = false
 
     private var controller: AVPictureInPictureController?
     private let contentController = TwitchDualPiPContentViewController()
@@ -348,6 +354,10 @@ final class TwitchDualPiPController {
         isStarting = false
         isActive = false
         isStopping = false
+        if hasActiveQualityCap {
+            hasActiveQualityCap = false
+            onQualityCapChange?(nil)
+        }
         if isPossible {
             isPossible = false
             onPossibleChange?(false)
@@ -362,6 +372,10 @@ final class TwitchDualPiPController {
         isStopping = false
         // Notify host BEFORE reparenting so in-app slot surfaces immediately stop reclaiming the video views.
         onWillStart?()
+        if !hasActiveQualityCap {
+            hasActiveQualityCap = true
+            onQualityCapChange?(Self.pipMaxVideoHeight)
+        }
         contentController.beginAdoptingVideoViews()
     }
 
@@ -378,6 +392,10 @@ final class TwitchDualPiPController {
         isStarting = false
         isActive = false
         isStopping = false
+        if hasActiveQualityCap {
+            hasActiveQualityCap = false
+            onQualityCapChange?(nil)
+        }
         onFailedToStart?(error)
     }
 
@@ -392,6 +410,10 @@ final class TwitchDualPiPController {
         isActive = false
         isStopping = false
         contentController.endAdoptingVideoViews()
+        if hasActiveQualityCap {
+            hasActiveQualityCap = false
+            onQualityCapChange?(nil)
+        }
         onDidStop?(restored)
     }
 

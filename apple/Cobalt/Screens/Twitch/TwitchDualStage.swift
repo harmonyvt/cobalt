@@ -593,11 +593,11 @@ struct TwitchDualStage: View {
                     .font(Font.cobalt(12, mixer.focusedSlot == .secondary ? .semibold : .medium, relativeTo: .subheadline))
                     .foregroundStyle(mixer.focusedSlot == .secondary ? .white : .white.opacity(0.72))
                     .lineLimit(1)
-                if host.isThermalThrottled {
-                    Image(systemName: "thermometer.medium")
+                if host.isThermalThrottled || host.powerPolicy.isConserving {
+                    Image(systemName: host.powerPolicy.isConserving ? "battery.25" : "thermometer.medium")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.yellow)
-                        .accessibilityLabel(Copy.Twitch.thermalSteppedDown)
+                        .foregroundStyle(host.powerPolicy.isExtreme ? .orange : .yellow)
+                        .accessibilityLabel(host.powerPolicy.isConserving ? host.powerPolicy.tier.label : Copy.Twitch.thermalSteppedDown)
                 }
             }
             .padding(.horizontal, 11)
@@ -647,11 +647,11 @@ struct TwitchDualStage: View {
                             .font(Font.cobalt(11.5, .semibold, relativeTo: .caption))
                             .foregroundStyle(.white.opacity(0.8))
                     }
-                    if host.isThermalThrottled {
-                        Image(systemName: "thermometer.medium")
+                    if host.isThermalThrottled || host.powerPolicy.isConserving {
+                        Image(systemName: host.powerPolicy.isConserving ? "battery.25" : "thermometer.medium")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.yellow)
-                            .accessibilityLabel(Copy.Twitch.thermalSteppedDown)
+                            .foregroundStyle(host.powerPolicy.isExtreme ? .orange : .yellow)
+                            .accessibilityLabel(host.powerPolicy.isConserving ? host.powerPolicy.tier.label : Copy.Twitch.thermalSteppedDown)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -996,7 +996,7 @@ struct TwitchDualStage: View {
                     }
                 }
             }
-            if isMulti && host.hasManualQualityOverrides {
+            if host.hasManualQualityOverrides {
                 Button(Copy.Twitch.qualityResetAuto, systemImage: Symbol.Twitch.quality) {
                     host.resetAutoQuality()
                 }

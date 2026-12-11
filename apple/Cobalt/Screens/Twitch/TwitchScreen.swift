@@ -51,12 +51,16 @@ struct TwitchScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .task {
-                await store.load()
+                if !store.sessionLoaded || !store.followingLoaded {
+                    await store.load()
+                }
                 if model.sevenTv.status == nil { await model.sevenTv.load() }
             }
             // back from studio (a reconnect) or from the background: a session that could not chat is asked again
-            .onChange(of: lifecycle.phase) { _, phase in
-                if phase == .active { Task { await store.load() } }
+            .onChange(of: lifecycle.phase) { old, phase in
+                if old == .background && phase == .active {
+                    Task { await store.load() }
+                }
             }
     }
 }
@@ -96,6 +100,8 @@ private struct TwitchChannelList: View {
                 }
                 if !store.favorites.isEmpty {
                     favourites
+                } else if store.offlineEmotes.globalEmoteCount > 0 || store.offlineEmotes.isSyncingGlobal {
+                    globalEmotesStrip
                 }
                 live
                 if !store.recents.isEmpty {
@@ -235,6 +241,60 @@ private struct TwitchChannelList: View {
         }
     }
 
+    @ViewBuilder private var globalEmotesStrip: some View {
+        let offline = store.offlineEmotes
+        HStack(spacing: 8) {
+            Image(systemName: Symbol.SevenTv.global)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(CobaltColor.caption)
+            Text(Copy.Twitch.emotesGlobal)
+                .font(Font.cobalt(12.5, .medium, relativeTo: .caption))
+                .foregroundStyle(CobaltColor.caption)
+            if offline.globalEmoteCount > 0 {
+                Text("·")
+                    .font(Font.cobalt(12, .medium))
+                    .foregroundStyle(CobaltColor.caption.opacity(0.6))
+                Text(Copy.Twitch.cachedEmotesCompact(offline.globalEmoteCount))
+                    .font(Font.cobalt(11.5, .medium).monospacedDigit())
+                    .foregroundStyle(CobaltColor.caption.opacity(0.85))
+            }
+            if offline.globalDiskBytes > 0 {
+                Text("·")
+                    .font(Font.cobalt(12, .medium))
+                    .foregroundStyle(CobaltColor.caption.opacity(0.6))
+                Text(Copy.Twitch.offlineCacheSummary(bytes: offline.globalDiskBytes))
+                    .font(Font.cobalt(11.5, .medium).monospacedDigit())
+                    .foregroundStyle(CobaltColor.caption.opacity(0.85))
+            }
+            Spacer(minLength: 0)
+            Button {
+                store.syncGlobalEmotes(force: true)
+            } label: {
+                HStack(spacing: 4) {
+                    if offline.isSyncingGlobal {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: Symbol.Twitch.syncEmotes)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    Text(offline.isSyncingGlobal ? Copy.Twitch.syncingEmotes : Copy.Twitch.syncAllEmotes)
+                        .font(Font.cobalt(11.5, .semibold))
+                }
+                .foregroundStyle(CobaltColor.caption)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 28)
+                .background(CobaltColor.surface, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(CobaltColor.hairline, lineWidth: 0.75)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(offline.isSyncingGlobal)
+            .accessibilityIdentifier("twitch.globalEmotes.sync")
+        }
+    }
+
     @ViewBuilder private var favourites: some View {
         let offline = store.offlineEmotes
         VStack(alignment: .leading, spacing: 10) {
@@ -242,6 +302,14 @@ private struct TwitchChannelList: View {
                 Text(Copy.Twitch.favourites)
                     .font(Font.cobalt(12.5, .medium, relativeTo: .caption))
                     .foregroundStyle(CobaltColor.caption)
+                if offline.globalEmoteCount > 0 {
+                    Text("·")
+                        .font(Font.cobalt(12, .medium))
+                        .foregroundStyle(CobaltColor.caption.opacity(0.6))
+                    Text("\(Copy.Twitch.emotesGlobal) \(offline.globalEmoteCount)")
+                        .font(Font.cobalt(11.5, .medium).monospacedDigit())
+                        .foregroundStyle(CobaltColor.caption.opacity(0.85))
+                }
                 if offline.totalDiskBytes > 0 {
                     Text("·")
                         .font(Font.cobalt(12, .medium))

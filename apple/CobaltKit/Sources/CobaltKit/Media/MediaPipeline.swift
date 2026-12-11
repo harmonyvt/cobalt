@@ -304,17 +304,17 @@ public final class MediaAnimation: Sendable {
             return
         }
 
-        let minDelay: Double = clampedPixel <= 160 ? 0.05 : (1.0 / 30.0)
+        let baseMinDelay: Double = clampedPixel <= 192 ? 0.05 : (1.0 / 30.0)
         var delays: [Double] = []
         delays.reserveCapacity(count)
         for i in 0..<count {
             let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
-            delays.append(Self.frameDelay(props, minimum: minDelay))
+            delays.append(Self.frameDelay(props, minimum: baseMinDelay))
         }
 
-        // Small chat emotes (<= 160 px, <= 64 frames, ~0.2–1.5 MB) cache decoded thumbnails for the lifetime of this
+        // Small chat/picker emotes (<= 192 px, <= 64 frames) cache decoded thumbnails for the lifetime of this
         // playback so subsequent loops spend zero CPU re-decoding WebP/GIF bitstreams. Freed immediately on stop().
-        let canCacheFrames = clampedPixel <= 160 && count <= 64
+        let canCacheFrames = clampedPixel <= 192 && count <= 64
         var cached: [ImageBox?] = canCacheFrames ? Array(repeating: nil, count: count) : []
         var emittedAny = false
 
@@ -345,7 +345,14 @@ public final class MediaAnimation: Sendable {
                     return
                 }
 
-                let wait = Duration.seconds(delays[i]) - startedAt.duration(to: .now)
+                let policyFPS = AppLifecycle.currentPowerPolicy().emoteMaxFPS
+                let effectiveDelay: Double
+                if clampedPixel <= 192, policyFPS > 0 {
+                    effectiveDelay = max(delays[i], 1.0 / policyFPS)
+                } else {
+                    effectiveDelay = delays[i]
+                }
+                let wait = Duration.seconds(effectiveDelay) - startedAt.duration(to: .now)
                 if wait > .zero {
                     try? await Task.sleep(for: wait)
                 }
@@ -399,4 +406,97 @@ public final class MediaAnimationSlot: Sendable {
     public func stop() { set(nil) }
 
     deinit { current.withLock { $0 }?.stop() }
+}
+
+/// Off-main stepped frame decoder used by `SharedEmoteAnimationHub`'s single quantized tick scheduler.
+/// Keeps all `CGImageSource` work off the main thread and caches decoded frames for small emotes (`<= 192 px`,
+/// `<= 64 frames`) so looping animations spend zero CPU re-decoding WebP/GIF bitstreams.
+final class EmoteAnimationDecoder: @unchecked Sendable {
+    private let source: CGImageSource
+    private let options: CFDictionary
+    private let frameCount: Int
+    private let delays: [Double]
+    private let canCacheFrames: Bool
+    private var cached: [ImageBox?]
+    private var currentIndex: Int = -1
+    private var elapsedInFrame: Double = 0
+
+    var isStatic: Bool { frameCount <= 1 }
+    var hasEmittedFirstFrame: Bool { currentIndex >= 0 }
+
+    init?(data: Data, maxPixel: Int) {
+        MainThreadGuard.assertOffMain()
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return nil }
+
+        let clampedPixel = max(1, maxPixel)
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: clampedPixel,
+        ]
+        self.source = source
+        self.options = opts as CFDictionary
+        self.frameCount = count
+        if count > 1 {
+            var frameDelays: [Double] = []
+            frameDelays.reserveCapacity(count)
+            for i in 0..<count {
+                let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
+                frameDelays.append(MediaAnimation.frameDelay(props, minimum: 0.05))
+            }
+            self.delays = frameDelays
+        } else {
+            self.delays = []
+        }
+        self.canCacheFrames = clampedPixel <= 192 && count <= 64
+        self.cached = self.canCacheFrames ? Array(repeating: nil, count: count) : []
+    }
+
+    /// Advances playback by `dt` seconds under the current quantized `minFrameDelay`, returning a new `ImageBox`
+    /// only when the active frame index changed (or on the very first tick).
+    func step(dt: Double, minFrameDelay: Double) -> ImageBox? {
+        MainThreadGuard.assertOffMain()
+        if currentIndex < 0 {
+            currentIndex = 0
+            elapsedInFrame = 0
+            return decodeFrame(0)
+        }
+        guard frameCount > 1 else { return nil }
+
+        elapsedInFrame += max(0, dt)
+        let currentDelay = max(minFrameDelay, delays[currentIndex])
+        guard elapsedInFrame >= currentDelay else { return nil }
+
+        var steps = 0
+        while steps < frameCount {
+            let d = max(minFrameDelay, delays[currentIndex])
+            guard elapsedInFrame >= d else { break }
+            elapsedInFrame -= d
+            currentIndex = (currentIndex + 1) % frameCount
+            steps += 1
+        }
+        // Clamp any large drift (e.g. debugger pause) so the next tick stays smooth.
+        if elapsedInFrame >= max(minFrameDelay, delays[currentIndex]) {
+            elapsedInFrame = 0
+        }
+        return decodeFrame(currentIndex)
+    }
+
+    private func decodeFrame(_ index: Int) -> ImageBox? {
+        if canCacheFrames, let hit = cached[index] {
+            return hit
+        }
+        let decoded: ImageBox? = EngineClock.measure("media.frame") {
+            CGImageSourceCreateThumbnailAtIndex(source, index, options).map(ImageBox.init)
+        }
+        if canCacheFrames {
+            cached[index] = decoded
+        }
+        return decoded
+    }
 }

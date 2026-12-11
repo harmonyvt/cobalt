@@ -21,5 +21,10 @@ extension Copy {
         static func sendToAll(_ count: Int) -> String { "send to \(count)" }
         static func composerPromptAll(_ count: Int) -> String { count == 2 ? composerPromptBoth : "message all \(count) chats" }
         static func filterAllCount(_ count: Int) -> String { count > 2 ? "all (\(count))" : filterAll }
+        static let pauseChat = "pause chat"
+        static let resumeChat = "resume"
+        static let chatPaused = "chat paused"
+        static func chatPausedTier(_ tier: String) -> String { "chat paused · \(tier.lowercased())" }
+        static let chatPausedHint = "chat connection paused to save battery"
     }
 }

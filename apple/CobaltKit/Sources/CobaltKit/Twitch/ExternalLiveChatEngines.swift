@@ -13,6 +13,8 @@ public protocol LiveChatEngine: Actor {
     func emotes() -> TwitchEmoteList
     func send(_ text: String, replyTo: String?) async -> Bool
     func setLowPowerMode(_ enabled: Bool)
+    func setPowerPolicy(_ policy: PowerPolicy)
+    func setSuspended(_ suspended: Bool)
 }
 
 extension TwitchChatEngine: LiveChatEngine {}
@@ -39,7 +41,12 @@ public enum LiveChatEngineFactory {
                 offlineEmotes: offlineEmotes
             )
         case .kick:
-            return KickChatEngine(address: address!, session: session, offlineEmotes: offlineEmotes)
+            return KickChatEngine(
+                address: address!,
+                session: session,
+                assetCache: assetCache,
+                offlineEmotes: offlineEmotes
+            )
         case .youtube:
             return YouTubeLiveChatEngine(address: address!, session: session)
         }
@@ -70,6 +77,9 @@ public enum KickChatParser {
     /// Fallback public Pusher key/cluster used by Kick's web client if the realtime bootstrap endpoint omits one.
     public static let fallbackCredentials = PusherCredentials(appKey: "34bf7a0ff419a2a775b9", cluster: "us2")
 
+    private static let emoteTokenRegex = try! NSRegularExpression(pattern: #"\[emote:(\d+):([^\]]+)\]"#)
+    private static let stripEmoteRegex = try! NSRegularExpression(pattern: #"\[emote:\d+:([^\]]+)\]"#)
+
     /// Parses `POST https://web.kick.com/api/v1/realtime/channels/<id>/chat/connection` JSON.
     public static func parseConnectionCredentials(_ data: Data) -> PusherCredentials? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -92,13 +102,21 @@ public enum KickChatParser {
         channelKey: String,
         namedEmotes: [String: ChatEmote] = [:]
     ) -> Event {
+        parseFrameWithRawContent(text, channelKey: channelKey, namedEmotes: namedEmotes).event
+    }
+
+    static func parseFrameWithRawContent(
+        _ text: String,
+        channelKey: String,
+        namedEmotes: [String: ChatEmote] = [:]
+    ) -> (event: Event, rawContent: String?) {
         guard let data = text.data(using: .utf8),
               let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let eventName = frame["event"] as? String
-        else { return .ignored }
+        else { return (.ignored, nil) }
 
-        if eventName == "pusher:ping" { return .ping }
-        if eventName == "pusher_internal:subscription_succeeded" { return .subscribed }
+        if eventName == "pusher:ping" { return (.ping, nil) }
+        if eventName == "pusher_internal:subscription_succeeded" { return (.subscribed, nil) }
 
         let payloadDict: [String: Any]?
         if let rawStr = frame["data"] as? String, let rawData = rawStr.data(using: .utf8) {
@@ -106,22 +124,22 @@ public enum KickChatParser {
         } else {
             payloadDict = frame["data"] as? [String: Any]
         }
-        guard let payload = payloadDict else { return .ignored }
+        guard let payload = payloadDict else { return (.ignored, nil) }
 
         if eventName.hasSuffix("MessageDeletedEvent") {
             if let msg = payload["message"] as? [String: Any], let id = msg["id"] as? String, !id.isEmpty {
-                return .deleted(messageID: id)
+                return (.deleted(messageID: id), nil)
             }
             if let id = payload["id"] as? String, !id.isEmpty {
-                return .deleted(messageID: id)
+                return (.deleted(messageID: id), nil)
             }
-            return .ignored
+            return (.ignored, nil)
         }
 
         if eventName.hasSuffix("ChatMessageEvent") {
             guard let id = payload["id"] as? String, !id.isEmpty,
                   let content = payload["content"] as? String
-            else { return .ignored }
+            else { return (.ignored, nil) }
 
             let sender = payload["sender"] as? [String: Any]
             let displayName = (sender?["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "chatter"
@@ -165,10 +183,10 @@ public enum KickChatParser {
                 mine: false,
                 replyTo: reply
             )
-            return .message(line)
+            return (.message(line), content)
         }
 
-        return .ignored
+        return (.ignored, nil)
     }
 
     /// Parses Kick message text containing `[emote:<id>:<name>]` tokens alongside 7TV named emotes, `@mentions`, and links.
@@ -176,11 +194,8 @@ public enum KickChatParser {
         guard content.contains("[emote:") else {
             return ChatFragmenter.fragments(text: content, ranges: [], named: namedEmotes)
         }
-        guard let regex = try? NSRegularExpression(pattern: #"\[emote:(\d+):([^\]]+)\]"#) else {
-            return ChatFragmenter.fragments(text: content, ranges: [], named: namedEmotes)
-        }
         let ns = content as NSString
-        let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
+        let matches = Self.emoteTokenRegex.matches(in: content, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else {
             return ChatFragmenter.fragments(text: content, ranges: [], named: namedEmotes)
         }
@@ -232,13 +247,15 @@ public enum KickChatParser {
         var out: [String: ChatEmote] = [:]
         out.reserveCapacity(rawEmotes.count)
         for item in rawEmotes {
-            guard let id = item["id"] as? String, !id.isEmpty,
-                  let name = item["name"] as? String, !name.isEmpty
-            else { continue }
             let d = item["data"] as? [String: Any]
+            guard let id = (item["id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? (d?["id"] as? String), !id.isEmpty,
+                  let name = (item["name"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? (d?["name"] as? String), !name.isEmpty
+            else { continue }
             let animated = (d?["animated"] as? Bool) ?? false
-            let flags = (item["flags"] as? Int) ?? (d?["flags"] as? Int) ?? 0
-            let zeroWidth = (flags & 1) != 0 || (flags & 256) != 0
+            // Set-entry bit 1 or emote-data bit 256 (1 << 8) marks zero-width emotes; check both independently.
+            let entryFlags = (item["flags"] as? Int) ?? 0
+            let dataFlags = (d?["flags"] as? Int) ?? 0
+            let zeroWidth = (entryFlags & 1) != 0 || (dataFlags & 256) != 0
             let host = d?["host"] as? [String: Any]
             let rawHostURL = (host?["url"] as? String) ?? "//cdn.7tv.app/emote/\(id)"
             let base = rawHostURL.hasPrefix("//") ? "https:\(rawHostURL)" : rawHostURL
@@ -272,9 +289,9 @@ public enum KickChatParser {
     }
 
     private static func stripEmoteMarkup(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\[emote:\d+:([^\]]+)\]"#) else { return text }
+        guard text.contains("[emote:") else { return text }
         let ns = text as NSString
-        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+        return Self.stripEmoteRegex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
     }
 
     static func parseHexColor(_ raw: String?) -> UInt32? {
@@ -290,6 +307,7 @@ public enum KickChatParser {
 public actor KickChatEngine: LiveChatEngine {
     static let publishGap: Duration = .milliseconds(150)
     static let lowPowerPublishGap: Duration = .milliseconds(400)
+    static let idlePingInterval: Duration = .seconds(60)
 
     public nonisolated let snapshots: AsyncStream<TwitchChatSnapshot>
     public nonisolated let channelName: String
@@ -297,36 +315,54 @@ public actor KickChatEngine: LiveChatEngine {
 
     private let address: StreamAddress
     private let session: URLSession
+    private let assetCache: TwitchChatAssetCache
     private let offlineEmotes: OfflineEmoteSetEngine?
     private let emoteCache: EmoteCache
     private var snapshot: TwitchChatSnapshot
+    private var globalEmotes: [String: ChatEmote] = [:]
+    private var channelEmotes: [String: ChatEmote] = [:]
     private var namedEmotes: [String: ChatEmote] = [:]
+    private var emoteList = TwitchEmoteList()
+    private var rawContent: [String: String] = [:]
+    private var fetchedLiveEmotes = false
 
     private var stopped = false
+    private var started = false
+    private var suspended = false
     private var lowPowerMode = false
+    private var powerPolicy: PowerPolicy
     private var dirty = false
     private var publishing = false
     private var socket: URLSessionWebSocketTask?
     private var runTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private var publishTask: Task<Void, Never>?
+    private var lastActivityAt: ContinuousClock.Instant = .now
 
     public init(
         address: StreamAddress,
         session: URLSession = .shared,
+        assetCache: TwitchChatAssetCache? = nil,
         offlineEmotes: OfflineEmoteSetEngine? = nil,
         emoteCache: EmoteCache = .shared
     ) {
         self.address = address
         self.session = session
+        self.assetCache = assetCache ?? (session === URLSession.shared ? .shared : TwitchChatAssetCache())
         self.offlineEmotes = offlineEmotes ?? ((session === URLSession.shared && !RunningTests.now) ? .shared : nil)
         self.emoteCache = emoteCache
+        let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.currentPowerPolicy()
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = initialPolicy.isConserving
         self.channelName = address.canonicalKey
         self.snapshot = TwitchChatSnapshot(channel: address.canonicalKey)
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     public func start() {
-        guard !stopped, runTask == nil else { return }
+        guard !stopped else { return }
+        started = true
+        guard !suspended, runTask == nil else { return }
         set(status: .connecting)
         Task { [weak self] in
             await self?.loadCachedOfflineEmotes()
@@ -338,38 +374,79 @@ public actor KickChatEngine: LiveChatEngine {
 
     public func stop() {
         stopped = true
+        suspended = false
         runTask?.cancel()
         runTask = nil
         pingTask?.cancel()
         pingTask = nil
+        publishTask?.cancel()
+        publishTask = nil
+        publishing = false
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         continuation.finish()
     }
 
-    public func emotes() -> TwitchEmoteList { TwitchEmoteList() }
+    public func setSuspended(_ suspended: Bool) {
+        guard !stopped, self.suspended != suspended else { return }
+        self.suspended = suspended
+        if suspended {
+            runTask?.cancel()
+            runTask = nil
+            pingTask?.cancel()
+            pingTask = nil
+            publishTask?.cancel()
+            publishTask = nil
+            publishing = false
+            socket?.cancel(with: .goingAway, reason: nil)
+            socket = nil
+            return
+        }
+        guard started, runTask == nil else { return }
+        set(status: .connecting)
+        runTask = Task { [weak self] in
+            await self?.runLoop()
+        }
+    }
+
+    public func emotes() -> TwitchEmoteList { emoteList }
 
     public func send(_ text: String, replyTo: String? = nil) async -> Bool { false }
 
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+        let limit = max(1, policy.chatLineLimit)
+        if snapshot.lines.count > limit {
+            let drop = snapshot.lines.count - limit
+            for old in snapshot.lines.prefix(drop) {
+                rawContent.removeValue(forKey: old.id)
+            }
+            snapshot.lines.removeFirst(drop)
+            markDirty(linesChanged: true)
+        }
+    }
+
     public func setLowPowerMode(_ enabled: Bool) {
-        lowPowerMode = enabled
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
     }
 
     private func runLoop() async {
         let resolver = KickStreamResolver(session: session)
         var attempts = 0
 
-        while !stopped, !Task.isCancelled {
+        while !stopped, !suspended, !Task.isCancelled {
             do {
                 let payload = try await resolver.fetchChannel(slug: address.identifier)
-                guard !stopped, !Task.isCancelled else { return }
+                guard !stopped, !suspended, !Task.isCancelled else { return }
                 guard let chatroomID = payload.metadata.kickChatroomID else {
                     set(status: .failed("no chatroom"))
                     return
                 }
 
-                // Best-effort 7TV Kick + global emotes (non-blocking for chat startup)
-                if namedEmotes.isEmpty {
+                // Best-effort 7TV Kick + global emotes (non-blocking for chat startup; never skipped when offline cache loaded)
+                if !fetchedLiveEmotes {
                     let uid = payload.metadata.kickUserID
                     Task { [weak self] in
                         await self?.loadSevenTvEmotes(kickUserID: uid)
@@ -408,8 +485,9 @@ public actor KickChatEngine: LiveChatEngine {
                 startPingLoop(for: task)
                 attempts = 0
 
-                while !stopped, !Task.isCancelled {
+                while !stopped, !suspended, !Task.isCancelled {
                     let message = try await task.receive()
+                    lastActivityAt = .now
                     let text: String
                     switch message {
                     case .string(let s): text = s
@@ -423,7 +501,7 @@ public actor KickChatEngine: LiveChatEngine {
                 pingTask = nil
                 socket?.cancel(with: .goingAway, reason: nil)
                 socket = nil
-                guard !stopped, !Task.isCancelled else { return }
+                guard !stopped, !suspended, !Task.isCancelled else { return }
                 attempts += 1
                 let delay = min(15, 1 << min(4, attempts))
                 set(status: .reconnecting(retryIn: delay))
@@ -433,8 +511,8 @@ public actor KickChatEngine: LiveChatEngine {
     }
 
     private func handleFrame(_ text: String, socket: URLSessionWebSocketTask) async {
-        let event = KickChatParser.parseFrame(text, channelKey: channelName, namedEmotes: namedEmotes)
-        switch event {
+        let parsed = KickChatParser.parseFrameWithRawContent(text, channelKey: channelName, namedEmotes: namedEmotes)
+        switch parsed.event {
         case .subscribed:
             set(status: .joined(canSend: false))
         case .ping:
@@ -444,30 +522,54 @@ public actor KickChatEngine: LiveChatEngine {
             if snapshot.status == .connecting {
                 snapshot.status = .joined(canSend: false)
             }
-            snapshot.lines.append(line)
-            if snapshot.lines.count > TwitchChatEngine.lineLimit {
-                snapshot.lines.removeFirst(snapshot.lines.count - TwitchChatEngine.lineLimit)
+            if let content = parsed.rawContent {
+                rawContent[line.id] = content
             }
-            markDirty()
+            snapshot.lines.append(line)
+            let limit = max(1, powerPolicy.chatLineLimit)
+            if snapshot.lines.count > limit {
+                let drop = snapshot.lines.count - limit
+                for old in snapshot.lines.prefix(drop) {
+                    rawContent.removeValue(forKey: old.id)
+                }
+                snapshot.lines.removeFirst(drop)
+            }
+            markDirty(linesChanged: true)
         case .deleted(let messageID):
             if let idx = snapshot.lines.firstIndex(where: { $0.id == messageID }), !snapshot.lines[idx].deleted {
                 snapshot.lines[idx].deleted = true
-                markDirty()
+                markDirty(linesChanged: true)
             }
         case .ignored:
             break
         }
     }
 
+    private func remainingUntilIdlePing() -> Duration {
+        let elapsed = lastActivityAt.duration(to: .now)
+        let remaining = Self.idlePingInterval - elapsed
+        return remaining > .zero ? remaining : .zero
+    }
+
+    private func markPingSent() {
+        lastActivityAt = .now
+    }
+
     private func startPingLoop(for task: URLSessionWebSocketTask) {
         pingTask?.cancel()
+        lastActivityAt = .now
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(45))
+                guard let self else { return }
+                let remaining = await self.remainingUntilIdlePing()
+                if remaining > .zero {
+                    try? await Task.sleep(for: remaining)
+                    continue
+                }
                 guard !Task.isCancelled else { return }
+                await self.markPingSent()
                 let ping = #"{"event":"pusher:ping","data":{}}"#
                 try? await task.send(.string(ping))
-                _ = self
             }
         }
     }
@@ -493,37 +595,72 @@ public actor KickChatEngine: LiveChatEngine {
         return KickChatParser.parseConnectionCredentials(data)
     }
 
+    private func rebuildEmotes() {
+        var merged = globalEmotes
+        for (k, v) in channelEmotes { merged[k] = v }
+        namedEmotes = merged
+        let sorted: ([ChatEmote]) -> [ChatEmote] = { $0.sorted { $0.lowercasedName < $1.lowercasedName } }
+        emoteList = TwitchEmoteList(
+            emotes: sorted(Array(channelEmotes.values)) + sorted(Array(globalEmotes.values)),
+            sections: TwitchEmoteList.pickerSections(
+                sevenTvChannel: Array(channelEmotes.values),
+                channelTwitch: [],
+                user: [],
+                roomID: nil,
+                sevenTvGlobal: Array(globalEmotes.values)
+            )
+        )
+        snapshot.emotesVersion += 1
+        var linesChanged = false
+        for i in snapshot.lines.indices {
+            let id = snapshot.lines[i].id
+            guard let content = rawContent[id] else { continue }
+            let next = KickChatParser.parseContentFragments(content, namedEmotes: namedEmotes)
+            if next != snapshot.lines[i].fragments {
+                snapshot.lines[i].fragments = next
+                linesChanged = true
+            }
+        }
+        markDirty(linesChanged: linesChanged)
+    }
+
     private func loadCachedOfflineEmotes() async {
         guard let offlineEmotes, !stopped else { return }
         async let cachedGlobal = offlineEmotes.cachedGlobalEmotes()
         async let cachedChannel = offlineEmotes.cachedChannelEmotes(for: channelName)
         let (g, c) = await (cachedGlobal, cachedChannel)
         guard !stopped else { return }
-        var merged = namedEmotes
-        if let g {
-            for (k, v) in g where merged[k] == nil { merged[k] = v }
+        var changed = false
+        if globalEmotes.isEmpty, let g, !g.isEmpty {
+            globalEmotes = g
+            changed = true
         }
-        if let c {
-            for (k, v) in c.emotes { merged[k] = v }
+        if channelEmotes.isEmpty, let c, !c.emotes.isEmpty {
+            channelEmotes = c.emotes
+            changed = true
         }
-        if !merged.isEmpty {
-            namedEmotes = merged
+        if changed {
+            rebuildEmotes()
         }
         await offlineEmotes.warmChannelEmotesInMemory(for: channelName)
     }
 
+    private func fetchSevenTvGlobalEmotes() async -> [String: ChatEmote] {
+        guard let globalURL = URL(string: "https://7tv.io/v3/emote-sets/global"),
+              let (data, resp) = try? await session.data(from: globalURL),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { return [:] }
+        return KickChatParser.parseSevenTvEmotes(data, source: .sevenTvGlobal)
+    }
+
     private func loadSevenTvEmotes(kickUserID: Int?) async {
         MainThreadGuard.assertOffMain()
-        var merged: [String: ChatEmote] = [:]
-        var globalMap: [String: ChatEmote] = [:]
         var channelMap: [String: ChatEmote] = [:]
         var setID: String?
         var setName: String?
-        if let globalURL = URL(string: "https://7tv.io/v3/emote-sets/global"),
-           let (data, resp) = try? await session.data(from: globalURL),
-           let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-            globalMap = KickChatParser.parseSevenTvEmotes(data, source: .sevenTvGlobal)
-            merged = globalMap
+        let globalMap = await assetCache.sevenTvGlobalEmotes { [weak self] in
+            guard let self else { return [:] }
+            return await self.fetchSevenTvGlobalEmotes()
         }
         if let kickUserID,
            let userURL = URL(string: "https://7tv.io/v3/users/kick/\(kickUserID)"),
@@ -534,10 +671,20 @@ public actor KickChatEngine: LiveChatEngine {
                 setName = wireUser.emoteSet?.name
             }
             channelMap = KickChatParser.parseSevenTvEmotes(data, source: .sevenTv)
-            for (k, v) in channelMap { merged[k] = v }
         }
-        if !merged.isEmpty {
-            namedEmotes = merged
+        guard !stopped else { return }
+        var changed = false
+        if !globalMap.isEmpty {
+            globalEmotes = globalMap
+            changed = true
+        }
+        if !channelMap.isEmpty {
+            channelEmotes = channelMap
+            changed = true
+        }
+        if changed {
+            fetchedLiveEmotes = true
+            rebuildEmotes()
             let ch = channelName
             let offline = offlineEmotes
             let cache = emoteCache
@@ -546,6 +693,7 @@ public actor KickChatEngine: LiveChatEngine {
             let resolvedSetName = setName
             let globals = globalMap
             let channels = channelMap
+            let allowBackgroundSync = powerPolicy.allowBackgroundEmoteSync
             Task(priority: .utility) {
                 if let offline {
                     if !globals.isEmpty {
@@ -562,35 +710,66 @@ public actor KickChatEngine: LiveChatEngine {
                         await offline.warmChannelEmotesInMemory(for: ch)
                         return
                     }
+                    if allowBackgroundSync, !globals.isEmpty {
+                        await offline.warmGlobalEmotesInMemory()
+                    }
                 }
-                let animatedURLs = Array(channels.values.filter(\.animated).prefix(250).map(\.url))
-                if !animatedURLs.isEmpty {
-                    await cache.prefetch(animatedURLs)
+                if allowBackgroundSync {
+                    let animatedURLs = Array((channels.values.filter(\.animated) + globals.values.filter(\.animated)).prefix(250).map(\.url))
+                    if !animatedURLs.isEmpty {
+                        await cache.prefetch(animatedURLs)
+                    }
                 }
             }
         }
     }
 
+    // MARK: - Testing helpers
+
+    func ingestFrameForTesting(_ text: String) {
+        let parsed = KickChatParser.parseFrameWithRawContent(text, channelKey: channelName, namedEmotes: namedEmotes)
+        if case .message(let line) = parsed.event {
+            if let content = parsed.rawContent {
+                rawContent[line.id] = content
+            }
+            snapshot.lines.append(line)
+            markDirty(linesChanged: true)
+        }
+    }
+
+    func loadSevenTvEmotesForTesting(kickUserID: Int? = nil) async {
+        await loadSevenTvEmotes(kickUserID: kickUserID)
+    }
+
+    func currentSnapshotForTesting() -> TwitchChatSnapshot { snapshot }
+
     private func set(status: TwitchChatStatus) {
         guard snapshot.status != status else { return }
         snapshot.status = status
+        snapshot.version &+= 1
         continuation.yield(snapshot)
     }
 
-    private func markDirty() {
+    private func markDirty(linesChanged: Bool = false) {
+        snapshot.version &+= 1
+        if linesChanged {
+            snapshot.linesVersion &+= 1
+        }
         dirty = true
-        guard !publishing else { return }
+        guard !publishing, !stopped, !suspended else { return }
         publishing = true
-        let gap = lowPowerMode ? Self.lowPowerPublishGap : Self.publishGap
-        Task { [weak self] in
+        let gap: Duration = .milliseconds(max(50, powerPolicy.chatPublishGapMs))
+        publishTask?.cancel()
+        publishTask = Task { [weak self] in
             try? await Task.sleep(for: gap)
             await self?.flushPublish()
         }
     }
 
     private func flushPublish() {
+        publishTask = nil
         publishing = false
-        guard dirty, !stopped else { return }
+        guard dirty, !stopped, !suspended else { return }
         dirty = false
         continuation.yield(snapshot)
     }
@@ -791,21 +970,30 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
     private var seenOrder: [String] = []
 
     private var stopped = false
+    private var started = false
+    private var suspended = false
     private var lowPowerMode = false
+    private var powerPolicy: PowerPolicy
     private var dirty = false
     private var publishing = false
     private var runTask: Task<Void, Never>?
+    private var publishTask: Task<Void, Never>?
 
     public init(address: StreamAddress, session: URLSession = .shared) {
         self.address = address
         self.session = session
+        let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.currentPowerPolicy()
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = initialPolicy.isConserving
         self.channelName = address.canonicalKey
         self.snapshot = TwitchChatSnapshot(channel: address.canonicalKey)
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     public func start() {
-        guard !stopped, runTask == nil else { return }
+        guard !stopped else { return }
+        started = true
+        guard !suspended, runTask == nil else { return }
         set(status: .connecting)
         runTask = Task { [weak self] in
             await self?.runLoop()
@@ -814,17 +1002,50 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
 
     public func stop() {
         stopped = true
+        suspended = false
         runTask?.cancel()
         runTask = nil
+        publishTask?.cancel()
+        publishTask = nil
+        publishing = false
         continuation.finish()
+    }
+
+    public func setSuspended(_ suspended: Bool) {
+        guard !stopped, self.suspended != suspended else { return }
+        self.suspended = suspended
+        if suspended {
+            runTask?.cancel()
+            runTask = nil
+            publishTask?.cancel()
+            publishTask = nil
+            publishing = false
+            return
+        }
+        guard started, runTask == nil else { return }
+        set(status: .connecting)
+        runTask = Task { [weak self] in
+            await self?.runLoop()
+        }
     }
 
     public func emotes() -> TwitchEmoteList { TwitchEmoteList() }
 
     public func send(_ text: String, replyTo: String? = nil) async -> Bool { false }
 
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+        let limit = max(1, policy.chatLineLimit)
+        if snapshot.lines.count > limit {
+            snapshot.lines.removeFirst(snapshot.lines.count - limit)
+            markDirty(linesChanged: true)
+        }
+    }
+
     public func setLowPowerMode(_ enabled: Bool) {
-        lowPowerMode = enabled
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
     }
 
     private func runLoop() async {
@@ -833,11 +1054,11 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
         var nextToken: String?
         var attempts = 0
 
-        while !stopped, !Task.isCancelled {
+        while !stopped, !suspended, !Task.isCancelled {
             if nextToken == nil {
                 do {
                     let watch = try await resolver.fetchWatchPage(address: address)
-                    guard !stopped, !Task.isCancelled else { return }
+                    guard !stopped, !suspended, !Task.isCancelled else { return }
                     if let token = watch.chatContinuation, !token.isEmpty {
                         nextToken = token
                         set(status: .joined(canSend: false))
@@ -851,7 +1072,7 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
                         continue
                     }
                 } catch {
-                    guard !stopped, !Task.isCancelled else { return }
+                    guard !stopped, !suspended, !Task.isCancelled else { return }
                     attempts += 1
                     let delay = min(15, 1 << min(4, attempts))
                     set(status: .reconnecting(retryIn: delay))
@@ -880,7 +1101,7 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
                 req.httpBody = try JSONSerialization.data(withJSONObject: body)
                 MainThreadGuard.assertOffMain()
                 let (data, response) = try await session.data(for: req)
-                guard !stopped, !Task.isCancelled else { return }
+                guard !stopped, !suspended, !Task.isCancelled else { return }
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw TwitchHLSError.playlistFailed((response as? HTTPURLResponse)?.statusCode ?? 0)
                 }
@@ -892,6 +1113,7 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
                 attempts = 0
 
                 if !parsed.lines.isEmpty {
+                    let limit = max(1, powerPolicy.chatLineLimit)
                     var appended = false
                     for line in parsed.lines {
                         guard seenIDs.insert(line.id).inserted else { continue }
@@ -899,23 +1121,25 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
                         snapshot.lines.append(line)
                         appended = true
                     }
-                    if snapshot.lines.count > TwitchChatEngine.lineLimit {
-                        snapshot.lines.removeFirst(snapshot.lines.count - TwitchChatEngine.lineLimit)
+                    if snapshot.lines.count > limit {
+                        snapshot.lines.removeFirst(snapshot.lines.count - limit)
                     }
-                    if seenOrder.count > TwitchChatEngine.lineLimit * 2 {
-                        let drop = seenOrder.count - TwitchChatEngine.lineLimit * 2
+                    let seenCap = max(limit * 2, 160)
+                    if seenOrder.count > seenCap {
+                        let drop = seenOrder.count - seenCap
                         for old in seenOrder.prefix(drop) { seenIDs.remove(old) }
                         seenOrder.removeFirst(drop)
                     }
-                    if appended { markDirty() }
+                    if appended { markDirty(linesChanged: true) }
                 }
 
                 nextToken = parsed.nextContinuation
                 let baseMs = max(1200, min(10_000, parsed.timeoutMs))
-                let waitMs = lowPowerMode ? max(2500, min(12_000, baseMs * 2)) : baseMs
+                let scaledMs = Int((Double(baseMs) * max(1.0, powerPolicy.youtubeChatPollMultiplier)).rounded())
+                let waitMs = max(1200, min(15_000, scaledMs))
                 try? await Task.sleep(for: .milliseconds(waitMs))
             } catch {
-                guard !stopped, !Task.isCancelled else { return }
+                guard !stopped, !suspended, !Task.isCancelled else { return }
                 attempts += 1
                 if attempts >= 3 { nextToken = nil }
                 let delay = min(15, 1 << min(4, attempts))
@@ -928,23 +1152,30 @@ public actor YouTubeLiveChatEngine: LiveChatEngine {
     private func set(status: TwitchChatStatus) {
         guard snapshot.status != status else { return }
         snapshot.status = status
+        snapshot.version &+= 1
         continuation.yield(snapshot)
     }
 
-    private func markDirty() {
+    private func markDirty(linesChanged: Bool = false) {
+        snapshot.version &+= 1
+        if linesChanged {
+            snapshot.linesVersion &+= 1
+        }
         dirty = true
-        guard !publishing else { return }
+        guard !publishing, !stopped, !suspended else { return }
         publishing = true
-        let gap = lowPowerMode ? Self.lowPowerPublishGap : Self.publishGap
-        Task { [weak self] in
+        let gap: Duration = .milliseconds(max(50, powerPolicy.chatPublishGapMs))
+        publishTask?.cancel()
+        publishTask = Task { [weak self] in
             try? await Task.sleep(for: gap)
             await self?.flushPublish()
         }
     }
 
     private func flushPublish() {
+        publishTask = nil
         publishing = false
-        guard dirty, !stopped else { return }
+        guard dirty, !stopped, !suspended else { return }
         dirty = false
         continuation.yield(snapshot)
     }

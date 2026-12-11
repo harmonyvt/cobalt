@@ -74,5 +74,9 @@ extension Symbol {
         static let zeroWidth = "square.stack.3d.up"
         /// A set already holding the emote (the picker's check).
         static let setHasIt = "checkmark.circle.fill"
+        /// The 7TV global emote set.
+        static let global = "globe"
+        /// Syncing or refreshing the offline 7TV global emote set.
+        static let sync = "arrow.clockwise"
     }
 }

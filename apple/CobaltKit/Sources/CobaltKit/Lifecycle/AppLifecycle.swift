@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 // The app's one listener for "is the app active, in the background, low on memory" (apple/ARCHITECTURE.md, "Who owns
 // what"). Before this, 37 places each read scenePhase or watched the app notifications themselves, with mixed Will/Did
@@ -37,6 +38,7 @@ public enum LifecycleEvent: Sendable, Equatable {
     case memoryWarning
     case thermalChanged(ProcessInfo.ThermalState)
     case lowPowerModeChanged(Bool)
+    case powerPreferenceChanged(PowerPreference)
     /// Mac: Cmd-H / the app was hidden, and shown again.
     case hidden
     case unhidden
@@ -50,17 +52,29 @@ public struct LifecycleSnapshot: Sendable, Equatable {
     public var thermal: ProcessInfo.ThermalState
     /// iOS/macOS Low Power Mode is enabled.
     public var isLowPowerMode: Bool
+    /// User-selected power preference from Settings (`Auto`, `Standard`, `Low Power`, `Extreme Low Power`).
+    public var powerPreference: PowerPreference
+    /// Resolved power/thermal policy derived from `powerPreference`, `thermal`, `isLowPowerMode`, and `memoryPressure`.
+    public var power: PowerPolicy
 
     public init(
         phase: AppPhase = .launching,
         memoryPressure: Bool = false,
         thermal: ProcessInfo.ThermalState = .nominal,
-        isLowPowerMode: Bool = false
+        isLowPowerMode: Bool = false,
+        powerPreference: PowerPreference = .auto
     ) {
         self.phase = phase
         self.memoryPressure = memoryPressure
         self.thermal = thermal
         self.isLowPowerMode = isLowPowerMode
+        self.powerPreference = powerPreference
+        self.power = PowerPolicy.resolve(
+            preference: powerPreference,
+            thermal: thermal,
+            isLowPowerMode: isLowPowerMode,
+            memoryPressure: memoryPressure
+        )
     }
 
     /// On screen (active or inactive). Polling, animation and playback may run.
@@ -69,8 +83,8 @@ public struct LifecycleSnapshot: Sendable, Equatable {
     public var isActive: Bool { phase == .active }
     /// Heavy, optional work (animation, prefetch) should hold back: serious or critical thermal state, or memory pressure.
     public var shouldThrottle: Bool { memoryPressure || thermal == .serious || thermal == .critical }
-    /// Broad power-conservation state: Low Power Mode OR thermal/memory throttling.
-    public var shouldConservePower: Bool { isLowPowerMode || shouldThrottle }
+    /// Broad power-conservation state derived from the resolved `PowerPolicy`.
+    public var shouldConservePower: Bool { power.isConserving }
 }
 
 /// How hard a cache should let go.
@@ -140,7 +154,15 @@ public enum LifecycleRules {
             next.thermal = state
         case .lowPowerModeChanged(let enabled):
             next.isLowPowerMode = enabled
+        case .powerPreferenceChanged(let preference):
+            next.powerPreference = preference
         }
+        next.power = PowerPolicy.resolve(
+            preference: next.powerPreference,
+            thermal: next.thermal,
+            isLowPowerMode: next.isLowPowerMode,
+            memoryPressure: next.memoryPressure
+        )
         // Repeats (a second "did become active", the same thermal state) are not delivered, but a memory warning always is.
         let deliver = next != s || event == .memoryWarning || event == .willTerminate
         return Outcome(snapshot: next, purge: purge, deliver: deliver)
@@ -152,8 +174,22 @@ public enum LifecycleRules {
 public final class AppLifecycle {
     public static let shared = AppLifecycle()
 
+    /// Lock-protected mirror of `AppLifecycle.shared.snapshot.power` for off-main engines and telemetry.
+    nonisolated private static let powerBox = Mutex<PowerPolicy>(PowerPolicy.forTier(.standard, preference: .auto))
+
+    /// Reads the latest resolved `PowerPolicy` from any thread or actor without hopping to `@MainActor`.
+    nonisolated public static func currentPowerPolicy() -> PowerPolicy {
+        powerBox.withLock { $0 }
+    }
+
     /// The state now. Read it from code; views read the Environment copy.
-    public private(set) var snapshot = LifecycleSnapshot()
+    public private(set) var snapshot = LifecycleSnapshot() {
+        didSet {
+            if self === Self.shared {
+                Self.powerBox.withLock { $0 = snapshot.power }
+            }
+        }
+    }
 
     private struct Entry { weak var target: (any LifecycleAware)?; let order: LifecycleOrder; let seq: Int }
     private struct PurgeEntry { weak var target: (any Purgeable)? }
@@ -200,9 +236,25 @@ public final class AppLifecycle {
             MainActor.assumeIsolated { self?.feed(.lowPowerModeChanged(enabled)) }
         })
         let state = ProcessInfo.processInfo.thermalState
-        if state != snapshot.thermal { snapshot.thermal = state }
         let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
-        if lpm != snapshot.isLowPowerMode { snapshot.isLowPowerMode = lpm }
+        let storedPref = (AppGroup.defaults().string(forKey: Settings.powerPreferenceKey)
+            ?? UserDefaults.standard.string(forKey: Settings.powerPreferenceKey))
+            .flatMap(PowerPreference.init(rawValue:)) ?? .auto
+        var seeded = snapshot
+        seeded.thermal = state
+        seeded.isLowPowerMode = lpm
+        seeded.powerPreference = storedPref
+        seeded.power = PowerPolicy.resolve(
+            preference: seeded.powerPreference,
+            thermal: seeded.thermal,
+            isLowPowerMode: seeded.isLowPowerMode,
+            memoryPressure: seeded.memoryPressure
+        )
+        if seeded != snapshot {
+            snapshot = seeded
+        } else if self === Self.shared {
+            Self.powerBox.withLock { $0 = snapshot.power }
+        }
     }
 
     /// Signs a process-lifetime object up for events, called in `order` (then in the order they registered). Held weakly.

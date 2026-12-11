@@ -36,7 +36,7 @@ import Testing
         #expect(ellPaint.kind == .radial)
         #expect(ellPaint.shape == .ellipse)
         #expect(ellPaint.repeats)
-        #expect(ellPaint.animation.mode == .drift)
+        #expect(ellPaint.animation.mode == .none)
 
         let circleUniforms = SevenTvPaintShaderUniforms(paint: circlePaint)
         let ellipseUniforms = SevenTvPaintShaderUniforms(paint: ellPaint)
@@ -215,8 +215,8 @@ import Testing
         #expect(uniforms.shadowFloats.count == 10 * SevenTvPaintShaderUniforms.shadowStride)
         #expect(uniforms.shadowPadX >= 7)
         #expect(uniforms.shadowPadY >= 7)
-        // 28-stop non-repeating paint gets subtle default shimmer.
-        #expect(paint.animation.mode == .shimmer)
+        // Static multi-stop paints stay static by default (no synthetic 15 Hz shader clock).
+        #expect(paint.animation.mode == .none)
     }
 
     @Test func simpleTwoStopAndPlainPaintsStayStaticWithoutClockOverhead() {

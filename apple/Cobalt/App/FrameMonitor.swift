@@ -43,8 +43,21 @@ enum FrameMonitor {
     private static var paneChanges = 0
     /// Screens that changed their layout tier during this stretch (`LayoutSwap`).
     private static var layoutSwaps = 0
+    /// True while a live stream is playing on any tab so ProMotion stays capped at 60 Hz across tabs.
+    private static var liveStreamActive = false
 
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Updates whether a live stream is actively playing so `startLink()` caps ProMotion at 60 Hz on any tab.
+    static func setLiveStreamActive(_ active: Bool) {
+        guard active != liveStreamActive else { return }
+        liveStreamActive = active
+        #if os(iOS)
+        if let link {
+            applyFrameRateRange(to: link)
+        }
+        #endif
+    }
 
     // MARK: input
 
@@ -79,8 +92,8 @@ enum FrameMonitor {
 
     private static func begin() {
         guard !running else { return }
-        // In Low Power Mode, avoid starting a CADisplayLink that can keep ProMotion elevated.
-        guard !AppLifecycle.shared.snapshot.isLowPowerMode, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        // Skip CADisplayLink frame probing whenever the active power policy disables FrameMonitor.
+        guard AppLifecycle.currentPowerPolicy().frameMonitorMode != .disabled else { return }
         stats = FrameStats()
         startScreen = Analytics.currentScreen
         scrolled = false
@@ -164,8 +177,10 @@ enum FrameMonitor {
         if end != startScreen { data["to"] = .string(end) }
         data["kind"] = .string(kind.rawValue)
         data["move"] = .int(Int(max(dx, dy)))
-        data["thermal"] = .string(thermal)
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { data["low_power"] = .bool(true) }
+        let snap = AppLifecycle.shared.snapshot
+        data["thermal"] = .string(EnergyThermal(snap.thermal).rawValue)
+        data["power_tier"] = .string(snap.power.tier.telemetryName)
+        if snap.isLowPowerMode { data["low_power"] = .bool(true) }
         if stats.worstMs >= 100 { data["breadcrumbs"] = .string(Breadcrumbs.recent()) }
         if let paneChange {
             for (key, value) in paneChange { data["pane_\(key)"] = value }
@@ -175,16 +190,6 @@ enum FrameMonitor {
         Analytics.event("frames", values: data)
         // the self-hosted log keeps only the rough ones
         if stats.hitchRatio >= 10 || stats.severe > 0 { Telemetry.log(.info, .ui, "frames", data: data) }
-    }
-
-    private static var thermal: String {
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: "nominal"
-        case .fair: "fair"
-        case .serious: "serious"
-        case .critical: "critical"
-        @unknown default: "unknown"
-        }
     }
 
     // MARK: the display link
@@ -197,16 +202,20 @@ enum FrameMonitor {
 
     private static func startLink() {
         let link = CADisplayLink(target: target, selector: #selector(LinkTarget.tick(_:)))
-        let snap = AppLifecycle.shared.snapshot
-        if snap.shouldConservePower || startScreen == "twitch" {
-            // Do not force ProMotion to 120 Hz while watching 30/60 fps live video or under thermal/power pressure.
+        applyFrameRateRange(to: link)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private static func applyFrameRateRange(to link: CADisplayLink) {
+        let mode = AppLifecycle.currentPowerPolicy().frameMonitorMode
+        if mode == .capped60 || liveStreamActive || startScreen == "twitch" {
+            // Do not force ProMotion to 120 Hz while watching 30/60 fps live video on any tab or under balanced/thermal policy.
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         } else {
             // ask for the display's top rate, so a 120 Hz frame missed is seen as missed (Info.plist opts the iPhone in)
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         }
-        link.add(to: .main, forMode: .common)
-        self.link = link
     }
 
     private static func stopLink() {

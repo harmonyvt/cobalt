@@ -69,7 +69,8 @@ enum Analytics {
                         guard configured == nil, !model.isPreview, let now = model.capabilities.postHog,
                               model.settings.sendTelemetry else { return }
                         replayWanted = model.settings.recordSessions
-                        timedSetup(now, replay: replayWanted && !replayKilled)
+                        replayPausedForPower = !AppLifecycle.shared.snapshot.power.allowSessionReplay
+                        timedSetup(now, replay: replayWanted && !replayKilled && !replayPausedForPower && activeStreams == 0)
                         configured = now
                         watchFeatureFlags()
                         sync(model: model)
@@ -102,6 +103,8 @@ enum Analytics {
                 w.lpm = snap.isLowPowerMode
                 w.screen = screenNow
                 w.replay = replayNow
+                w.powerTier = snap.power.tier.telemetryName
+                w.powerPref = snap.power.preference.rawValue
             }
             EnergySampler.shared.emit = { name, values in Analytics.event(name, values: values) }
             UnkernelTelemetry.emit = { name, values in Analytics.event(name, values: values) }
@@ -190,8 +193,14 @@ enum Analytics {
     /// The `replay` super property last registered, so frames can be compared with replay on and off.
     private static var replayRegistered: Bool?
 
-    /// True while Low Power Mode or serious/critical thermal pressure suspends GPU session replay capture.
-    private static var replayPausedForPower = AppLifecycle.shared.snapshot.shouldConservePower
+    /// True while power/thermal policy suspends GPU session replay capture.
+    private static var replayPausedForPower = !AppLifecycle.shared.snapshot.power.allowSessionReplay
+
+    /// Number of active live streams reported by `TwitchPlayerHost`.
+    private static var activeStreams = 0
+
+    /// True while any live stream is playing (pauses GPU session replay capture and caps ProMotion).
+    private static var replayPausedForStreams: Bool { activeStreams > 0 }
 
     private static func flagsLoaded() {
         let killed = PostHogSDK.shared.isFeatureEnabled("replay-off", sendFeatureFlagEvent: false)
@@ -209,12 +218,21 @@ enum Analytics {
         applyReplay()
     }
 
-    /// Starts or stops replay to match the settings, kill switch, and power/thermal state, and registers what is really
-    /// recording as the `replay` super property.
+    /// Updates active live-stream count so session replay pauses and `FrameMonitor` caps at 60 Hz across tabs.
+    static func setActiveStreams(_ count: Int) {
+        let clamped = max(0, count)
+        guard clamped != activeStreams else { return }
+        activeStreams = clamped
+        FrameMonitor.setLiveStreamActive(clamped > 0)
+        applyReplay()
+    }
+
+    /// Starts or stops replay to match the settings, kill switch, power/thermal policy, and active stream count,
+    /// and registers what is really recording as the `replay` super property.
     private static func applyReplay() {
         guard running else { return }
         #if os(iOS)
-        let on = replayWanted && !replayKilled && !replayPausedForPower
+        let on = replayWanted && !replayKilled && !replayPausedForPower && !replayPausedForStreams
         if on, !PostHogSDK.shared.isSessionReplayActive() {
             PostHogSDK.shared.startSessionRecording()
         } else if !on, PostHogSDK.shared.isSessionReplayActive() {
@@ -234,6 +252,8 @@ enum Analytics {
     fileprivate static func flushForBackground() {
         EngineClock.drain()
         guard running else { return }
+        // In Low Power / Extreme mode, skip background flush + UIBackgroundTask so we don't wake the cellular radio.
+        guard !AppLifecycle.currentPowerPolicy().deferBackgroundTelemetryUpload else { return }
         #if os(iOS)
         let app = UIApplication.shared
         let taskID = Mutex<UIBackgroundTaskIdentifier>(.invalid)
@@ -345,15 +365,17 @@ enum Analytics {
 @MainActor
 private final class AnalyticsLifecycle: LifecycleAware {
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
-        HangSampler.shared.setActive(snapshot.isActive)
-        Analytics.setPowerConservation(snapshot.shouldConservePower)
+        HangSampler.shared.setMode(snapshot.isActive ? snapshot.power.hangSamplerMode : .paused)
+        Analytics.setPowerConservation(!snapshot.power.allowSessionReplay)
         TwitchPlayerHost.shared.publishEnergyPlayback(backgrounding: !snapshot.isForeground)
         EnergySampler.shared.setLifecycle(
             isForeground: snapshot.isForeground,
             thermal: snapshot.thermal,
-            lpm: snapshot.isLowPowerMode
+            lpm: snapshot.isLowPowerMode,
+            powerTier: snapshot.power.tier.telemetryName,
+            powerPref: snapshot.power.preference.rawValue
         )
-        if snapshot.isLowPowerMode { FrameMonitor.appLeft() }
+        if snapshot.power.frameMonitorMode == .disabled { FrameMonitor.appLeft() }
         // the frame timer never measures time away from the screen
         if event == .willResignActive || event == .didEnterBackground { FrameMonitor.appLeft() }
         #if os(iOS)

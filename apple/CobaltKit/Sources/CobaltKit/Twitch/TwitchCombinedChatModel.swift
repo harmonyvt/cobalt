@@ -300,16 +300,32 @@ public final class TwitchCombinedChatModel {
     public private(set) var replyTo: TwitchChatLine?
     /// Active composer send target. Initialized once on keyboard open (`reply > filter > focus`),
     /// then changed ONLY via explicit menu selection (or tapping a line to reply).
-    public private(set) var composerTarget: TwitchChatSendTarget = .channel("")
+    public private(set) var composerTarget: TwitchChatSendTarget = .channel("") {
+        didSet {
+            if composerTarget != oldValue {
+                refreshCachedActiveEmotes()
+            }
+        }
+    }
     /// True once composer target has been initialized for the current composer session / reply / menu override.
     public private(set) var composerTargetLocked = false
+    /// True when the user explicitly paused live chat (suspends all underlying chat sockets).
+    public private(set) var isChatPaused: Bool = false
 
     /// Merged lines in strict monotonic live arrival order (never re-sorted by `tmi-sent-ts + delay`).
     public private(set) var allLines: [TwitchChatLine] = []
     /// Latest snapshot per channel login.
     public private(set) var channelSnapshots: [String: TwitchChatSnapshot] = [:]
+    /// Separated per-channel send capability so composer/picker readers do NOT observe `channelSnapshots` / `allLines`.
+    public private(set) var channelCanSend: [String: Bool] = [:]
+    /// Separated per-channel connection status so headers do NOT observe `channelSnapshots` / `allLines`.
+    public private(set) var channelStatus: [String: TwitchChatStatus] = [:]
+    /// Separated per-channel room modes so headers do NOT observe `channelSnapshots` / `allLines`.
+    public private(set) var channelRooms: [String: TwitchRoomState] = [:]
     /// Latest emote list per channel login.
     public private(set) var channelEmotes: [String: TwitchEmoteList] = [:]
+    /// Precomputed emote list for the active composer target, updated only when `channelEmotes`, `channels`, or `composerTarget` changes.
+    public private(set) var cachedActiveEmotes: TwitchEmoteList = TwitchEmoteList()
     /// Recently picked emotes across this session, newest first.
     public private(set) var recentEmotes: [ChatEmote] = []
 
@@ -353,60 +369,60 @@ public final class TwitchCombinedChatModel {
         return target != focused
     }
 
-    /// Whether the currently selected composer target can send messages.
+    /// Whether the currently selected composer target can send messages (observes `channelCanSend`, never `allLines`).
     public var canSendToTarget: Bool {
         switch composerTarget {
         case .channel(let ch):
-            return channelSnapshots[ch]?.canSend == true
+            return channelCanSend[ch] == true
         case .both:
-            return channels.contains { channelSnapshots[$0]?.canSend == true }
+            return channels.contains { channelCanSend[$0] == true }
         }
     }
 
-    /// Whether any active channel can send messages (controls tap-to-reply availability).
+    /// Whether any active channel can send messages (controls tap-to-reply availability; observes `channelCanSend`).
     public var canSendAny: Bool {
-        channels.contains { channelSnapshots[$0]?.canSend == true }
+        channels.contains { channelCanSend[$0] == true }
     }
 
-    /// Status summary for the header (follows active filter when filtered, else combined summary).
+    /// Convenience alias matching `TwitchStore.canSend` without observing `channelSnapshots` / `allLines`.
+    public var canSend: Bool { canSendAny }
+
+    /// Status summary for the header (follows active filter when filtered, else combined summary; observes `channelStatus`).
     public var headerStatus: TwitchChatStatus {
-        if case .channel(let ch) = filter, let snap = channelSnapshots[ch] {
-            return snap.status
+        if case .channel(let ch) = filter, let status = channelStatus[ch] {
+            return status
         }
-        let snaps = channels.compactMap { channelSnapshots[$0] }
-        if snaps.isEmpty { return .connecting }
-        if snaps.contains(where: { $0.canSend }) { return .joined(canSend: true) }
-        if snaps.contains(where: { if case .joined = $0.status { return true }; return false }) {
+        let statuses = channels.compactMap { channelStatus[$0] }
+        if statuses.isEmpty { return .connecting }
+        if statuses.contains(where: { if case .joined(let can) = $0 { return can }; return false }) {
+            return .joined(canSend: true)
+        }
+        if statuses.contains(where: { if case .joined = $0 { return true }; return false }) {
             return .joined(canSend: false)
         }
-        for s in snaps {
-            if case .reconnecting = s.status { return s.status }
+        for s in statuses {
+            if case .reconnecting = s { return s }
         }
-        for s in snaps {
-            if case .failed = s.status { return s.status }
+        for s in statuses {
+            if case .failed = s { return s }
         }
         return .connecting
     }
 
-    /// Room state for the header (shown for the active single channel or active filtered channel).
+    /// Room state for the header (shown for the active single channel or active filtered channel; observes `channelRooms`).
     public var headerRoom: TwitchRoomState {
-        if case .channel(let ch) = filter, let snap = channelSnapshots[ch] {
-            return snap.room
+        if case .channel(let ch) = filter, let room = channelRooms[ch] {
+            return room
         }
-        if channels.count == 1, let first = channels.first, let snap = channelSnapshots[first] {
-            return snap.room
+        if channels.count == 1, let first = channels.first, let room = channelRooms[first] {
+            return room
         }
         return TwitchRoomState()
     }
 
-    /// Emote list tailored to the current composer target (channel-specific when targeting 1 channel; merged for All).
+    /// Emote list tailored to the current composer target (precomputed in `cachedActiveEmotes`; never rebuilt in `body`).
     public var activeEmotes: TwitchEmoteList {
-        switch composerTarget {
-        case .channel(let ch):
-            return channelEmotes[ch] ?? TwitchEmoteList()
-        case .both:
-            return mergedEmotesForBoth()
-        }
+        cachedActiveEmotes
     }
 
     /// Recent emotes usable for the current composer target.
@@ -431,6 +447,12 @@ public final class TwitchCombinedChatModel {
     @ObservationIgnored private var engines: [String: any LiveChatEngine] = [:]
     @ObservationIgnored private var listeners: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var emotesVersions: [String: Int] = [:]
+    /// Last ingested monotonic snapshot & line revisions per channel for O(1) duplicate/cosmetic-only skipping.
+    @ObservationIgnored private var lastSnapshotVersion: [String: UInt64] = [:]
+    @ObservationIgnored private var lastLinesVersion: [String: UInt64] = [:]
+    /// Pending live snapshots waiting for the shared `@MainActor` coalesce window to flush in one aligned batch.
+    @ObservationIgnored private var pendingSnapshots: [String: TwitchChatSnapshot] = [:]
+    @ObservationIgnored private var coalesceTask: Task<Void, Never>?
     /// Per-channel set of already-seen line IDs so an evicted line from a slower channel is never re-appended.
     @ObservationIgnored private var knownIDsByChannel: [String: Set<String>] = [:]
     /// Monotonic arrival sequence counter for deterministic arrival ordering.
@@ -440,6 +462,9 @@ public final class TwitchCombinedChatModel {
     /// True after an explicit channel/both pick from the composer target menu until overridden by a filter pick or reply.
     @ObservationIgnored private var hasExplicitTargetSelection = false
     @ObservationIgnored private var lowPowerMode = false
+    @ObservationIgnored private var powerPolicy: PowerPolicy
+    @ObservationIgnored private var chatVisible = true
+    @ObservationIgnored private var isForeground = true
 
     public init(
         assetCache: TwitchChatAssetCache = .shared,
@@ -449,6 +474,18 @@ public final class TwitchCombinedChatModel {
         self.assetCache = assetCache
         self.sendLimiter = sendLimiter
         self.offlineEmotes = offlineEmotes
+        let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.shared.snapshot.power
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = initialPolicy.isConserving
+        self.isForeground = RunningTests.now ? true : (AppLifecycle.shared.snapshot.phase != .background)
+    }
+
+    private var shouldSuspendEngines: Bool {
+        isChatPaused || !chatVisible || !isForeground
+    }
+
+    private var effectiveCombinedLineLimit: Int {
+        max(1, min(Self.combinedLineLimit, powerPolicy.combinedChatLineLimit))
     }
 
     // MARK: - channel & engine lifecycle
@@ -465,20 +502,30 @@ public final class TwitchCombinedChatModel {
         let incomingSet = Set(normalized)
 
         // Stop engines for removed channels
+        var emotesRemoved = false
         for existing in Array(engines.keys) where !incomingSet.contains(existing) {
             listeners[existing]?.cancel()
             listeners[existing] = nil
+            pendingSnapshots[existing] = nil
             if let engine = engines.removeValue(forKey: existing) {
                 Task { await engine.stop() }
             }
             channelSnapshots[existing] = nil
-            channelEmotes[existing] = nil
+            channelCanSend[existing] = nil
+            channelStatus[existing] = nil
+            channelRooms[existing] = nil
+            if channelEmotes.removeValue(forKey: existing) != nil {
+                emotesRemoved = true
+            }
             emotesVersions[existing] = nil
+            lastSnapshotVersion[existing] = nil
+            lastLinesVersion[existing] = nil
             knownIDsByChannel[existing] = nil
         }
 
         // Start engines for newly added channels, routing Twitch / Kick / YouTube via LiveChatEngineFactory
-        let lpm = lowPowerMode
+        let policy = powerPolicy
+        let suspended = shouldSuspendEngines
         for ch in normalized where engines[ch] == nil {
             let engine = LiveChatEngineFactory.make(
                 channel: ch,
@@ -490,21 +537,71 @@ public final class TwitchCombinedChatModel {
             engines[ch] = engine
             startListening(to: engine, channel: ch)
             Task {
-                if lpm { await engine.setLowPowerMode(true) }
+                await engine.setPowerPolicy(policy)
+                if suspended { await engine.setSuspended(true) }
                 await engine.start()
             }
         }
 
         applyChannelLayout(normalized: normalized, displayNames: displayNames, focusedChannel: rawFocused)
+        if emotesRemoved {
+            refreshCachedActiveEmotes()
+        }
+    }
+
+    /// Propagates resolved `PowerPolicy` to all active chat engines and trims combined lines to the active budget.
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+        let limit = effectiveCombinedLineLimit
+        if allLines.count > limit {
+            var trimmed = allLines
+            trimmed.removeFirst(trimmed.count - limit)
+            allLines = trimmed
+        }
+        let active = Array(engines.values)
+        for engine in active {
+            Task { await engine.setPowerPolicy(policy) }
+        }
     }
 
     /// Propagates iOS Low Power Mode / power conservation state to all active chat engines.
     public func setLowPowerMode(_ enabled: Bool) {
-        guard lowPowerMode != enabled else { return }
-        lowPowerMode = enabled
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
+    }
+
+    /// Pauses or resumes live chat sockets at the user's request.
+    public func setChatPaused(_ paused: Bool) {
+        guard isChatPaused != paused else { return }
+        isChatPaused = paused
+        syncEngineSuspension()
+    }
+
+    /// Updates whether the chat pane is currently visible on screen (hidden in `.bar` mode suspends sockets).
+    public func setChatVisible(_ visible: Bool) {
+        guard chatVisible != visible else { return }
+        chatVisible = visible
+        syncEngineSuspension()
+    }
+
+    /// Updates foreground/background visibility from `TwitchStore`'s lifecycle observer.
+    public func setForeground(_ foreground: Bool) {
+        guard isForeground != foreground else { return }
+        isForeground = foreground
+        syncEngineSuspension()
+    }
+
+    private func syncEngineSuspension() {
+        let suspended = shouldSuspendEngines
+        if suspended {
+            coalesceTask?.cancel()
+            coalesceTask = nil
+            pendingSnapshots.removeAll()
+        }
         let active = Array(engines.values)
         for engine in active {
-            Task { await engine.setLowPowerMode(enabled) }
+            Task { await engine.setSuspended(suspended) }
         }
     }
 
@@ -517,7 +614,8 @@ public final class TwitchCombinedChatModel {
     ) {
         stop()
         var ordered: [String] = []
-        let lpm = lowPowerMode
+        let policy = powerPolicy
+        let suspended = shouldSuspendEngines
         for engine in newEngines.prefix(Self.maxChannels) {
             let ch = StreamAddress.canonicalKey(for: engine.channelName)
             guard !ch.isEmpty, !ordered.contains(ch) else { continue }
@@ -526,7 +624,8 @@ public final class TwitchCombinedChatModel {
             startListening(to: engine, channel: ch)
             if autoStart {
                 Task {
-                    if lpm { await engine.setLowPowerMode(true) }
+                    await engine.setPowerPolicy(policy)
+                    if suspended { await engine.setSuspended(true) }
                     await engine.start()
                 }
             }
@@ -545,6 +644,9 @@ public final class TwitchCombinedChatModel {
     }
 
     public func stop() {
+        coalesceTask?.cancel()
+        coalesceTask = nil
+        pendingSnapshots.removeAll()
         for task in listeners.values { task.cancel() }
         listeners.removeAll()
         let toStop = Array(engines.values)
@@ -563,8 +665,14 @@ public final class TwitchCombinedChatModel {
         hasExplicitTargetSelection = false
         allLines = []
         channelSnapshots = [:]
+        channelCanSend = [:]
+        channelStatus = [:]
+        channelRooms = [:]
         channelEmotes = [:]
+        cachedActiveEmotes = TwitchEmoteList()
         emotesVersions = [:]
+        lastSnapshotVersion = [:]
+        lastLinesVersion = [:]
         knownIDsByChannel = [:]
     }
 
@@ -573,15 +681,64 @@ public final class TwitchCombinedChatModel {
         listeners[channel] = Task { [weak self] in
             for await snap in engine.snapshots {
                 guard let self else { return }
-                self.ingest(snap)
+                self.enqueueLiveSnapshot(snap, channel: channel)
                 if snap.emotesVersion != self.emotesVersions[channel] {
                     self.emotesVersions[channel] = snap.emotesVersion
                     let list = await engine.emotes()
                     if list != self.channelEmotes[channel] {
                         self.channelEmotes[channel] = list
+                        self.refreshCachedActiveEmotes()
                     }
                 }
             }
+        }
+    }
+
+    /// Coalesces unaligned snapshots from 1...4 live engines into one aligned `@MainActor` flush aligned to
+    /// `powerPolicy.chatPublishGapMs`, preventing 26+ Hz UI redraws and autoscroll storms.
+    private func enqueueLiveSnapshot(_ snap: TwitchChatSnapshot, channel: String) {
+        let ch = StreamAddress.canonicalKey(for: channel)
+        pendingSnapshots[ch] = snap
+        // First snapshot for a channel flushes immediately so chat opens without an artificial extra delay.
+        if channelSnapshots[ch] == nil {
+            flushPendingSnapshots()
+            return
+        }
+        guard coalesceTask == nil else { return }
+        let gap: Duration = .milliseconds(max(50, powerPolicy.chatPublishGapMs))
+        coalesceTask = Task { [weak self] in
+            try? await Task.sleep(for: gap)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingSnapshots()
+        }
+    }
+
+    private func flushPendingSnapshots() {
+        coalesceTask = nil
+        guard !pendingSnapshots.isEmpty else { return }
+        let batch = pendingSnapshots
+        pendingSnapshots.removeAll(keepingCapacity: true)
+
+        // Process in deterministic channel order, merging all line changes into a single `allLines` assignment.
+        var orderedKeys: [String] = []
+        orderedKeys.reserveCapacity(batch.count)
+        for ch in channels where batch[ch] != nil {
+            orderedKeys.append(ch)
+        }
+        for ch in batch.keys where !orderedKeys.contains(ch) {
+            orderedKeys.append(ch)
+        }
+
+        var workingLines = allLines
+        var anyLinesChanged = false
+        for ch in orderedKeys {
+            guard let snap = batch[ch] else { continue }
+            if applySnapshot(snap, into: &workingLines) {
+                anyLinesChanged = true
+            }
+        }
+        if anyLinesChanged {
+            allLines = workingLines
         }
     }
 
@@ -649,6 +806,7 @@ public final class TwitchCombinedChatModel {
                 composerTarget = resolvedInitialTarget()
             }
         }
+        refreshCachedActiveEmotes()
     }
 
     private func normalizeChannels(_ raw: [String]) -> [String] {
@@ -667,8 +825,18 @@ public final class TwitchCombinedChatModel {
     /// Merges a channel's snapshot into the combined feed in strict monotonic live arrival order.
     /// Existing lines update in place (moderation deletes, backfilled badges, late 7TV emotes) without moving.
     public func ingest(_ snapshot: TwitchChatSnapshot) {
+        var working = allLines
+        if applySnapshot(snapshot, into: &working) {
+            allLines = working
+        }
+    }
+
+    /// Core snapshot ingestion into `workingLines`; returns `true` if `workingLines` was modified.
+    /// Uses O(1) monotonic `snapshot.version` / `snapshot.linesVersion` checks for live engine snapshots,
+    /// falling back to structural equality only for synthetic `version == 0` snapshots.
+    private func applySnapshot(_ snapshot: TwitchChatSnapshot, into workingLines: inout [TwitchChatLine]) -> Bool {
         let ch = StreamAddress.canonicalKey(for: snapshot.channel)
-        guard !ch.isEmpty else { return }
+        guard !ch.isEmpty else { return false }
         if !channels.contains(ch), channels.count < Self.maxChannels {
             configureChannelsWithoutEngines(channels + [ch], focusedChannel: focusedChannel)
         }
@@ -681,62 +849,85 @@ public final class TwitchCombinedChatModel {
                 return copy
             }
         }
+
         let previousSnapshot = channelSnapshots[ch]
-        if previousSnapshot != normalizedSnapshot {
+        let hasVersion = normalizedSnapshot.version != 0
+        if hasVersion {
+            if lastSnapshotVersion[ch] == normalizedSnapshot.version, knownIDsByChannel[ch] != nil {
+                return false
+            }
+            lastSnapshotVersion[ch] = normalizedSnapshot.version
             channelSnapshots[ch] = normalizedSnapshot
-        } else if knownIDsByChannel[ch] != nil {
-            // Identical snapshot already merged — zero main-thread churn.
-            return
+        } else {
+            if previousSnapshot != normalizedSnapshot {
+                channelSnapshots[ch] = normalizedSnapshot
+            } else if knownIDsByChannel[ch] != nil {
+                // Identical synthetic snapshot already merged — zero main-thread churn.
+                return false
+            }
+        }
+
+        // Update separated header/composer state ONLY when those fields actually changed.
+        if channelCanSend[ch] != normalizedSnapshot.canSend {
+            channelCanSend[ch] = normalizedSnapshot.canSend
+        }
+        if channelStatus[ch] != normalizedSnapshot.status {
+            channelStatus[ch] = normalizedSnapshot.status
+        }
+        if channelRooms[ch] != normalizedSnapshot.room {
+            channelRooms[ch] = normalizedSnapshot.room
         }
 
         // If only cosmetics/status/room changed while the channel's lines are identical, skip the O(N) line merge.
-        if let previousSnapshot, previousSnapshot.lines == normalizedSnapshot.lines, knownIDsByChannel[ch] != nil {
-            return
+        if hasVersion, normalizedSnapshot.linesVersion != 0 {
+            if lastLinesVersion[ch] == normalizedSnapshot.linesVersion, knownIDsByChannel[ch] != nil {
+                return false
+            }
+            lastLinesVersion[ch] = normalizedSnapshot.linesVersion
+        } else if let previousSnapshot, previousSnapshot.lines == normalizedSnapshot.lines, knownIDsByChannel[ch] != nil {
+            return false
         }
 
+        let lineLimit = effectiveCombinedLineLimit
         var known = knownIDsByChannel[ch] ?? []
         var indexByID: [String: Int] = [:]
-        indexByID.reserveCapacity(allLines.count)
-        for (idx, line) in allLines.enumerated() where line.channel == ch {
+        indexByID.reserveCapacity(workingLines.count)
+        for (idx, line) in workingLines.enumerated() where line.channel == ch {
             indexByID[line.id] = idx
         }
 
-        var updated = allLines
         var linesChanged = false
         var trimmed = false
 
         for line in normalizedSnapshot.lines {
             if let existingIdx = indexByID[line.id] {
-                if updated[existingIdx] != line {
-                    updated[existingIdx] = line
+                if workingLines[existingIdx] != line {
+                    workingLines[existingIdx] = line
                     linesChanged = true
                 }
             } else if !known.contains(line.id) {
                 known.insert(line.id)
                 arrivalSequence &+= 1
-                updated.append(line)
+                workingLines.append(line)
                 linesChanged = true
             }
         }
 
-        if updated.count > Self.combinedLineLimit {
-            updated.removeFirst(updated.count - Self.combinedLineLimit)
+        if workingLines.count > lineLimit {
+            workingLines.removeFirst(workingLines.count - lineLimit)
             linesChanged = true
             trimmed = true
         }
 
         // Bound `known` to IDs still in either this channel's snapshot or the combined buffer so memory never grows unbounded.
         // Only allocate pruning sets when trimming occurred or `known` exceeds the buffer budget.
-        if trimmed || known.count > Self.combinedLineLimit {
+        if trimmed || known.count > lineLimit {
             let currentSnapIDs = Set(normalizedSnapshot.lines.map(\.id))
-            let stillVisibleIDs = Set(updated.lazy.filter { $0.channel == ch }.map(\.id))
+            let stillVisibleIDs = Set(workingLines.lazy.filter { $0.channel == ch }.map(\.id))
             known = known.filter { currentSnapIDs.contains($0) || stillVisibleIDs.contains($0) }
         }
         knownIDsByChannel[ch] = known
-
-        if linesChanged {
-            allLines = updated
-        }
+        return linesChanged
     }
 
     // MARK: - channel cosmetics & accents
@@ -951,6 +1142,19 @@ public final class TwitchCombinedChatModel {
             }
             if anyOK { replyTo = nil }
             return anyOK
+        }
+    }
+
+    private func refreshCachedActiveEmotes() {
+        let next: TwitchEmoteList
+        switch composerTarget {
+        case .channel(let ch):
+            next = channelEmotes[ch] ?? TwitchEmoteList()
+        case .both:
+            next = mergedEmotesForBoth()
+        }
+        if next != cachedActiveEmotes {
+            cachedActiveEmotes = next
         }
     }
 

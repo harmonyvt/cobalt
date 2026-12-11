@@ -28,6 +28,7 @@ final class SevenTvTabController {
     /// What the Mac's right column shows.
     enum Column: Hashable {
         case set(String)
+        case global
         case search
         case upload
     }
@@ -42,6 +43,8 @@ final class SevenTvTabController {
     let card: SevenTvController
     var segment: Segment = .sets
     var column: Column?
+    /// True when the compact 7TV global set screen is pushed.
+    var globalOpen = false
     /// The set "search" adds to; nil: the channel's live set (else its first).
     var targetSetID: String?
     var uploading: UploadItem?
@@ -67,7 +70,7 @@ final class SevenTvTabController {
     /// The Mac's open set: the picked one, else the live one.
     var paneSetID: String? {
         switch column {
-        case .search?, .upload?:
+        case .global?, .search?, .upload?:
             return nil
         case .set(let id)?:
             if sets.contains(where: { $0.id == id }) { return id }
@@ -185,6 +188,9 @@ struct SevenTvScreen: View {
             #endif
             .task(id: store.linkOutcome?.id) { tab.card.sayOutcome(shell: shell) }
             .sevenTvPresentations(tab.card)
+            .navigationDestination(isPresented: Binding(get: { tab.globalOpen }, set: { tab.globalOpen = $0 })) {
+                SevenTvGlobalSetView(model: model)
+            }
             .sheet(item: uploadShown) { item in
                 SevenTvUploadSheet(
                     upload: item.upload, picture: SevenTvUploadIcon.picture(model: model, file: item.file), setModels: tab.setModels)
@@ -449,6 +455,7 @@ private struct SevenTvSetsPage: View {
                             .disabled(tab.card.isBusy("new"))
                     }
                 }
+                SevenTvGlobalSetCard(model: tab.model) { tab.globalOpen = true }
             }
             .padding(.horizontal, Metrics.gutter)
             .padding(.bottom, 16)
@@ -605,6 +612,7 @@ private struct SevenTvNotLinkedPage: View {
                     .buttonStyle(.cobaltPrimary(compact: true))
                     .disabled(store.linking)
                 }
+                SevenTvGlobalSetCard(model: tab.model) { tab.globalOpen = true }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(Copy.SevenTv.withoutLinking)
                         .font(CobaltType.captionSmall)
@@ -680,6 +688,7 @@ private struct SevenTvMiddleColumn: View {
                 }
                 sectionTitle(Copy.SevenTv.more)
                 VStack(alignment: .leading, spacing: 2) {
+                    globalRow
                     paneButton(Copy.SevenTv.searchSevenTv, symbol: Symbol.SevenTv.search, column: .search)
                     paneButton(Copy.SevenTv.uploadFromLibrary, symbol: Symbol.SevenTv.library, column: .upload)
                 }
@@ -735,6 +744,34 @@ private struct SevenTvMiddleColumn: View {
 
     @Environment(\.shell) private var shellActions
 
+    private var globalRow: some View {
+        let picked = tab.column == .global
+        let count = tab.model.twitch.offlineEmotes.globalEmoteCount
+        return Button { tab.column = .global } label: {
+            HStack(spacing: 8) {
+                Label(Copy.SevenTv.globalEmotes, systemImage: Symbol.SevenTv.global)
+                    .font(Font.cobalt(13, picked ? .semibold : .regular, relativeTo: .body))
+                    .foregroundStyle(CobaltColor.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.caption)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(picked ? CobaltColor.elevated : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(picked ? [.isButton, .isSelected] : .isButton)
+    }
+
     private func paneButton(_ title: String, symbol: String, column: SevenTvTabController.Column) -> some View {
         let picked = tab.column == column
         return Button { tab.column = column } label: {
@@ -759,6 +796,9 @@ private struct SevenTvRightColumn: View {
 
     var body: some View {
         switch tab.column {
+        case .global?:
+            SevenTvGlobalSetView(model: tab.model, embedded: true)
+                .padding(.top, 12)
         case .search?:
             SevenTvSearchPage(tab: tab)
                 .padding(.horizontal, Metrics.gutter)

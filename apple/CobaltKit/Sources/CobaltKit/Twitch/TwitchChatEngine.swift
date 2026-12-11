@@ -49,16 +49,22 @@ public actor TwitchChatEngine {
     private var dirty = false
     private var publishing = false
     private var stopped = false
+    private var started = false
+    private var suspended = false
     private var lowPowerMode = false
+    private var powerPolicy: PowerPolicy
+    private var publishTask: Task<Void, Never>?
 
     private var irc: URLSessionWebSocketTask?
     private var ircLoop: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var attempts = 0
     /// The account's IRC login failed: read-only from here (a token without chat scopes, or an expired one).
     private var authRefused = false
 
     static let cosmeticBatchSize = 8
     static let cosmeticQueueMax = 64
+    static let cosmeticCacheLimit = 400
     static let cosmeticCoalesce: Duration = .milliseconds(80)
 
     private var events: URLSessionWebSocketTask?
@@ -66,6 +72,10 @@ public actor TwitchChatEngine {
     private var eventsAttempts = 0
     private var eventsReady = false
     private var subscribedSetID: String?
+
+    private let sevenTvDecoder = SevenTvChatWire.decoder()
+    private let plainDecoder = JSONDecoder()
+    private let helixDecoder = HelixWire.decoder()
 
     private var roomID: String?
     private var sevenTvSetID: String?
@@ -97,6 +107,7 @@ public actor TwitchChatEngine {
     private var eventBadgeLogins: Set<String> = []
     /// Twitch user IDs already queued or fetched via 7TV v3 GQL, plus pending `(userID, login)` pairs (newest at tail).
     private var seenCosmeticUsers: Set<String> = []
+    private var seenCosmeticOrder: [String] = []
     private var pendingCosmeticLookups: [(userID: String, login: String)] = []
     private var cosmeticTask: Task<Void, Never>?
     /// What USERSTATE says about the signed-in user here (for the lines this device sends).
@@ -104,8 +115,10 @@ public actor TwitchChatEngine {
     private var myBadges: [TwitchBadgeRef] = []
     private var myDisplayName: String?
     private var localCounter = 0
-    /// The recent lines were asked for once (never again on a reconnect).
+    /// The recent lines were asked for once (and again as a gap backfill after resuming from suspension).
     private var historyAsked = false
+    private var hasLoadedHistoryOnce = false
+    private var lastPreSuspendTimestamp: Date?
 
     public init(
         channel: String,
@@ -125,6 +138,9 @@ public actor TwitchChatEngine {
         self.sendLimiter = sendLimiter ?? (session === URLSession.shared ? .shared : TwitchChatSendLimiter())
         self.offlineEmotes = offlineEmotes ?? ((session === URLSession.shared && !RunningTests.now) ? .shared : nil)
         self.emoteCache = emoteCache
+        let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.currentPowerPolicy()
+        self.powerPolicy = initialPolicy
+        self.lowPowerMode = initialPolicy.isConserving
         self.snapshot = TwitchChatSnapshot(channel: lower)
         (snapshots, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
@@ -132,12 +148,14 @@ public actor TwitchChatEngine {
     // MARK: - lifecycle
 
     public func start() {
-        guard !stopped, irc == nil else { return }
+        guard !stopped else { return }
+        started = true
+        guard !suspended, irc == nil else { return }
         set(status: .connecting)
         connectIRC()
         Task { await self.loadCachedOfflineEmotes() }
         Task { await self.loadGlobals() }
-        Task { await self.loadHistory() }
+        Task { await self.loadHistory(isResumeBackfill: false) }
         if let credentials {
             queueCosmeticLookup(userID: credentials.userID, login: credentials.login.lowercased())
         }
@@ -145,15 +163,75 @@ public actor TwitchChatEngine {
 
     public func stop() {
         stopped = true
+        suspended = false
         ircLoop?.cancel()
+        reconnectTask?.cancel()
         eventsLoop?.cancel()
         cosmeticTask?.cancel()
+        publishTask?.cancel()
         irc?.cancel(with: .goingAway, reason: nil)
         events?.cancel(with: .goingAway, reason: nil)
         irc = nil
+        ircLoop = nil
+        reconnectTask = nil
         events = nil
+        eventsLoop = nil
+        eventsReady = false
+        subscribedSetID = nil
         cosmeticTask = nil
+        publishTask = nil
+        publishing = false
         continuation.finish()
+    }
+
+    /// Suspends or resumes all network sockets and cosmetic tasks (used when backgrounded, hidden in `.bar`, or
+    /// when the user pauses chat). When suspended, zero sockets or timers stay alive.
+    public func setSuspended(_ suspended: Bool) {
+        guard !stopped, self.suspended != suspended else { return }
+        self.suspended = suspended
+        if suspended {
+            lastPreSuspendTimestamp = snapshot.lines.last?.timestamp
+            ircLoop?.cancel()
+            ircLoop = nil
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            irc?.cancel(with: .goingAway, reason: nil)
+            irc = nil
+            disconnectEvents()
+            cosmeticTask?.cancel()
+            cosmeticTask = nil
+            if !pendingCosmeticLookups.isEmpty {
+                for item in pendingCosmeticLookups {
+                    seenCosmeticUsers.remove(item.userID)
+                }
+                pendingCosmeticLookups.removeAll()
+            }
+            publishTask?.cancel()
+            publishTask = nil
+            publishing = false
+            return
+        }
+
+        // Resuming
+        guard started else { return }
+        attempts = 0
+        set(status: .connecting)
+        connectIRC()
+        if roomID != nil, powerPolicy.allowSevenTvEventSocket {
+            connectEvents()
+        }
+        if !hasLoadedHistoryOnce || globalEmotes.isEmpty || channelEmotes.isEmpty {
+            Task { await self.loadCachedOfflineEmotes() }
+        }
+        if !hasLoadedHistoryOnce || globalEmotes.isEmpty {
+            Task { await self.loadGlobals() }
+        }
+        historyAsked = false
+        let backfill = hasLoadedHistoryOnce || !snapshot.lines.isEmpty
+        Task { await self.loadHistory(isResumeBackfill: backfill) }
+        if let credentials {
+            queueCosmeticLookup(userID: credentials.userID, login: credentials.login.lowercased())
+        }
     }
 
     /// The emotes the composer completes, best first.
@@ -214,7 +292,7 @@ public actor TwitchChatEngine {
     // MARK: - IRC
 
     private func connectIRC() {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         let task = session.webSocketTask(with: Self.ircURL)
         irc = task
         task.resume()
@@ -251,23 +329,26 @@ public actor TwitchChatEngine {
         } catch {
             // closed, or the network went away
         }
-        guard !stopped, irc === task else { return }
+        guard !stopped, !suspended, irc === task else { return }
         irc = nil
         scheduleReconnect()
     }
 
     private func scheduleReconnect() {
+        guard !stopped, !suspended else { return }
         attempts += 1
         let wait = min(30, 1 << min(attempts - 1, 5))
         set(status: .reconnecting(retryIn: wait))
-        Task { [weak self] in
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
             await self?.reconnectNow()
         }
     }
 
     private func reconnectNow() {
-        guard !stopped, irc == nil else { return }
+        reconnectTask = nil
+        guard !stopped, !suspended, irc == nil else { return }
         set(status: .connecting)
         connectIRC()
     }
@@ -415,20 +496,26 @@ public actor TwitchChatEngine {
             snapshot.lines[i].deleted = true
             changed = true
         }
-        if changed { markDirty() }
+        if changed { markDirty(linesChanged: true) }
     }
 
     private func append(_ line: TwitchChatLine) {
         snapshot.lines.append(line)
-        if snapshot.lines.count > Self.lineLimit {
-            let drop = snapshot.lines.count - Self.lineLimit
-            for gone in snapshot.lines.prefix(drop) {
-                raw[gone.id] = nil
-                rawBadges[gone.id] = nil
-            }
-            snapshot.lines.removeFirst(drop)
+        trimLinesToBudget()
+        markDirty(linesChanged: true)
+    }
+
+    @discardableResult
+    private func trimLinesToBudget() -> Bool {
+        let limit = max(1, powerPolicy.chatLineLimit)
+        guard snapshot.lines.count > limit else { return false }
+        let drop = snapshot.lines.count - limit
+        for gone in snapshot.lines.prefix(drop) {
+            raw[gone.id] = nil
+            rawBadges[gone.id] = nil
         }
-        markDirty()
+        snapshot.lines.removeFirst(drop)
+        return true
     }
 
     private func resolve(_ refs: [TwitchBadgeRef]) -> [ChatBadge] {
@@ -447,20 +534,46 @@ public actor TwitchChatEngine {
                 changed = true
             }
         }
-        if changed { markDirty() }
+        if changed { markDirty(linesChanged: true) }
     }
 
     // MARK: - publishing
 
-    public func setLowPowerMode(_ enabled: Bool) {
-        guard lowPowerMode != enabled else { return }
-        lowPowerMode = enabled
-        if !enabled, !stopped, cosmeticTask == nil, !pendingCosmeticLookups.isEmpty {
+    public func setPowerPolicy(_ policy: PowerPolicy) {
+        guard powerPolicy != policy else { return }
+        let previous = powerPolicy
+        powerPolicy = policy
+        lowPowerMode = policy.isConserving
+
+        if trimLinesToBudget() {
+            markDirty(linesChanged: true)
+        }
+
+        if !policy.allowSevenTvEventSocket {
+            disconnectEvents()
+        } else if !previous.allowSevenTvEventSocket, !stopped, !suspended, started, roomID != nil, events == nil {
+            connectEvents()
+        }
+
+        if !policy.allowChatCosmeticGQL {
+            cosmeticTask?.cancel()
+            cosmeticTask = nil
+            if !pendingCosmeticLookups.isEmpty {
+                for item in pendingCosmeticLookups {
+                    seenCosmeticUsers.remove(item.userID)
+                }
+                pendingCosmeticLookups.removeAll()
+            }
+        } else if !stopped, !suspended, cosmeticTask == nil, !pendingCosmeticLookups.isEmpty {
             cosmeticTask = Task { [weak self] in
                 guard let self else { return }
                 await self.drainCosmeticLookups()
             }
         }
+    }
+
+    public func setLowPowerMode(_ enabled: Bool) {
+        setPowerPolicy(PowerPolicy.forTier(enabled ? .lowPower : .standard))
     }
 
     private func set(status: TwitchChatStatus) {
@@ -469,20 +582,26 @@ public actor TwitchChatEngine {
         markDirty()
     }
 
-    private func markDirty() {
+    private func markDirty(linesChanged: Bool = false) {
+        snapshot.version &+= 1
+        if linesChanged {
+            snapshot.linesVersion &+= 1
+        }
         dirty = true
-        guard !publishing else { return }
+        guard !publishing, !stopped, !suspended else { return }
         publishing = true
-        let gap = lowPowerMode ? Self.lowPowerPublishGap : Self.publishGap
-        Task { [weak self] in
+        let gap: Duration = .milliseconds(max(50, powerPolicy.chatPublishGapMs))
+        publishTask?.cancel()
+        publishTask = Task { [weak self] in
             try? await Task.sleep(for: gap)
             await self?.publish()
         }
     }
 
     private func publish() {
+        publishTask = nil
         publishing = false
-        guard dirty, !stopped else { return }
+        guard dirty, !stopped, !suspended else { return }
         dirty = false
         continuation.yield(snapshot)
     }
@@ -494,19 +613,44 @@ public actor TwitchChatEngine {
     }
 
     /// The channel's recent lines, put in front of whatever arrived live meanwhile, so the chat opens full.
-    private func loadHistory() async {
-        guard !historyAsked else { return }
+    /// On resume from suspension, backfills only messages newer than pre-suspend lines without duplicating or reordering.
+    private func loadHistory(isResumeBackfill: Bool = false) async {
+        guard !historyAsked, !stopped, !suspended else { return }
         historyAsked = true
+        let limit = min(Self.historyLimit, max(20, powerPolicy.chatLineLimit))
         var comps = URLComponents(string: Self.historyBase + channel)
         comps?.queryItems = [
-            URLQueryItem(name: "limit", value: String(Self.historyLimit)),
+            URLQueryItem(name: "limit", value: String(limit)),
             URLQueryItem(name: "hide_moderation_messages", value: "true"),
         ]
         guard let url = comps?.url, let data = await get(url),
-              let wire = try? JSONDecoder().decode(HistoryWire.self, from: data), !stopped
+              let wire = try? plainDecoder.decode(HistoryWire.self, from: data), !stopped, !suspended
         else { return }
+        hasLoadedHistoryOnce = true
         let login = authRefused ? nil : credentials
         let live = snapshot.lines
+        if isResumeBackfill, !live.isEmpty {
+            let existingIDs = Set(live.map(\.id))
+            let cutoff = lastPreSuspendTimestamp
+            for rawLine in wire.messages {
+                guard let m = TwitchIRC.parse(rawLine) else { continue }
+                let msgID = m.tags["id"]
+                if let msgID, existingIDs.contains(msgID) { continue }
+                if let cutoff,
+                   let tsMs = m.tags["tmi-sent-ts"].flatMap(Double.init),
+                   Date(timeIntervalSince1970: tsMs / 1000) < cutoff {
+                    continue
+                }
+                switch m.command {
+                case "PRIVMSG": privmsg(m, login: login)
+                case "USERNOTICE": usernotice(m, login: login)
+                default: continue
+                }
+            }
+            markDirty(linesChanged: true)
+            return
+        }
+
         snapshot.lines = []
         for rawLine in wire.messages {
             guard let m = TwitchIRC.parse(rawLine) else { continue }
@@ -518,7 +662,7 @@ public actor TwitchChatEngine {
         }
         let old = Set(snapshot.lines.map(\.id))
         for line in live where !old.contains(line.id) { append(line) }
-        markDirty()
+        markDirty(linesChanged: true)
     }
 
     // MARK: - emotes and badges
@@ -526,12 +670,21 @@ public actor TwitchChatEngine {
     private func loadGlobals() async {
         async let seven: Void = loadSevenTvGlobal()
         async let badges: Void = loadGlobalTwitchBadges()
-        async let mine: Void = loadUserEmotes(broadcasterID: nil)
-        if credentials == nil {
+        // If `roomID` is already known, `loadChannel(_:)` runs the broadcaster-scoped `userEmotes` pass
+        // so skip the duplicate un-scoped pass.
+        if roomID == nil {
+            async let mine: Void = loadUserEmotes(broadcasterID: nil)
+            if credentials == nil {
+                async let channelGQL: Void = loadChannelBadgesGQL()
+                _ = await (seven, badges, mine, channelGQL)
+            } else {
+                _ = await (seven, badges, mine)
+            }
+        } else if credentials == nil {
             async let channelGQL: Void = loadChannelBadgesGQL()
-            _ = await (seven, badges, mine, channelGQL)
+            _ = await (seven, badges, channelGQL)
         } else {
-            _ = await (seven, badges, mine)
+            _ = await (seven, badges)
         }
     }
 
@@ -579,16 +732,28 @@ public actor TwitchChatEngine {
         guard !map.isEmpty, !stopped else { return }
         globalEmotes = map
         rebuildEmotes()
+        let allowBackgroundSync = powerPolicy.allowBackgroundEmoteSync
         if let offlineEmotes {
             Task(priority: .utility) {
                 await offlineEmotes.applyLiveGlobalEmotes(map)
+                if allowBackgroundSync {
+                    await offlineEmotes.warmGlobalEmotesInMemory()
+                }
+            }
+        } else if allowBackgroundSync {
+            let cache = emoteCache
+            let animatedURLs = Array(map.values.filter(\.animated).map(\.url))
+            if !animatedURLs.isEmpty {
+                Task(priority: .utility) {
+                    await cache.prefetch(animatedURLs)
+                }
             }
         }
     }
 
     private func fetchSevenTvGlobalEmotes() async -> [String: ChatEmote] {
         guard let data = await get(SevenTvChatWire.globalURL),
-              let set = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.EmoteSet.self, from: data)
+              let set = try? sevenTvDecoder.decode(SevenTvChatWire.EmoteSet.self, from: data)
         else { return [:] }
         var map: [String: ChatEmote] = [:]
         for e in set.emotes ?? [] { if let emote = e.emote(global: true) { map[emote.name] = emote } }
@@ -597,7 +762,7 @@ public actor TwitchChatEngine {
 
     private func loadSevenTvChannel(_ twitchID: String) async {
         guard let data = await get(SevenTvChatWire.userURL(twitchID: twitchID)),
-              let user = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.User.self, from: data)
+              let user = try? sevenTvDecoder.decode(SevenTvChatWire.User.self, from: data)
         else { return }
         var map: [String: ChatEmote] = [:]
         for e in user.emoteSet?.emotes ?? [] { if let emote = e.emote(global: false) { map[emote.name] = emote } }
@@ -612,6 +777,7 @@ public actor TwitchChatEngine {
         let setName = sevenTvSetName
         let offline = offlineEmotes
         let cache = emoteCache
+        let allowBackgroundSync = powerPolicy.allowBackgroundEmoteSync
         Task(priority: .utility) {
             if let offline, await offline.isFavorite(ch) {
                 await offline.applyLiveChannelEmotes(
@@ -622,7 +788,7 @@ public actor TwitchChatEngine {
                     emotes: map
                 )
                 await offline.warmChannelEmotesInMemory(for: ch)
-            } else {
+            } else if allowBackgroundSync {
                 // Even for non-favourited streams, prefetch animated 7TV emotes into the LRU cache right away.
                 let animatedURLs = Array(map.values.filter(\.animated).prefix(250).map(\.url))
                 if !animatedURLs.isEmpty {
@@ -681,7 +847,7 @@ public actor TwitchChatEngine {
     private func loadGlobalBadgesGQL() async -> [String: ChatBadge] {
         guard let body = TwitchBadgeGQL.globalRequestBody(),
               let data = await post(TwitchBadgeGQL.url, body: body, headers: ["Client-ID": TwitchStreamResolver.webClientID]),
-              let response = try? JSONDecoder().decode(TwitchBadgeGQL.GlobalResponse.self, from: data)
+              let response = try? plainDecoder.decode(TwitchBadgeGQL.GlobalResponse.self, from: data)
         else { return [:] }
         return TwitchBadgeGQL.map(response.data?.badges ?? [])
     }
@@ -689,7 +855,7 @@ public actor TwitchChatEngine {
     private func fetchChannelBadgesGQL() async -> (roomID: String?, badges: [String: ChatBadge]) {
         guard let body = TwitchBadgeGQL.channelRequestBody(login: channel),
               let data = await post(TwitchBadgeGQL.url, body: body, headers: ["Client-ID": TwitchStreamResolver.webClientID]),
-              let response = try? JSONDecoder().decode(TwitchBadgeGQL.ChannelResponse.self, from: data)
+              let response = try? plainDecoder.decode(TwitchBadgeGQL.ChannelResponse.self, from: data)
         else { return (nil, [:]) }
         return (response.data?.user?.id, TwitchBadgeGQL.map(response.data?.user?.broadcastBadges ?? []))
     }
@@ -755,23 +921,37 @@ public actor TwitchChatEngine {
                 roomID: roomID, sevenTvGlobal: Array(globalEmotes.values)))
         snapshot.emotesVersion += 1
         // split the lines on screen again, so 7TV words become emotes
+        var linesChanged = false
         for i in snapshot.lines.indices {
             let id = snapshot.lines[i].id
             guard let (text, ranges) = raw[id] else { continue }
             let next = ChatFragmenter.fragments(text: text, ranges: ranges, named: named)
-            if next != snapshot.lines[i].fragments { snapshot.lines[i].fragments = next }
+            if next != snapshot.lines[i].fragments {
+                snapshot.lines[i].fragments = next
+                linesChanged = true
+            }
         }
-        markDirty()
+        markDirty(linesChanged: linesChanged)
     }
 
     // MARK: - 7TV GraphQL batch cosmetic lookups (history + chatters without active presence)
 
     private func queueCosmeticLookup(userID: String, login: String) {
+        // Early-return immediately when cosmetic GQL is disallowed by PowerPolicy (fixes LPM spin-loop).
+        guard !stopped, !suspended, powerPolicy.allowChatCosmeticGQL else { return }
         let lower = login.lowercased()
-        guard !stopped, !userID.isEmpty, !lower.isEmpty,
+        guard !userID.isEmpty, !lower.isEmpty,
               userID.allSatisfy({ $0.isASCII && $0.isNumber }),
               seenCosmeticUsers.insert(userID).inserted
         else { return }
+        seenCosmeticOrder.append(userID)
+        if seenCosmeticOrder.count > Self.cosmeticCacheLimit {
+            let drop = seenCosmeticOrder.count - Self.cosmeticCacheLimit
+            for oldID in seenCosmeticOrder.prefix(drop) {
+                seenCosmeticUsers.remove(oldID)
+            }
+            seenCosmeticOrder.removeFirst(drop)
+        }
         pendingCosmeticLookups.append((userID: userID, login: lower))
         if pendingCosmeticLookups.count > Self.cosmeticQueueMax {
             let drop = pendingCosmeticLookups.count - Self.cosmeticQueueMax
@@ -789,8 +969,9 @@ public actor TwitchChatEngine {
 
     private func drainCosmeticLookups() async {
         // brief coalesce so history lines or a burst of messages share one batch request
-        try? await Task.sleep(for: Self.cosmeticCoalesce)
-        while !stopped, !pendingCosmeticLookups.isEmpty, !Task.isCancelled {
+        let coalesce: Duration = .milliseconds(max(40, powerPolicy.cosmeticCoalesceMs))
+        try? await Task.sleep(for: coalesce)
+        while !stopped, !suspended, powerPolicy.allowChatCosmeticGQL, !pendingCosmeticLookups.isEmpty, !Task.isCancelled {
             let count = min(Self.cosmeticBatchSize, pendingCosmeticLookups.count)
             // pop from the tail so the newest (visible) chatters resolve first
             let batch = Array(pendingCosmeticLookups.suffix(count).reversed())
@@ -798,7 +979,7 @@ public actor TwitchChatEngine {
             await fetchCosmeticBatch(batch)
         }
         cosmeticTask = nil
-        if !stopped, !pendingCosmeticLookups.isEmpty {
+        if !stopped, !suspended, powerPolicy.allowChatCosmeticGQL, !pendingCosmeticLookups.isEmpty {
             cosmeticTask = Task { [weak self] in
                 guard let self else { return }
                 await self.drainCosmeticLookups()
@@ -807,8 +988,9 @@ public actor TwitchChatEngine {
     }
 
     private func fetchCosmeticBatch(_ batch: [(userID: String, login: String)]) async {
+        guard !stopped, !suspended, powerPolicy.allowChatCosmeticGQL else { return }
         let (cachedHits, missingIDs) = await assetCache.cachedCosmetics(for: batch.map(\.userID))
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
 
         var changed = false
         for item in batch {
@@ -818,16 +1000,11 @@ public actor TwitchChatEngine {
 
         let missingSet = Set(missingIDs)
         let uncached = batch.filter { missingSet.contains($0.userID) }
-        if !uncached.isEmpty {
-            if lowPowerMode {
-                // Skip outbound 7TV GQL HTTP fetches in Low Power Mode; allow retry once LPM turns off.
-                for item in uncached {
-                    seenCosmeticUsers.remove(item.userID)
-                }
-            } else if let body = SevenTvChatWire.cosmeticsQueryBody(userIDs: uncached.map(\.userID)),
-                      let data = await post(SevenTvChatWire.gqlURL, body: body),
-                      let response = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.GQLCosmeticsResponse.self, from: data),
-                      let users = response.data, !stopped {
+        if !uncached.isEmpty, powerPolicy.allowChatCosmeticGQL {
+            if let body = SevenTvChatWire.cosmeticsQueryBody(userIDs: uncached.map(\.userID)),
+               let data = await post(SevenTvChatWire.gqlURL, body: body),
+               let response = try? sevenTvDecoder.decode(SevenTvChatWire.GQLCosmeticsResponse.self, from: data),
+               let users = response.data, !stopped, !suspended {
                 var toCache: [String: TwitchCachedCosmetics] = [:]
                 for (idx, item) in uncached.enumerated() {
                     let style = users["u\(idx)"]??.style
@@ -870,7 +1047,7 @@ public actor TwitchChatEngine {
     // MARK: - 7TV EventAPI (paints, badges, live set changes)
 
     private func connectEvents() {
-        guard !stopped, events == nil, roomID != nil else { return }
+        guard !stopped, !suspended, powerPolicy.allowSevenTvEventSocket, events == nil, roomID != nil else { return }
         eventsReady = false
         subscribedSetID = nil
         let task = session.webSocketTask(with: SevenTvChatWire.events)
@@ -880,6 +1057,15 @@ public actor TwitchChatEngine {
             guard let self else { return }
             await self.eventsSession(task)
         }
+    }
+
+    private func disconnectEvents() {
+        eventsLoop?.cancel()
+        eventsLoop = nil
+        events?.cancel(with: .goingAway, reason: nil)
+        events = nil
+        eventsReady = false
+        subscribedSetID = nil
     }
 
     private func eventsSession(_ task: URLSessionWebSocketTask) async {
@@ -892,11 +1078,11 @@ public actor TwitchChatEngine {
                 case .data(let d): data = d
                 @unknown default: continue
                 }
-                guard let env = try? SevenTvChatWire.decoder().decode(SevenTvChatWire.Envelope.self, from: data) else { continue }
+                guard let env = try? sevenTvDecoder.decode(SevenTvChatWire.Envelope.self, from: data) else { continue }
                 await handleEvent(env, on: task)
             }
         } catch {}
-        guard !stopped, events === task else { return }
+        guard !stopped, !suspended, powerPolicy.allowSevenTvEventSocket, events === task else { return }
         events = nil
         eventsReady = false
         subscribedSetID = nil
@@ -1001,8 +1187,9 @@ public actor TwitchChatEngine {
                 let offline = offlineEmotes
                 let cache = emoteCache
                 let prefetchURLs = addedURLs
+                let allowBackgroundSync = powerPolicy.allowBackgroundEmoteSync
                 Task(priority: .utility) {
-                    if !prefetchURLs.isEmpty {
+                    if allowBackgroundSync, !prefetchURLs.isEmpty {
                         await cache.prefetch(prefetchURLs)
                     }
                     if let offline {
@@ -1021,7 +1208,46 @@ public actor TwitchChatEngine {
         }
     }
 
+    private func pruneCosmeticsIfNeeded() {
+        let cap = Self.cosmeticCacheLimit
+        guard wornPaint.count > cap
+            || wornBadge.count > cap
+            || paintsByID.count > cap
+            || badgesByID.count > cap
+            || eventPaintLogins.count > cap
+            || eventBadgeLogins.count > cap
+        else { return }
+
+        var activeLogins = Set(snapshot.lines.map(\.login))
+        activeLogins.insert(channel)
+        if let myLogin = credentials?.login.lowercased() {
+            activeLogins.insert(myLogin)
+        }
+
+        if wornPaint.count > cap {
+            wornPaint = wornPaint.filter { activeLogins.contains($0.key) }
+        }
+        if wornBadge.count > cap {
+            wornBadge = wornBadge.filter { activeLogins.contains($0.key) }
+        }
+        if eventPaintLogins.count > cap {
+            eventPaintLogins = eventPaintLogins.intersection(activeLogins)
+        }
+        if eventBadgeLogins.count > cap {
+            eventBadgeLogins = eventBadgeLogins.intersection(activeLogins)
+        }
+        if paintsByID.count > cap {
+            let referencedPaints = Set(wornPaint.values)
+            paintsByID = paintsByID.filter { referencedPaints.contains($0.key) }
+        }
+        if badgesByID.count > cap {
+            let referencedBadges = Set(wornBadge.values)
+            badgesByID = badgesByID.filter { referencedBadges.contains($0.key) }
+        }
+    }
+
     private func applyCosmetics() {
+        pruneCosmeticsIfNeeded()
         var paints: [String: SevenTvPaint] = [:]
         for (login, id) in wornPaint { if let p = paintsByID[id] { paints[login] = p } }
         var badges: [String: ChatBadge] = [:]
@@ -1062,7 +1288,7 @@ public actor TwitchChatEngine {
         guard let url = comps.url,
               let data = await get(url, headers: ["Client-Id": credentials.clientID, "Authorization": "Bearer \(credentials.token)"])
         else { return nil }
-        return try? HelixWire.decoder().decode(T.self, from: data)
+        return try? helixDecoder.decode(T.self, from: data)
     }
 
     // MARK: - testing hooks
