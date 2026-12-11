@@ -5,6 +5,7 @@ const FONT_MIN = 10;
 const FONT_MAX = 18;
 const FONT_DEFAULT = 13;
 const RESIZE_DEBOUNCE_MS = 50;
+const MAX_RECONNECT_ATTEMPTS = 8;
 
 const CAPYSTORE_THEME = {
   background: "#000000",
@@ -122,6 +123,7 @@ let socket = null;
 let socketSeq = 0;
 let reconnectTimer = null;
 let reconnectDelayMs = 250;
+let reconnectAttempts = 0;
 let sessionEnded = false;
 let disposed = false;
 
@@ -414,11 +416,14 @@ function handleTextMessage(text) {
   term.write(text);
 }
 
-function connectSession(sessionId) {
+function connectSession(sessionId, { isReconnect = false } = {}) {
   closeCurrentSocket();
   currentSessionId = String(sessionId || "default").trim() || "default";
   sessionEnded = false;
-  reconnectDelayMs = 250;
+  if (!isReconnect) {
+    reconnectDelayMs = 250;
+    reconnectAttempts = 0;
+  }
 
   if (!TOKEN) {
     setPill("error", "missing token", true);
@@ -444,6 +449,7 @@ function connectSession(sessionId) {
   ws.onopen = () => {
     if (seq !== socketSeq) return;
     reconnectDelayMs = 250;
+    reconnectAttempts = 0;
     setPill("connected", "connected", false);
     fitNow(true);
   };
@@ -471,6 +477,10 @@ function connectSession(sessionId) {
     if (sessionEnded || ev.code === 1000 || disposed) {
       return;
     }
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      setPill("disconnected", "disconnected", true);
+      return;
+    }
     setPill("connecting", "reconnecting", true);
     scheduleReconnect(seq);
   };
@@ -482,12 +492,17 @@ function connectSession(sessionId) {
 
 function scheduleReconnect(expectedSeq) {
   if (disposed || sessionEnded || reconnectTimer !== null) return;
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    setPill("disconnected", "disconnected", true);
+    return;
+  }
+  reconnectAttempts += 1;
   const delay = reconnectDelayMs;
   reconnectDelayMs = Math.min(4000, Math.round(reconnectDelayMs * 1.7));
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (disposed || sessionEnded || expectedSeq !== socketSeq) return;
-    connectSession(currentSessionId);
+    connectSession(currentSessionId, { isReconnect: true });
   }, delay);
 }
 

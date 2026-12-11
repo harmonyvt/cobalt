@@ -8,7 +8,7 @@ import {
 
 const SDK_VERSION = "0.3.0-261208-e33fa0c";
 const DEFAULT_IMAGE = "alpine-cobalt.erofs";
-const STATS_INTERVAL_MS = 2000;
+const STATS_INTERVAL_MS = 30000;
 const MAX_LOG_CHARS = 32768;
 const MAX_OUTBOUND_QUEUE = 128;
 
@@ -47,6 +47,7 @@ let bootedBootMs = 0;
 let requestedMemoryMiB = 512;
 let mountedIO = true;
 let lastJspiOk = false;
+let cachedPositiveSupport = null;
 let statsTimer = null;
 let bootInFlight = null;
 
@@ -802,13 +803,16 @@ function requireWarmVm() {
 // 5. RPC Methods
 // ============================================================================
 async function rpcCheckSupport() {
+  if (cachedPositiveSupport) {
+    return cachedPositiveSupport;
+  }
   const support = await checkSupport();
   const isSecureContext = Boolean(window.isSecureContext);
   const crossOriginIsolated = Boolean(window.crossOriginIsolated);
   const sab = typeof SharedArrayBuffer === "function";
   const jspiOk = Boolean(support.ok && support.jspi);
   lastJspiOk = jspiOk;
-  return {
+  const result = {
     ok: Boolean(isSecureContext && crossOriginIsolated && jspiOk),
     jspiOk,
     isSecureContext,
@@ -820,6 +824,10 @@ async function rpcCheckSupport() {
     problems: Array.isArray(support.problems) ? support.problems : [],
     sdkVersion: SDK_VERSION,
   };
+  if (result.ok) {
+    cachedPositiveSupport = result;
+  }
+  return result;
 }
 
 async function rpcShutdown() {
@@ -1215,12 +1223,14 @@ async function rpcPtyOpen(p = {}) {
       if (ptys.get(sessionId) === entry) {
         ptys.delete(sessionId);
       }
-      const exitCode = end.type === "exit"
-        ? end.code
-        : end.type === "signal"
-          ? 128 + end.signal
-          : 0;
-      emitEvent("ptyExit", { sessionId, exitCode });
+      if (!entry.closed) {
+        const exitCode = end.type === "exit"
+          ? end.code
+          : end.type === "signal"
+            ? 128 + end.signal
+            : 0;
+        emitEvent("ptyExit", { sessionId, exitCode });
+      }
     }
   })();
 
