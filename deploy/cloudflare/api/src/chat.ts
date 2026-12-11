@@ -281,14 +281,7 @@ const messageShape = (r: MessageRow, now: number) => {
     };
 };
 
-async function threadShape(db: D1Database, t: ThreadRow) {
-    const stats = await db
-        .prepare(
-            `SELECT COUNT(*) AS n, (SELECT text FROM chat_messages WHERE thread_id = ?1 AND text <> '' ORDER BY id DESC LIMIT 1) AS last
-               FROM chat_messages WHERE thread_id = ?1`,
-        )
-        .bind(t.id)
-        .first<{ n: number; last: string | null }>();
+function formatThread(t: ThreadRow, stats: { n?: number | null; last?: string | null } | null) {
     return {
         id: t.id,
         title: t.title,
@@ -297,6 +290,17 @@ async function threadShape(db: D1Database, t: ThreadRow) {
         preview: codePoints(oneLine(stats?.last ?? ""), 120),
         message_count: stats?.n ?? 0,
     };
+}
+
+async function threadShape(db: D1Database, t: ThreadRow) {
+    const stats = await db
+        .prepare(
+            `SELECT COUNT(*) AS n, (SELECT text FROM chat_messages WHERE thread_id = ?1 AND text <> '' ORDER BY id DESC LIMIT 1) AS last
+               FROM chat_messages WHERE thread_id = ?1`,
+        )
+        .bind(t.id)
+        .first<{ n: number; last: string | null }>();
+    return formatThread(t, stats ?? null);
 }
 
 const oneThread = async (db: D1Database, id: string) =>
@@ -335,14 +339,24 @@ const NOT_AGENT = " WHERE id NOT IN (SELECT id FROM chat_agents)";
 // The sub-agent behind a thread (section 43), or null (a plain thread, or the migration is not applied yet).
 const agentBehind = (db: D1Database, id: string) => agentRow(db, id).catch((e) => (isMissingTable(e) ? null : Promise.reject(e)));
 
+type ThreadListRow = ThreadRow & { n: number; last: string | null };
+
 export async function listThreads(d: Pick<ChatDeps, "db">): Promise<StudioReply> {
     try {
         // a sub-agent's thread (section 43) is not in the list
         const list = (where: string) =>
-            d.db.prepare(`SELECT id, title, titled_by, created_at, updated_at FROM chat_threads${where} ORDER BY updated_at DESC, id DESC LIMIT ${THREADS_MAX}`).all<ThreadRow>();
+            d.db
+                .prepare(
+                    `SELECT id, title, titled_by, created_at, updated_at,
+                            (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = chat_threads.id) AS n,
+                            (SELECT m.text FROM chat_messages m WHERE m.thread_id = chat_threads.id AND m.text <> '' ORDER BY m.id DESC LIMIT 1) AS last
+                       FROM chat_threads${where}
+                      ORDER BY updated_at DESC, id DESC
+                      LIMIT ${THREADS_MAX}`,
+                )
+                .all<ThreadListRow>();
         const { results } = await list(NOT_AGENT).catch((e) => (isMissingTable(e) ? list("") : Promise.reject(e)));
-        const threads = [];
-        for (const t of results) threads.push(await threadShape(d.db, t));
+        const threads = results.map((r) => formatThread(r, r));
         return { status: 200, body: { status: "success", threads } };
     } catch {
         return err(503, "error.api.generic");

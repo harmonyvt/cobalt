@@ -133,8 +133,9 @@ describe("unkernel / kernel_relay / box_route PostHog event helpers", () => {
             method: "GET",
             status: 206,
             is_range: true,
-            bytes_sent: 100,
-            ms: 8,
+            content_length_bytes: 100,
+            ttfb_ms: 8,
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
             bad_arr: [{ a: 1 }],
@@ -148,8 +149,9 @@ describe("unkernel / kernel_relay / box_route PostHog event helpers", () => {
             method: "GET",
             status: 206,
             is_range: true,
-            bytes_sent: 100,
-            ms: 8,
+            content_length_bytes: 100,
+            ttfb_ms: 8,
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
         });
@@ -871,6 +873,61 @@ describe("box.run / box.pull / box.save PostHog box_route telemetry", () => {
         expect(JSON.stringify(evs)).not.toContain("secret_correlated");
     });
 
+    it("records distinct error.workbench.not_found (404), error.workbench.quota (429), and error.workbench.unavailable (503) on box_route", async () => {
+        // Override WORKBENCH with a stub returning structured BoxError codes
+        let nextRunErr: { error: string; code: "quota" | "unavailable" } = {
+            error: "the workbench is used up for today (60 awake minutes); it opens again at midnight UTC",
+            code: "quota",
+        };
+        w.env.WORKBENCH = {
+            idFromName: () => "main",
+            get: () => ({
+                async run() {
+                    return nextRunErr;
+                },
+                async stat() {
+                    return { error: "no such file: missing.mp4", code: "not_found" as const };
+                },
+                async read() {
+                    return { error: "no such file: missing.mp4", code: "not_found" as const };
+                },
+                async write() {
+                    return { error: "could not write clip.mp4", code: "unavailable" as const };
+                },
+            }),
+        } as unknown as DurableObjectNamespace;
+
+        // 1. box.save -> 404 error.workbench.not_found
+        const rNotFound = await w.callTool("box_save", { path: "missing.mp4", target: "cloud" });
+        expect(rNotFound.isError).toBe(true);
+        expect(rNotFound.content[0].text).toBe("cobalt.box.save: no such file: missing.mp4");
+
+        // 2. box.run -> 429 error.workbench.quota
+        const rQuota = await w.callTool("box_run", { cmd: "echo hi", target: "cloud" });
+        expect(rQuota.isError).toBe(true);
+        expect(rQuota.content[0].text).toContain("used up for today");
+
+        // 3. box.run -> 503 error.workbench.unavailable
+        nextRunErr = { error: "the workbench did not start (box-init 1: boom)", code: "unavailable" };
+        const rUnavail = await w.callTool("box_run", { cmd: "echo hi", target: "cloud" });
+        expect(rUnavail.isError).toBe(true);
+
+        await w.flush();
+        const routeEvs = w.eventsOf("box_route");
+        expect(routeEvs).toHaveLength(3);
+        expect(routeEvs[0]!.properties).toMatchObject({ op: "box.save", actual_target: "cloud", ok: false, error_code: "error.workbench.not_found" });
+        expect(routeEvs[1]!.properties).toMatchObject({ op: "box.run", actual_target: "cloud", ok: false, error_code: "error.workbench.quota" });
+        expect(routeEvs[2]!.properties).toMatchObject({ op: "box.run", actual_target: "cloud", ok: false, error_code: "error.workbench.unavailable" });
+
+        // Also confirm the op events carry distinct HTTP statuses (404, 429, 503)
+        const opEvs = w.eventsOf("op").filter((e) => String(e.properties.op).startsWith("box."));
+        expect(opEvs.map((e) => [e.properties.op, e.properties.status, e.properties.error_code])).toEqual([
+            ["box.save", 404, "error.workbench.not_found"],
+            ["box.run", 429, "error.workbench.quota"],
+            ["box.run", 503, "error.workbench.unavailable"],
+        ]);
+    });
+
     it("sends zero PostHog events when POSTHOG_PROJECT_TOKEN is empty/missing", async () => {
         const offWorld = makeTelemetryWorld("");
         await offWorld.seedKeys();
@@ -970,7 +1027,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 404,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: false,
             error_code: "error.unkernel.no_manifest",
             $session_id: SESSION_ID,
@@ -985,7 +1044,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 200,
             is_range: false,
-            bytes_sent: manifestBytes.byteLength,
+            content_length_bytes: manifestBytes.byteLength,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
             install: INSTALL_ID,
@@ -999,7 +1060,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 304,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
         });
@@ -1010,7 +1073,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 400,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: false,
             error_code: "error.unkernel.invalid_asset",
             $session_id: SESSION_ID,
@@ -1023,7 +1088,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 404,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: false,
             error_code: "error.unkernel.asset_not_found",
             $session_id: SESSION_ID,
@@ -1037,7 +1104,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 200,
             is_range: false,
-            bytes_sent: 1024,
+            content_length_bytes: 1024,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
             install: INSTALL_ID,
@@ -1051,7 +1120,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 206,
             is_range: true,
-            bytes_sent: 100,
+            content_length_bytes: 100,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
         });
@@ -1063,7 +1134,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "HEAD",
             status: 200,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
         });
@@ -1075,7 +1148,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 304,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "app",
             ok: true,
             $session_id: SESSION_ID,
         });
@@ -1087,7 +1162,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
             method: "GET",
             status: 416,
             is_range: false,
-            bytes_sent: 0,
+            content_length_bytes: 0,
+            ttfb_ms: expect.any(Number),
+            surface: "tool",
             ok: false,
             error_code: "error.unkernel.bad_range",
         });
@@ -1095,10 +1172,47 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name PostHog unkernel_as
         expect(evs[9]!.properties).not.toHaveProperty("install");
         expect(evs[9]!.properties).not.toHaveProperty("client");
 
+        // No duplicate `op` events emitted for 200/206/304/400/404/416
+        expect(w.eventsOf("op")).toEqual([]);
+        // Ensure deprecated property names are gone
+        for (const e of evs) {
+            expect(e.properties).not.toHaveProperty("bytes_sent");
+            expect(e.properties).not.toHaveProperty("ms");
+        }
+
         // Ensure arbitrary user input never reached PostHog
         const raw = JSON.stringify(evs);
         expect(raw).not.toContain("secret-user-input.txt");
         expect(raw).not.toContain("arbitrary-probe-name.erofs");
+    });
+
+    it("still emits op events for unkernel.* 401 auth rejections and 502 R2 storage failures (plus $exception)", async () => {
+        // 1. 401 missing auth -> emits `op`
+        const unauth = await handleRequest(
+            new Request(`${API}/unkernel/manifest`),
+            w.env,
+            w.container,
+            { now: () => NOW, waitUntil: (p) => void w.kept.push(p) },
+        );
+        expect(unauth.status).toBe(401);
+
+        // 2. 502 R2 failure -> emits both `unkernel_asset` and `op` + `$exception`
+        w.originals.failGet = true;
+        const r502 = await w.httpGet("/unkernel/assets/alpine-cobalt.erofs", {
+            "x-capy-session": SESSION_ID,
+            "x-capy-client": "ios",
+        });
+        expect(r502.status).toBe(502);
+
+        await w.flush();
+        const opEvs = w.eventsOf("op");
+        expect(opEvs.map((e) => [e.properties.op, e.properties.status])).toEqual([
+            ["unkernel.manifest", 401],
+            ["unkernel.asset", 502],
+        ]);
+        const excEvs = w.eventsOf("$exception");
+        expect(excEvs).toHaveLength(1);
+        expect(excEvs[0]!.properties).toMatchObject({ op: "unkernel.asset", status: 502, error_code: "error.unkernel.storage" });
     });
 
     it("does not emit unkernel_asset when POSTHOG_PROJECT_TOKEN is missing", async () => {

@@ -185,6 +185,16 @@ struct RunMarker: Codable, Equatable, Sendable {
     var version: String
     var build: String
     var os: String
+    var sessionID: String?
+
+    init(run: String, startedAt: Int64, version: String, build: String, os: String, sessionID: String? = nil) {
+        self.run = run
+        self.startedAt = startedAt
+        self.version = version
+        self.build = build
+        self.os = os
+        self.sessionID = sessionID
+    }
 }
 
 enum UncleanExit {
@@ -213,6 +223,7 @@ enum UncleanExit {
         if marker.build != current.build { summary += "; now on build \(current.build)" }
         return CrashRecord(
             id: "ue-\(marker.run)-\(marker.startedAt)", ts: ts, kind: .uncleanExit,
-            summary: TelemetrySanitize.truncate(summary, TelemetryLimits.summaryLength), events: events, hasPayload: false)
+            summary: TelemetrySanitize.truncate(summary, TelemetryLimits.summaryLength), events: events, hasPayload: false,
+            sessionID: marker.sessionID)
     }
 }

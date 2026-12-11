@@ -298,7 +298,7 @@ describe("the box", () => {
         expect(await b.core.write("t1", "Abc123.mp4", body)).toEqual({ size: 70_000 });
         expect(((await b.core.run("t1", "ls; wc -c < Abc123.mp4")) as any).stdout).toBe("Abc123.mp4\n70000\n");
         for (const bad of ["../x", "a/b", ".hidden", "", "x".repeat(200)]) {
-            expect(await b.core.write("t1", bad, new Blob(["x"]).stream())).toEqual({ error: `not a plain file name: ${bad}` });
+            expect(await b.core.write("t1", bad, new Blob(["x"]).stream())).toEqual({ error: `not a plain file name: ${bad}`, code: "invalid" });
         }
     });
 
@@ -317,7 +317,7 @@ describe("the box", () => {
         await b.core.run("t1", "true");
         b.clock.now += 11 * 60_000;
         const r = await b.core.run("t1", "true");
-        expect(r).toEqual({ error: expect.stringContaining("used up for today (10 awake minutes)") });
+        expect(r).toEqual({ error: expect.stringContaining("used up for today (10 awake minutes)"), code: "quota" });
         expect(b.state.running).toBe(false);
         // the next UTC day opens again
         b.clock.now += 24 * 60 * 60_000;
@@ -326,14 +326,45 @@ describe("the box", () => {
 
     it("stats and streams a file for box.save, and says when it is missing", async () => {
         const b = newBox();
+        await b.core.run("t1", "true");
         writeFileSync(join(b.root, "a.gif"), bytes("GIF89a", 1, 0, 1, 0, 0, 0, 0));
         const st = await b.core.stat("t1", "a.gif");
         expect(st).toEqual({ size: 13, head: [...bytes("GIF89a", 1, 0, 1, 0, 0, 0, 0)] });
         const s = await b.core.read("t1", "a.gif");
         expect(s).toBeInstanceOf(ReadableStream);
         expect(new Uint8Array(await new Response(s as ReadableStream).arrayBuffer())).toEqual(bytes("GIF89a", 1, 0, 1, 0, 0, 0, 0));
-        expect(await b.core.stat("t1", "nope.gif")).toEqual({ error: "no such file: nope.gif" });
-        expect(await b.core.stat("t1", "a file; rm -rf /")).toEqual({ error: "no such file: a file; rm -rf /" });
+        expect(await b.core.stat("t1", "nope.gif")).toEqual({ error: "no such file: nope.gif", code: "not_found" });
+        expect(await b.core.stat("t1", "a file; rm -rf /")).toEqual({ error: "no such file: a file; rm -rf /", code: "not_found" });
+    });
+
+    it("fast-fails stat and read on a cold box or another thread's live box without starting or wiping", async () => {
+        // 1. Cold box: stat/read must not boot the container
+        const cold = newBox();
+        expect(await cold.core.stat("t1", "missing.mp4")).toEqual({ error: "no such file: missing.mp4", code: "not_found" });
+        expect(await cold.core.read("t1", "missing.mp4")).toEqual({ error: "no such file: missing.mp4", code: "not_found" });
+        expect(cold.state.starts).toBe(0);
+        expect(cold.state.wipes).toBe(0);
+        expect(cold.state.running).toBe(false);
+
+        // 2. Evicted/sleeping box with stale awake ledger: marks asleep and refuses without booting
+        const stale = newBox();
+        await stale.core.run("t1", "echo hi > f.txt");
+        stale.state.running = false;
+        stale.clock.now += 5 * 60_000;
+        expect(await stale.core.stat("t1", "f.txt")).toEqual({ error: "no such file: f.txt", code: "not_found" });
+        expect(stale.state.starts).toBe(1);
+        expect(stale.state.wipes).toBe(0);
+        expect((await stale.core.ledger()).owner).toBeNull();
+        expect((await stale.core.ledger()).awake_since).toBeNull();
+
+        // 3. Another thread's live box: stat/read refuse without wiping the owner's container or files
+        const live = newBox();
+        await live.core.run("t1", "echo secret > mine.txt");
+        expect(await live.core.stat("t2", "mine.txt")).toEqual({ error: "no such file: mine.txt", code: "not_found" });
+        expect(await live.core.read("t2", "mine.txt")).toEqual({ error: "no such file: mine.txt", code: "not_found" });
+        expect(live.state.starts).toBe(1);
+        expect(live.state.wipes).toBe(0);
+        expect(((await live.core.run("t1", "cat mine.txt")) as any).stdout).toBe("secret\n");
     });
 });
 
@@ -503,6 +534,7 @@ describe("cobalt.box in a chat reply", () => {
                 code(
                     "tu_1",
                     `const out = [];
+                     await cobalt.box.run("true");
                      for (const p of ["page.html", "missing.mp4"]) { try { await cobalt.box.save(p); } catch (e) { out.push(e.message); } }
                      try { await cobalt.box.run("x", { timeoutS: 500 }); } catch (e) { out.push(e.message); }
                      return out;`,

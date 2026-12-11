@@ -2,6 +2,9 @@ import Darwin
 import Dispatch
 import Foundation
 import Synchronization
+#if os(iOS)
+import os
+#endif
 
 /// Snapshot of process-level energy and memory counters read via public Mach `task_info` APIs (`TASK_POWER_INFO_V2`
 /// and `TASK_VM_INFO`). No private APIs (`libproc` / `proc_pid_rusage`) and no main-thread UI queries.
@@ -15,6 +18,8 @@ public struct MachEnergySnapshot: Sendable, Equatable {
     /// Process energy in nanojoules on ARM/ARM64 (`task_power_info_v2.task_energy`); `nil` on x86_64.
     public var energyNanojoules: UInt64?
     public var physFootprintBytes: UInt64
+    /// Available memory headroom before Jetsam (`os_proc_available_memory()`) on iOS; `nil` on macOS.
+    public var availableMemoryBytes: UInt64?
 
     public var totalCpuNs: UInt64 { userNs &+ systemNs }
 
@@ -26,7 +31,8 @@ public struct MachEnergySnapshot: Sendable, Equatable {
         interruptWakeups: UInt64 = 0,
         idleWakeups: UInt64 = 0,
         energyNanojoules: UInt64? = nil,
-        physFootprintBytes: UInt64 = 0
+        physFootprintBytes: UInt64 = 0,
+        availableMemoryBytes: UInt64? = nil
     ) {
         self.userNs = userNs
         self.systemNs = systemNs
@@ -36,6 +42,7 @@ public struct MachEnergySnapshot: Sendable, Equatable {
         self.idleWakeups = idleWakeups
         self.energyNanojoules = energyNanojoules
         self.physFootprintBytes = physFootprintBytes
+        self.availableMemoryBytes = availableMemoryBytes
     }
 
     private static let timebase: (numer: UInt64, denom: UInt64) = {
@@ -86,6 +93,12 @@ public struct MachEnergySnapshot: Sendable, Equatable {
         let energy: UInt64? = nil
         #endif
 
+        #if os(iOS)
+        let available: UInt64? = UInt64(os_proc_available_memory())
+        #else
+        let available: UInt64? = nil
+        #endif
+
         return MachEnergySnapshot(
             userNs: ticksToNanos(power.cpu_energy.total_user),
             systemNs: ticksToNanos(power.cpu_energy.total_system),
@@ -94,7 +107,8 @@ public struct MachEnergySnapshot: Sendable, Equatable {
             interruptWakeups: power.cpu_energy.task_interrupt_wakeups,
             idleWakeups: power.cpu_energy.task_platform_idle_wakeups,
             energyNanojoules: energy,
-            physFootprintBytes: footprint
+            physFootprintBytes: footprint,
+            availableMemoryBytes: available
         )
     }
 }
@@ -158,6 +172,7 @@ public struct EnergyWorkload: Sendable, Equatable {
     public var thermal: EnergyThermal
     public var lpm: Bool
     public var isForeground: Bool
+    public var unkernelRunning: Bool
 
     public init(
         streams: Int = 0,
@@ -169,7 +184,8 @@ public struct EnergyWorkload: Sendable, Equatable {
         net: EnergyNetwork = .other,
         thermal: EnergyThermal = .nominal,
         lpm: Bool = false,
-        isForeground: Bool = true
+        isForeground: Bool = true,
+        unkernelRunning: Bool = false
     ) {
         self.streams = max(0, streams)
         self.playerMode = playerMode
@@ -181,6 +197,7 @@ public struct EnergyWorkload: Sendable, Equatable {
         self.thermal = thermal
         self.lpm = lpm
         self.isForeground = isForeground
+        self.unkernelRunning = unkernelRunning
     }
 
     /// True while the app is doing active foreground, PiP or background-audio work.
@@ -196,6 +213,7 @@ public struct EnergyWorkload: Sendable, Equatable {
             || replay != other.replay
             || isForeground != other.isForeground
             || net != other.net
+            || unkernelRunning != other.unkernelRunning
     }
 }
 
@@ -230,6 +248,7 @@ struct EnergyTracker: Sendable {
         var peakThermal: EnergyThermal = .nominal
         var maxStreams: Int = 0
         var hadReplay: Bool = false
+        var hadUnkernel: Bool = false
     }
 
     private(set) var started = false
@@ -341,6 +360,7 @@ struct EnergyTracker: Sendable {
                 s.peakFootprintBytes = max(s.peakFootprintBytes, counters.physFootprintBytes)
                 s.maxStreams = max(s.maxStreams, next.streams)
                 if next.replay { s.hadReplay = true }
+                if next.unkernelRunning { s.hadUnkernel = true }
                 session = s
             }
         }
@@ -361,6 +381,7 @@ struct EnergyTracker: Sendable {
             s.peakThermal = max(s.peakThermal, next.thermal)
             s.maxStreams = max(s.maxStreams, next.streams)
             if next.replay { s.hadReplay = true }
+            if next.unkernelRunning { s.hadUnkernel = true }
             session = s
         }
 
@@ -385,6 +406,7 @@ struct EnergyTracker: Sendable {
         s.peakThermal = workload.thermal
         s.maxStreams = workload.streams
         s.hadReplay = workload.replay
+        s.hadUnkernel = workload.unkernelRunning
         return s
     }
 
@@ -427,6 +449,7 @@ struct EnergyTracker: Sendable {
             s.peakThermal = max(s.peakThermal, sliceWorkload.thermal)
             s.maxStreams = max(s.maxStreams, sliceWorkload.streams)
             if sliceWorkload.replay { s.hadReplay = true }
+            if sliceWorkload.unkernelRunning { s.hadUnkernel = true }
             session = s
         }
 
@@ -459,7 +482,11 @@ struct EnergyTracker: Sendable {
             "thermal": .string(sliceWorkload.thermal.rawValue),
             "lpm": .bool(sliceWorkload.lpm),
             "fg": .bool(sliceWorkload.isForeground),
+            "unkernel_running": .bool(sliceWorkload.unkernelRunning),
         ]
+        if let avail = counters.availableMemoryBytes, avail > 0 {
+            values["available_mb"] = .int(Int(avail / 1_048_576))
+        }
         if let dEnergyNj {
             values["energy_mj"] = .double(round1(Double(dEnergyNj) / 1_000_000))
         }
@@ -488,6 +515,7 @@ struct EnergyTracker: Sendable {
             "thermal": .string(workload.thermal.rawValue),
             "lpm": .bool(workload.lpm),
             "fg": .bool(workload.isForeground),
+            "unkernel_running": .bool(workload.unkernelRunning),
         ]
     }
 
@@ -513,6 +541,7 @@ struct EnergyTracker: Sendable {
             "peak_thermal": .string(s.peakThermal.rawValue),
             "max_streams": .int(s.maxStreams),
             "replay": .bool(s.hadReplay),
+            "unkernel": .bool(s.hadUnkernel),
             "net": .string(net.rawValue),
         ]
         if s.hasEnergy {
@@ -650,6 +679,11 @@ public final class EnergySampler: @unchecked Sendable {
     /// Updates whether PostHog Session Replay is currently active.
     public func setReplay(_ active: Bool) {
         update { $0.replay = active }
+    }
+
+    /// Updates whether the on-device Unkernel Linux VM is currently running/warm.
+    public func setUnkernelRunning(_ running: Bool) {
+        update { $0.unkernelRunning = running }
     }
 
     /// Updates lifecycle phase, thermal state and Low Power Mode from `AppLifecycle`.

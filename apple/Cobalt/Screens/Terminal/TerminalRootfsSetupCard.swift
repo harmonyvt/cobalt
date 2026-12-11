@@ -375,22 +375,31 @@ struct TerminalRootfsSetupCard: View {
     private func importErofs(from url: URL) async {
         localError = nil
         importNote = nil
+        let startedAt = ContinuousClock.now
         do {
             let name = try await store.importRootfsImage(from: url)
+            let elapsed = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
             let bytes = store.installedImageList.first(where: { $0.name == name })?.bytes ?? 0
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .bytes(bytes),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(true),
             ])
             importNote = "imported \(name)"
             shell.showStatus("imported \(name)")
         } catch {
+            let elapsed = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .int(0),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
             ])

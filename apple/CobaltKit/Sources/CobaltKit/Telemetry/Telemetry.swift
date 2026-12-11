@@ -56,6 +56,11 @@ public enum Telemetry {
         runtime?.markRunning()
     }
 
+    /// Updates the persisted foreground running marker with the current analytics session ID once available.
+    public static func refreshForegroundSession() {
+        runtime?.refreshRunningSession()
+    }
+
     /// Swaps the runtime (tests only). Returns what was installed before.
     @discardableResult
     static func install(_ runtime: TelemetryRuntime?) -> TelemetryRuntime? {
@@ -104,9 +109,31 @@ final class TelemetryRuntime: Sendable {
     /// The app is on screen: from here until it goes to the background (or terminates) a death is a crash.
     func markRunning() {
         let info = TelemetryAppInfo.current(process: .app)
+        let session = AnalyticsContext.headers().first(where: {
+            $0.0.caseInsensitiveCompare(AnalyticsContext.sessionHeader) == .orderedSame
+        })?.1
         UncleanExit.write(
-            RunMarker(run: log.runTag, startedAt: TelemetryLog.nowMillis(), version: info.version, build: info.build, os: info.os),
+            RunMarker(
+                run: log.runTag,
+                startedAt: TelemetryLog.nowMillis(),
+                version: info.version,
+                build: info.build,
+                os: info.os,
+                sessionID: session
+            ),
             in: directory)
+    }
+
+    /// Updates the current run's persisted marker with the live analytics session ID once available.
+    func refreshRunningSession() {
+        guard var marker = UncleanExit.leftover(in: directory), marker.run == log.runTag else { return }
+        guard let session = AnalyticsContext.headers().first(where: {
+            $0.0.caseInsensitiveCompare(AnalyticsContext.sessionHeader) == .orderedSame
+        })?.1,
+              marker.sessionID != session
+        else { return }
+        marker.sessionID = session
+        UncleanExit.write(marker, in: directory)
     }
 
     func markClean() { UncleanExit.clear(in: directory) }

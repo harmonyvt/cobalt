@@ -366,7 +366,7 @@ struct HomeScreen: View {
                     model.settings.computeEngineMode = .cloud
                     Analytics.event("unkernel_settings_changed", values: [
                         "setting": .string("compute_mode"),
-                        "value": .string(ComputeEngineMode.cloud.rawValue),
+                        "value_str": .string(ComputeEngineMode.cloud.rawValue),
                     ])
                 }
             )

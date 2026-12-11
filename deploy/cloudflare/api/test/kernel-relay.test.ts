@@ -763,19 +763,22 @@ describe("Unified box.* device-first routing", () => {
         expect(JSON.parse(pulledSmall.content[0].text)).toMatchObject({ files: [{ path: "SmallPng00000001.png", bytes: TINY_PNG.byteLength }] });
         expect(seen[0]).toMatchObject({ op: "kernel.fs.write", args: { path: "/workspace/SmallPng00000001.png", encoding: "base64", content: b64(TINY_PNG) } });
 
-        // 2. Large box_pull -> signed /mcp/media/<token> curl via kernel.exec (no huge WS frame)
+        // 2. Large box_pull -> signed /mcp/media/<token> curl via kernel.exec targeting /mnt/io/... (no huge WS frame)
         const pulledBig = await w.callTool("box_pull", { id: "BigVideo00000002", target: "device" });
         expect(pulledBig.isError).toBeUndefined();
         expect(JSON.parse(pulledBig.content[0].text)).toMatchObject({ files: [{ path: "BigVideo00000002.mp4", bytes: bigBytes.byteLength }] });
         expect(seen[1]?.op).toBe("kernel.exec");
         expect(String(seen[1]?.args.cmd)).toContain(`${API}/mcp/media/`);
+        expect(String(seen[1]?.args.cmd)).toContain("'/mnt/io/BigVideo00000002.mp4'");
+        expect(String(seen[1]?.args.cmd)).not.toContain("/workspace/");
 
-        // 3. Small box_save -> kernel.fs.read + inline studioUpload
+        // 3. Small box_save -> kernel.fs.read (/workspace/...) + inline studioUpload
         const savedSmall = await w.callTool("box_save", { path: "small.png", title: "tiny pic", target: "device" });
         expect(savedSmall.isError).toBeUndefined();
         expect(JSON.parse(savedSmall.content[0].text)).toMatchObject({ post_id: expect.any(String), kind: "image", bytes: TINY_PNG.byteLength });
+        expect(seen[2]).toMatchObject({ op: "kernel.fs.read", args: { path: "/workspace/small.png" } });
 
-        // 4. Large box_save -> kernel.fs.read (eof: false) + signed /mcp/upload/<token> curl via kernel.exec
+        // 4. Large box_save -> kernel.fs.read (/workspace/..., eof: false) + signed /mcp/upload/<token> curl targeting /mnt/io/...
         const savedBig = await w.callTool("box_save", { path: "big.png", title: "big pic", target: "device" });
         expect(savedBig.isError).toBeUndefined();
         expect(JSON.parse(savedBig.content[0].text)).toEqual({
@@ -785,7 +788,15 @@ describe("Unified box.* device-first routing", () => {
             processing: false,
             public_url: null,
         });
+        expect(seen[3]).toMatchObject({ op: "kernel.fs.read", args: { path: "/workspace/big.png" } });
         expect(String(seen[seen.length - 1]?.args.cmd)).toContain(`${API}/mcp/upload/`);
+        expect(String(seen[seen.length - 1]?.args.cmd)).toContain("--data-binary @'/mnt/io/big.png'");
+        expect(String(seen[seen.length - 1]?.args.cmd)).not.toContain("/workspace/");
+
+        // 5. Large box_save with non-/workspace absolute path leaves /mnt/library/... untouched in curl
+        const savedLib = await w.callTool("box_save", { path: "/mnt/library/clip.png", title: "lib pic", target: "device" });
+        expect(savedLib.isError).toBeUndefined();
+        expect(String(seen[seen.length - 1]?.args.cmd)).toContain("--data-binary @'/mnt/library/clip.png'");
     });
 });
 
@@ -919,7 +930,8 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name R2 hosting routes",
             customMetadata: {},
         });
 
-        // HEAD -> 200 with metadata and empty body (no R2 get)
+        // HEAD -> 200 with metadata and empty body (1 R2 head, 0 R2 gets)
+        const headsBeforeHead = w.originals.heads.length;
         const getsBeforeHead = w.originals.gets.length;
         const headRes = await handleRequest(
             new Request(`${API}/unkernel/assets/alpine-cobalt.erofs`, { method: "HEAD", headers: authHeaders }),
@@ -934,9 +946,12 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name R2 hosting routes",
         const etag = headRes.headers.get("etag");
         expect(etag).toBeTruthy();
         expect(await headRes.arrayBuffer()).toEqual(new ArrayBuffer(0));
+        expect(w.originals.heads.length - headsBeforeHead).toBe(1);
         expect(w.originals.gets.length).toBe(getsBeforeHead);
 
-        // Full GET -> 200 with exact bytes
+        // Full unconditional GET -> 200 with exact bytes in 1 R2 get (0 R2 heads)
+        const headsBeforeFull = w.originals.heads.length;
+        const getsBeforeFull = w.originals.gets.length;
         const fullRes = await handleRequest(
             new Request(`${API}/unkernel/assets/alpine-cobalt.erofs`, { headers: sessionHeaders }),
             w.env,
@@ -949,6 +964,8 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name R2 hosting routes",
         expect(fullRes.headers.get("accept-ranges")).toBe("bytes");
         expect(fullRes.headers.get("etag")).toBe(etag);
         expect(new Uint8Array(await fullRes.arrayBuffer())).toEqual(payload);
+        expect(w.originals.heads.length - headsBeforeFull).toBe(0);
+        expect(w.originals.gets.length - getsBeforeFull).toBe(1);
 
         // .wasm asset also streams as application/octet-stream
         const wasmRes = await handleRequest(
@@ -961,7 +978,9 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name R2 hosting routes",
         expect(wasmRes.headers.get("content-type")).toBe("application/octet-stream");
         expect(new Uint8Array(await wasmRes.arrayBuffer())).toEqual(wasmBytes);
 
-        // Range GET (closed start-end) -> 206 Partial Content
+        // Range GET (closed start-end) -> 206 Partial Content (uses head + ranged get)
+        const headsBeforeRange = w.originals.heads.length;
+        const getsBeforeRange = w.originals.gets.length;
         const rangeRes = await handleRequest(
             new Request(`${API}/unkernel/assets/alpine-cobalt.erofs`, {
                 headers: { ...authHeaders, range: "bytes=100-199" },
@@ -976,6 +995,8 @@ describe("HTTP /unkernel/manifest and /unkernel/assets/:name R2 hosting routes",
         expect(rangeRes.headers.get("accept-ranges")).toBe("bytes");
         expect(rangeRes.headers.get("etag")).toBe(etag);
         expect(new Uint8Array(await rangeRes.arrayBuffer())).toEqual(payload.slice(100, 200));
+        expect(w.originals.heads.length - headsBeforeRange).toBe(1);
+        expect(w.originals.gets.length - getsBeforeRange).toBe(1);
 
         // Open-ended resume Range GET (bytes=512-) -> 206 Partial Content
         const resumeRes = await handleRequest(

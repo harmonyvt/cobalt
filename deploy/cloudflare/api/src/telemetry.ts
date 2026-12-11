@@ -93,7 +93,7 @@ export type TelemetryReply = {
 };
 
 type Flat = Record<string, string | number | boolean>;
-export type TelemetryEvent = { ts: number; level: Level; cat: Cat; msg: string; data: Flat | null };
+export type TelemetryEvent = { ts: number; level: Level; cat: Cat; msg: string; data: Flat | null; session?: string | null };
 type AppInfo = {
     version: string;
     build: string;
@@ -108,8 +108,9 @@ type Crash = {
     summary: string;
     payload: Record<string, unknown> | null;
     events: TelemetryEvent[];
+    session?: string | null;
 };
-export type Batch = { app: AppInfo; install: string; events: TelemetryEvent[]; crashes: Crash[] };
+export type Batch = { app: AppInfo; install: string; events: TelemetryEvent[]; crashes: Crash[]; session?: string | null };
 
 const err = (status: number, code: string, headers?: Record<string, string>): TelemetryReply => ({
     status,
@@ -162,15 +163,28 @@ function parseData(v: unknown): Flat | null {
     return n > 0 ? out : null;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Lenient optional session UUID: absent -> undefined, null/"" -> explicit null (suppress header fallback),
+// valid UUID -> lowercase UUID, malformed -> undefined (never rejects a batch).
+function parseOptSession(v: unknown): string | null | undefined {
+    if (v === undefined) return undefined;
+    if (v === null || v === "") return null;
+    if (typeof v === "string" && UUID_RE.test(v.trim())) return v.trim().toLowerCase();
+    return undefined;
+}
+
 function parseEvent(v: unknown): TelemetryEvent {
     if (!isObject(v)) return invalid("event");
     if (typeof v.msg !== "string") return invalid("msg");
+    const session = parseOptSession(v.session);
     return {
         ts: parseTs(v.ts, "ts"),
         level: enumOf(v.level, LEVELS, "level"),
         cat: enumOf(v.cat, CATS, "cat"),
         msg: text(v.msg),
         data: parseData(v.data),
+        ...(session !== undefined ? { session } : {}),
     };
 }
 
@@ -201,8 +215,6 @@ function parseApp(v: unknown): AppInfo {
     };
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function parseCrash(v: unknown): Crash {
     if (!isObject(v)) return invalid("crash");
     if (typeof v.summary !== "string") return invalid("summary");
@@ -211,12 +223,14 @@ function parseCrash(v: unknown): Crash {
         if (!isObject(v.payload)) return invalid("payload");
         payload = v.payload;
     }
+    const session = parseOptSession(v.session);
     return {
         ts: parseTs(v.ts, "ts"),
         kind: enumOf(v.kind, KINDS, "kind"),
         summary: text(v.summary),
         payload,
         events: parseEvents(v.events, MAX_EVENTS),
+        ...(session !== undefined ? { session } : {}),
     };
 }
 
@@ -225,11 +239,13 @@ export function parseBatch(raw: unknown): Batch {
     if (typeof raw.install !== "string" || !UUID_RE.test(raw.install)) return invalid("install");
     const crashes = raw.crashes === undefined || raw.crashes === null ? [] : raw.crashes;
     if (!Array.isArray(crashes) || crashes.length > MAX_CRASHES) return invalid("crashes");
+    const session = parseOptSession(raw.session);
     return {
         app: parseApp(raw.app),
         install: raw.install.toLowerCase(),
         events: parseEvents(raw.events, MAX_EVENTS),
         crashes: crashes.map(parseCrash),
+        ...(session !== undefined ? { session } : {}),
     };
 }
 

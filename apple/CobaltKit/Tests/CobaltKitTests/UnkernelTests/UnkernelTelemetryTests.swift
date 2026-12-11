@@ -5,7 +5,51 @@ import Synchronization
 import Testing
 @testable import CobaltKit
 
-@Suite(.serialized)
+actor UnkernelTelemetryTestLock {
+    static let shared = UnkernelTelemetryTestLock()
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            locked = false
+        }
+    }
+}
+
+struct UnkernelTelemetryLockTrait: SuiteTrait, TestScoping {
+    var isRecursive: Bool { false }
+
+    func provideScope(
+        for test: Test,
+        testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        await UnkernelTelemetryTestLock.shared.acquire()
+        do {
+            try await function()
+            await UnkernelTelemetryTestLock.shared.release()
+        } catch {
+            await UnkernelTelemetryTestLock.shared.release()
+            throw error
+        }
+    }
+}
+
+@Suite(.serialized, UnkernelTelemetryLockTrait())
 struct UnkernelTelemetryTests {
     // MARK: - Capture Harness
 
@@ -176,6 +220,7 @@ struct UnkernelTelemetryTests {
         let pty = try await engine.openPTY(name: "test-sh", origin: .user)
         try await engine.closePTY(sessionId: pty.id)
 
+        let ptyDuringShutdown = try await engine.openPTY(name: "shutdown-sh", origin: .user)
         await engine.shutdown()
 
         let events = recorder.snapshot()
@@ -187,6 +232,10 @@ struct UnkernelTelemetryTests {
         })
         #expect(bootEvent.bool("ok") == true)
         #expect((bootEvent.int("boot_ms") ?? -1) >= 0)
+        #expect(bootEvent.int("guest_boot_ms") == 120)
+        #expect(bootEvent.bool("cold") == true)
+        #expect(bootEvent.string("prior_state") == "cold")
+        #expect((bootEvent.int("os_available_mb") ?? 0) > 0)
 
         let smokeEvent = try #require(vmEvents.first {
             $0.string("stage") == "smoke_test" && $0.string("profile") == "workbench"
@@ -194,17 +243,84 @@ struct UnkernelTelemetryTests {
         #expect(smokeEvent.bool("ok") == true)
         #expect((smokeEvent.int("smoke_total") ?? 0) > 0)
 
-        #expect(vmEvents.contains { $0.string("stage") == "shutdown" && $0.string("profile") == "workbench" })
+        let shutdownEvent = try #require(vmEvents.first {
+            $0.string("stage") == "shutdown" && $0.string("profile") == "workbench"
+        })
+        #expect((shutdownEvent.int("os_available_mb") ?? 0) > 0)
 
         let opened = try #require(ptyEvents.first {
-            $0.string("stage") == "opened" && $0.string("caller") == "user" && $0.int("active_ptys") == 1
+            $0.string("stage") == "opened" && $0.string("pty_id") == pty.id && $0.string("caller") == "user"
         })
         #expect(opened.string("caller") == "user")
+        #expect(opened.int("active_ptys") == 1)
+        #expect((opened.int("open_ms") ?? -1) >= 0)
 
         let closed = try #require(ptyEvents.first {
-            $0.string("stage") == "closed" && $0.string("caller") == "user" && $0.int("active_ptys") == 0
+            $0.string("stage") == "closed" && $0.string("pty_id") == pty.id && $0.string("close_reason") == "user_close"
         })
+        #expect(closed.int("active_ptys") == 0)
         #expect((closed.double("duration_s") ?? -1) >= 0)
+        #expect((closed.int("ms") ?? -1) >= 0)
+
+        let shutdownClosed = try #require(ptyEvents.first {
+            $0.string("stage") == "closed" && $0.string("pty_id") == ptyDuringShutdown.id && $0.string("close_reason") == "vm_shutdown"
+        })
+        #expect(shutdownClosed.int("exit_code") == nil)
+        #expect((shutdownClosed.double("duration_s") ?? -1) >= 0)
+        #expect((shutdownClosed.int("ms") ?? -1) >= 0)
+    }
+
+    @Test func execEmitsFailureOnlyOnTimeoutOrThrownErrorNeverOnNonZeroExit() async throws {
+        let recorder = EventRecorder()
+        recorder.install()
+        defer { recorder.uninstall() }
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unkernel-telemetry-exec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bridge = try UnkernelNinePBridge(
+            ioRootURL: base.appendingPathComponent("io", isDirectory: true),
+            libraryRootURL: base.appendingPathComponent("library", isDirectory: true)
+        )
+        let runtime = PreviewUnkernelRuntime(execHandler: { cmd, _, _, _ in
+            if cmd.contains("nonzero") {
+                return UnkernelExecResult(exitCode: 1, stdout: "", stderr: "not found", elapsedMs: 3)
+            }
+            if cmd.contains("timeout") {
+                return UnkernelExecResult(exitCode: 124, stdout: "", stderr: "", elapsedMs: 50, timedOut: true)
+            }
+            throw UnkernelError.rpcError(code: "DISCONNECTED", message: "dropped")
+        })
+        let engine = UnkernelEngine(runtime: runtime, nineP: bridge, autoRegisterLifecycle: false)
+        _ = try await engine.boot()
+        recorder.clear()
+
+        // 1. Routine non-zero exit code -> NO exec_failed telemetry
+        let nonZero = try await engine.exec("SECRET_CMD_nonzero", caller: .user, tool: "shell")
+        #expect(nonZero.exitCode == 1)
+        #expect(recorder.snapshot().filter { $0.string("stage") == "exec_failed" }.isEmpty)
+
+        // 2. Timeout -> emits exec_failed without leaking command
+        let timedOut = try await engine.exec("SECRET_CMD_timeout", caller: .localMCP, tool: "kernel_exec")
+        #expect(timedOut.timedOut)
+        let timeoutEv = try #require(recorder.snapshot().first {
+            $0.name == "unkernel_vm" && $0.string("stage") == "exec_failed" && $0.string("error_code") == "timeout"
+        })
+        #expect(timeoutEv.bool("ok") == false)
+        #expect(timeoutEv.string("caller") == "mcp:local")
+        #expect(timeoutEv.allStringValues.allSatisfy { !$0.contains("SECRET_CMD") })
+
+        // 3. Thrown error -> emits exec_failed without leaking command
+        recorder.clear()
+        do {
+            _ = try await engine.exec("SECRET_CMD_throw", caller: .chat, tool: "exec")
+            Issue.record("Expected thrown error")
+        } catch {}
+        let errEv = try #require(recorder.snapshot().first {
+            $0.name == "unkernel_vm" && $0.string("stage") == "exec_failed"
+        })
+        #expect(errEv.bool("ok") == false)
+        #expect(errEv.allStringValues.allSatisfy { !$0.contains("SECRET_CMD") })
     }
 
     // MARK: - 3. UnkernelRootfsDownloader Headers & Download Telemetry
@@ -305,12 +421,14 @@ struct UnkernelTelemetryTests {
         let okEvent = try #require(dlEvents.first {
             $0.string("outcome") == "downloaded" && $0.int("bytes") == payload.count
         })
+        #expect(okEvent.bool("ok") == true)
+        #expect(okEvent.int("bytes_transferred") == payload.count)
         #expect(okEvent.string("profile") == "full")
         #expect(okEvent.bool("resumed") == false)
         #expect(okEvent.bool("sha_verified") == true)
         #expect(okEvent.string("error_code") == nil)
 
-        // Failed download (HTTP 503)
+        // Failed download (HTTP 503) — bytesTransferred == 0 omits mbps and sets ok = false
         recorder.clear()
         let failTransport = TelemetryMockDownloadTransport(manifestData: Data(), assetPayload: Data(), assetStatus: 503)
         let failDownloader = UnkernelRootfsDownloader(transport: failTransport)
@@ -322,6 +440,9 @@ struct UnkernelTelemetryTests {
         let failEvent = try #require(recorder.snapshot().first {
             $0.name == "unkernel_rootfs_download" && $0.string("outcome") == "failed" && $0.string("error_code") == "http_503"
         })
+        #expect(failEvent.bool("ok") == false)
+        #expect(failEvent.int("bytes_transferred") == 0)
+        #expect(failEvent.double("mbps") == nil)
         #expect(failEvent.bool("sha_verified") == false)
         #expect(failEvent.allStringValues.allSatisfy { !$0.contains("sk-secret-key") && !$0.contains("api.example.test") })
     }
@@ -564,7 +685,7 @@ struct UnkernelTelemetryTests {
         #expect((lanResp as? HTTPURLResponse)?.statusCode == 200)
 
         let events = await recorder.waitFor { list in
-            list.contains { $0.name == "unkernel_llm_request" && $0.string("backend") == "apple_foundation_models" && $0.bool("context_trimmed") == true }
+            list.contains { $0.name == "unkernel_llm_request" && $0.string("backend") == "apple_foundation_models" && $0.bool("context_trimmed") == true && $0.int("context_size") == 8192 }
                 && list.contains { $0.name == "unkernel_llm_request" && $0.string("backend") == "mac_lan" && $0.bool("stream") == false }
         }
 
@@ -576,7 +697,7 @@ struct UnkernelTelemetryTests {
 
         let reqEvents = events.filter { $0.name == "unkernel_llm_request" }
         let appleEv = try #require(reqEvents.first {
-            $0.string("backend") == "apple_foundation_models" && $0.bool("context_trimmed") == true
+            $0.string("backend") == "apple_foundation_models" && $0.bool("context_trimmed") == true && $0.int("context_size") == 8192
         })
         #expect(appleEv.bool("stream") == true)
         #expect(appleEv.bool("ok") == true)
@@ -663,7 +784,8 @@ struct UnkernelTelemetryTests {
         #expect(mcpEvents.contains { $0.string("event") == "server_stopped" })
 
         for ev in mcpEvents {
-            #expect(ev.string("transport") == "local_http")
+            let expectedTransport = ev.string("event") == "paused_changed" ? "all" : "local_http"
+            #expect(ev.string("transport") == expectedTransport)
             for str in ev.allStringValues {
                 #expect(!str.contains("super_secret_notes"))
                 #expect(!str.contains(token))
@@ -790,9 +912,17 @@ struct UnkernelTelemetryTests {
             allowRemoteBox: true
         )
 
-        let afterRPC = await recorder.waitFor { list in
-            list.contains { $0.name == "unkernel_relay" && $0.string("event") == "rpc_call" }
+        for _ in 0..<200 {
+            let hasReq = !(await factory.capturedRequests.isEmpty)
+            let snap = recorder.snapshot()
+            if hasReq,
+               snap.contains(where: { $0.name == "unkernel_relay" && $0.string("event") == "rpc_call" && $0.string("op") == "kernel.status" })
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
+        let afterRPC = recorder.snapshot()
 
         // Verify AnalyticsContext headers on WebSocket upgrade request
         let upgradeReq = try #require(await factory.capturedRequests.first)

@@ -94,14 +94,25 @@ public struct CrashRecord: Sendable, Codable, Equatable {
     public var summary: String
     public var events: [TelemetryEvent]
     public var hasPayload: Bool
+    /// Analytics session ID active when the crash/unclean exit happened (`nil` when unknown, e.g. MetricKit).
+    public var sessionID: String?
 
-    public init(id: String, ts: Int64, kind: CrashKind, summary: String, events: [TelemetryEvent], hasPayload: Bool) {
+    public init(
+        id: String,
+        ts: Int64,
+        kind: CrashKind,
+        summary: String,
+        events: [TelemetryEvent],
+        hasPayload: Bool,
+        sessionID: String? = nil
+    ) {
         self.id = id
         self.ts = ts
         self.kind = kind
         self.summary = summary
         self.events = events
         self.hasPayload = hasPayload
+        self.sessionID = sessionID
     }
 }
 

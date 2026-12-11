@@ -13,15 +13,20 @@ import UserNotifications
 ///   then sends exactly what the Live Activity's button sends (`SwarmIntentHost`, the device's own session); decline sends.
 ///   A plain tap opens `cobalt-apple://swarm/<id>` like any link.
 @MainActor
-final class SwarmNotifier {
+final class SwarmNotifier: LifecycleAware {
     static let shared = SwarmNotifier()
 
     private static let seenKey = "swarmNotifier.told"
     private static let seenLimit = 200
     static let interval: Duration = .seconds(60)
+    static let idleBackgroundInterval: Duration = .seconds(300)
+    private static let activeRefreshDebounce: Duration = .seconds(5)
 
     private weak var model: AppModel?
     private var loop: Task<Void, Never>?
+    private var sleepTask: Task<Void, Never>?
+    private var lifecycleRegistered = false
+    private var lastCheckCompletedAt: ContinuousClock.Instant?
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -51,13 +56,56 @@ final class SwarmNotifier {
         self.model = model
         #if os(macOS)
         guard loop == nil, !model.isPreview, Self.runsInApp else { return }
+        if !lifecycleRegistered {
+            lifecycleRegistered = true
+            AppLifecycle.shared.register(self, order: .work)
+        }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.check()
-                try? await Task.sleep(for: Self.interval)
+                guard let self else { break }
+                await self.check()
+                self.lastCheckCompletedAt = ContinuousClock.now
+                let delay = self.nextInterval()
+                let sleeper = Task<Void, Never> {
+                    _ = try? await Task.sleep(for: delay)
+                }
+                self.sleepTask = sleeper
+                await withTaskCancellationHandler {
+                    await sleeper.value
+                } onCancel: {
+                    sleeper.cancel()
+                }
+                self.sleepTask = nil
             }
         }
         #endif
+    }
+
+    func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
+        #if os(macOS)
+        guard loop != nil else { return }
+        switch event {
+        case .becameActive, .unhidden:
+            if let last = lastCheckCompletedAt, ContinuousClock.now - last < Self.activeRefreshDebounce {
+                return
+            }
+            sleepTask?.cancel()
+        default:
+            break
+        }
+        #else
+        _ = (event, snapshot)
+        #endif
+    }
+
+    private func nextInterval() -> Duration {
+        if AppLifecycle.shared.snapshot.isActive {
+            return Self.interval
+        }
+        if let list = model?.swarms.list, list.contains(where: { $0.waitsForYou || $0.isWorking }) {
+            return Self.interval
+        }
+        return Self.idleBackgroundInterval
     }
 
     // MARK: the loop's one pass

@@ -141,7 +141,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.computeEngineMode = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("compute_mode"),
-                    "value": .string(next.rawValue),
+                    "value_str": .string(next.rawValue),
                 ])
             }
         )) {
@@ -159,7 +159,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelProfile = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("rootfs_profile"),
-                    "value": .string(next.rawValue),
+                    "value_str": .string(next.rawValue),
                 ])
             }
         )) {
@@ -176,7 +176,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelIdleSleepSeconds = seconds
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("idle_sleep_s"),
-                    "value": .int(seconds),
+                    "value_str": .string("\(seconds)"),
                 ])
                 Task { await store.setIdleTimeoutSeconds(seconds) }
             }
@@ -195,7 +195,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelKeepScreenAwake = awake
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("keep_screen_awake"),
-                    "value": .bool(awake),
+                    "value_str": .string(awake ? "true" : "false"),
                 ])
             }
         )) {
@@ -215,7 +215,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelAllowLanEgress = allow
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("allow_lan_egress"),
-                    "value": .bool(allow),
+                    "value_str": .string(allow ? "true" : "false"),
                 ])
                 Task { await store.setAllowLanEgress(allow) }
             }
@@ -378,7 +378,7 @@ struct UnkernelSettingsSection: View {
                 model.settings.unkernelLLMPreset = next
                 Analytics.event("unkernel_settings_changed", values: [
                     "setting": .string("fx_llm_preset"),
-                    "value": .string(next.telemetryValue),
+                    "value_str": .string(next.telemetryValue),
                 ])
             }
         )) {
@@ -681,21 +681,30 @@ struct UnkernelSettingsSection: View {
         importError = nil
         importNote = nil
         let profile = model.settings.unkernelProfile
+        let startedAt = ContinuousClock.now
         do {
             let name = try await store.importRootfsImage(from: url)
+            let d = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
             let bytes = store.installedImageList.first(where: { $0.name == name })?.bytes ?? 0
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .bytes(bytes),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(true),
             ])
             importNote = "imported \(name)"
         } catch {
+            let d = startedAt.duration(to: .now)
+            let elapsedMs = max(0, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
             Analytics.event("unkernel_rootfs_download", values: [
                 "outcome": .string("imported"),
                 "profile": .string(profile.rawValue),
                 "bytes": .int(0),
+                "bytes_transferred": .int(0),
+                "ms": .int(elapsedMs),
                 "ok": .bool(false),
                 "error_code": .string(UnkernelTelemetry.errorCode(error)),
             ])

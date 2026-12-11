@@ -45,6 +45,13 @@ public struct UnkernelNinePError: Error, LocalizedError, Sendable, Equatable {
     public static func notDirectory(_ path: String) -> UnkernelNinePError {
         UnkernelNinePError(httpStatus: 400, posixCode: "ENOTDIR", message: "Not a directory: \(path)")
     }
+
+    /// Returns `true` ONLY for unexpected 9P failures (`httpStatus >= 500`, `EACCES`, `EROFS`),
+    /// explicitly excluding routine POSIX probes (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`).
+    public var isUnexpectedFailure: Bool {
+        if httpStatus >= 500 { return true }
+        return posixCode == "EACCES" || posixCode == "EROFS"
+    }
 }
 
 public struct UnkernelNinePStatResponse: Codable, Sendable, Equatable {
