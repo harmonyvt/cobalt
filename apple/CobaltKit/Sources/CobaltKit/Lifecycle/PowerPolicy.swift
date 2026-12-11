@@ -4,6 +4,7 @@ import Foundation
 public enum PowerPreference: String, Sendable, Equatable, CaseIterable, Codable {
     case auto
     case standard
+    case fullPower
     case lowPower
     case extreme
 
@@ -11,8 +12,34 @@ public enum PowerPreference: String, Sendable, Equatable, CaseIterable, Codable 
         switch self {
         case .auto: "Auto (Follow iOS)"
         case .standard: "Standard"
+        case .fullPower: "Full Power (Ignore Battery)"
         case .lowPower: "Low Power"
         case .extreme: "Extreme Low Power"
+        }
+    }
+
+    public var isOverride: Bool { self == .fullPower }
+}
+
+/// Primary cause of the resolved `PowerPolicy` tier for UI badges and telemetry.
+public enum PowerReason: String, Sendable, Equatable {
+    case normal
+    case userPreference
+    case lowPowerMode
+    case thermalFair
+    case thermalSerious
+    case thermalCritical
+    case memoryPressure
+
+    public var shortLabel: String {
+        switch self {
+        case .normal: "normal"
+        case .userPreference: "power mode"
+        case .lowPowerMode: "iOS low power"
+        case .thermalFair: "warm"
+        case .thermalSerious: "warm"
+        case .thermalCritical: "hot"
+        case .memoryPressure: "low memory"
         }
     }
 }
@@ -66,6 +93,7 @@ public enum HangSamplerMode: String, Sendable, Equatable {
 public struct PowerPolicy: Sendable, Equatable {
     public let tier: PowerTier
     public let preference: PowerPreference
+    public let reason: PowerReason
 
     // MARK: Video / HLS / Radio budgets
 
@@ -110,12 +138,17 @@ public struct PowerPolicy: Sendable, Equatable {
     public var isExtreme: Bool { tier == .extreme }
 
     /// Constructs the canonical budget table for a resolved `PowerTier`.
-    public static func forTier(_ tier: PowerTier, preference: PowerPreference = .auto) -> PowerPolicy {
+    public static func forTier(
+        _ tier: PowerTier,
+        preference: PowerPreference = .auto,
+        reason: PowerReason = .normal
+    ) -> PowerPolicy {
         switch tier {
         case .standard:
             return PowerPolicy(
                 tier: .standard,
                 preference: preference,
+                reason: reason,
                 allowHLSOverlapPrefetch: true,
                 preferStandardHLSSegments: false,
                 useBurstHLSFetching: false,
@@ -151,7 +184,8 @@ public struct PowerPolicy: Sendable, Equatable {
             return PowerPolicy(
                 tier: .balanced,
                 preference: preference,
-                allowHLSOverlapPrefetch: false,
+                reason: reason,
+                allowHLSOverlapPrefetch: true,
                 preferStandardHLSSegments: false,
                 useBurstHLSFetching: false,
                 hlsPlaylistPollMs: 950,
@@ -186,6 +220,7 @@ public struct PowerPolicy: Sendable, Equatable {
             return PowerPolicy(
                 tier: .lowPower,
                 preference: preference,
+                reason: reason,
                 allowHLSOverlapPrefetch: false,
                 preferStandardHLSSegments: true,
                 useBurstHLSFetching: false,
@@ -221,6 +256,7 @@ public struct PowerPolicy: Sendable, Equatable {
             return PowerPolicy(
                 tier: .extreme,
                 preference: preference,
+                reason: reason,
                 allowHLSOverlapPrefetch: false,
                 preferStandardHLSSegments: true,
                 useBurstHLSFetching: true,
@@ -263,36 +299,59 @@ public struct PowerPolicy: Sendable, Equatable {
         memoryPressure: Bool
     ) -> PowerPolicy {
         let tier: PowerTier
+        let reason: PowerReason
         switch preference {
+        case .fullPower:
+            return forTier(.standard, preference: .fullPower, reason: .normal)
         case .auto:
-            if isLowPowerMode || thermal == .critical {
+            if isLowPowerMode {
                 tier = .extreme
-            } else if thermal == .serious || memoryPressure {
+                reason = .lowPowerMode
+            } else if thermal == .critical {
+                tier = .extreme
+                reason = .thermalCritical
+            } else if thermal == .serious {
                 tier = .lowPower
+                reason = .thermalSerious
+            } else if memoryPressure {
+                tier = .lowPower
+                reason = .memoryPressure
             } else if thermal == .fair {
                 tier = .balanced
+                reason = .thermalFair
             } else {
                 tier = .standard
+                reason = .normal
             }
         case .standard:
             if thermal == .critical {
                 tier = .extreme
+                reason = .thermalCritical
             } else if memoryPressure {
                 tier = .lowPower
+                reason = .memoryPressure
             } else if thermal == .serious {
                 tier = .balanced
+                reason = .thermalSerious
             } else {
                 tier = .standard
+                reason = .normal
             }
         case .lowPower:
-            if isLowPowerMode || thermal == .critical {
+            if isLowPowerMode {
                 tier = .extreme
+                reason = .lowPowerMode
+            } else if thermal == .critical {
+                tier = .extreme
+                reason = .thermalCritical
             } else {
                 tier = .lowPower
+                reason = .userPreference
             }
         case .extreme:
             tier = .extreme
+            reason = .userPreference
         }
-        return forTier(tier, preference: preference)
+        return forTier(tier, preference: preference, reason: reason)
     }
 }

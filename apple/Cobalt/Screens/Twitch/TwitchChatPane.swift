@@ -8,6 +8,12 @@ import UIKit
 // the owner scrolls up, then "paused · N new"), and the full-width composer dock with multi-line input, 500-char limit
 // indicator, emote completion, replies, and redesigned emote picker.
 
+/// One-shot token delivered from `TwitchEmoteInspectorSheet` to `TwitchChatComposerDock` to insert an emote into the draft.
+struct TwitchEmoteInsertToken: Equatable {
+    let id = UUID()
+    let emote: ChatEmote
+}
+
 struct TwitchChatPane: View {
     let model: AppModel
     /// Seconds lines wait before they show (video-only AirPlay runs the TV behind, 70.5); 0 shows them at once.
@@ -22,7 +28,11 @@ struct TwitchChatPane: View {
     var includesComposer = true
     /// Extra trailing padding on the filter bar so floating top-right system orbs never obscure the last chip.
     var filterTrailingClearance: CGFloat = 0
+    /// Optional emote insertion token forwarded to the embedded composer dock when `includesComposer` is true.
+    var pendingInsert: TwitchEmoteInsertToken? = nil
     let onAddEmote: (ChatEmote) -> Void
+    /// Called when the user taps an emote (or zero-width stack) in chat.
+    var onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)? = nil
 
     @Environment(\.lifecycle) private var lifecycle
 
@@ -37,44 +47,67 @@ struct TwitchChatPane: View {
                 showsLabel: showsLabel,
                 includesComposer: includesComposer,
                 filterTrailingClearance: filterTrailingClearance,
-                onAddEmote: onAddEmote)
+                pendingInsert: pendingInsert,
+                onAddEmote: onAddEmote,
+                onTapEmote: onTapEmote)
         } else {
             let isPaused = store.isChatPaused
-            let hasLines = !(store.chat?.lines.isEmpty ?? true)
             VStack(spacing: 0) {
                 TwitchChatHeader(
-                    status: store.chat?.status ?? .connecting,
-                    room: store.chat?.room ?? TwitchRoomState(),
+                    status: store.chatStatus,
+                    room: store.chatRoom,
                     showsLabel: showsLabel,
                     isPaused: isPaused,
-                    isConservingPower: lifecycle.power.isConserving,
+                    powerPreference: model.settings.powerPreference,
+                    onSelectPowerPreference: { model.settings.powerPreference = $0 },
                     onTogglePause: { store.setChatPaused(!store.isChatPaused) })
-                if delay > 0 && hasLines && !isPaused {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        lines(cutoff: context.date.addingTimeInterval(-delay), isPaused: isPaused)
-                    }
-                } else {
-                    lines(cutoff: delay > 0 ? Date.now.addingTimeInterval(-delay) : nil, isPaused: isPaused)
+                TwitchDelayedChatCutoff(delay: delay, active: !isPaused) { cutoff in
+                    TwitchChatLines(
+                        snapshot: store.chat,
+                        cutoff: cutoff,
+                        canAddEmotes: model.sevenTv.isLinked,
+                        canReply: store.canSend,
+                        isChatPaused: isPaused,
+                        powerTier: lifecycle.power.tier,
+                        onResumeChat: { store.setChatPaused(false) },
+                        onReply: { store.replyTo = $0 },
+                        onAddEmote: onAddEmote,
+                        onTapEmote: onTapEmote)
                 }
                 if includesComposer {
-                    TwitchChatComposerDock(model: model, combined: nil, onAddEmote: onAddEmote)
+                    TwitchChatComposerDock(
+                        model: model,
+                        combined: nil,
+                        pendingInsert: pendingInsert,
+                        onAddEmote: onAddEmote)
                 }
             }
             .background(CobaltColor.bg)
         }
     }
+}
 
-    private func lines(cutoff: Date?, isPaused: Bool) -> some View {
-        TwitchChatLines(
-            snapshot: store.chat,
-            cutoff: cutoff,
-            canAddEmotes: model.sevenTv.isLinked,
-            canReply: store.canSend,
-            isChatPaused: isPaused,
-            powerTier: lifecycle.power.tier,
-            onResumeChat: { store.setChatPaused(false) },
-            onReply: { store.replyTo = $0 },
-            onAddEmote: onAddEmote)
+/// Keeps chat lines under a single structural view identity even while `delay` or `active` toggles,
+/// only running a 1 s clock when AirPlay video-only delay is active.
+private struct TwitchDelayedChatCutoff<Content: View>: View {
+    let delay: TimeInterval
+    let active: Bool
+    @ViewBuilder let content: (Date?) -> Content
+
+    @State private var tickDate: Date = .now
+
+    var body: some View {
+        let cutoff: Date? = delay > 0 ? tickDate.addingTimeInterval(-delay) : nil
+        content(cutoff)
+            .task(id: delay > 0 && active) {
+                guard delay > 0, active else { return }
+                tickDate = .now
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { break }
+                    tickDate = .now
+                }
+            }
     }
 }
 
@@ -83,11 +116,28 @@ private struct TwitchChatHeader: View {
     let room: TwitchRoomState
     var showsLabel = true
     var isPaused = false
-    var isConservingPower = false
+    var powerPreference: PowerPreference = .auto
+    var onSelectPowerPreference: ((PowerPreference) -> Void)? = nil
     var onTogglePause: (() -> Void)? = nil
 
+    @Environment(\.lifecycle) private var lifecycle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var power: PowerPolicy { lifecycle.power }
+    private var emotesPausedByPower: Bool { !power.allowAnimatedEmotes }
+    private var emotesPausedByReduceMotion: Bool { power.allowAnimatedEmotes && reduceMotion }
+    private var isDeviceUnderPressure: Bool {
+        lifecycle.isLowPowerMode || lifecycle.thermal != .nominal || lifecycle.memoryPressure
+    }
+    private var showsOverrideBadge: Bool {
+        powerPreference == .fullPower && isDeviceUnderPressure && !reduceMotion
+    }
+    private var showsPowerPill: Bool {
+        emotesPausedByPower || emotesPausedByReduceMotion || showsOverrideBadge
+    }
+
     var body: some View {
-        if showsLabel || statusText != nil || !modes.isEmpty || isPaused || isConservingPower {
+        if showsLabel || statusText != nil || !modes.isEmpty || isPaused || power.isConserving || showsPowerPill {
             HStack(spacing: 6) {
                 if showsLabel {
                     Text(Copy.Twitch.chat)
@@ -109,7 +159,10 @@ private struct TwitchChatHeader: View {
                         .padding(.vertical, 2)
                         .background(TwitchChatPalette.twitch.opacity(0.12), in: Capsule())
                 }
-                if let onTogglePause, isConservingPower || isPaused {
+                if showsPowerPill {
+                    powerStatusMenu
+                }
+                if let onTogglePause, isPaused || (power.isConserving && !showsPowerPill) {
                     Button(action: onTogglePause) {
                         Label(
                             isPaused ? Copy.TwitchDualChat.resumeChat : Copy.TwitchDualChat.pauseChat,
@@ -131,6 +184,98 @@ private struct TwitchChatHeader: View {
             .padding(.horizontal, 12)
             .frame(height: 34)
         }
+    }
+
+    private var powerPillIcon: String {
+        if emotesPausedByReduceMotion { return Symbol.Twitch.powerReduceMotion }
+        if showsOverrideBadge { return Symbol.Twitch.powerOverride }
+        switch power.reason {
+        case .thermalFair, .thermalSerious, .thermalCritical: return Symbol.Twitch.powerThermal
+        case .memoryPressure: return Symbol.Twitch.powerMemory
+        case .lowPowerMode, .userPreference, .normal: return Symbol.Twitch.powerBattery
+        }
+    }
+
+    private var powerPillLabel: String {
+        if emotesPausedByReduceMotion { return Copy.Twitch.emotesPausedReduceMotion }
+        if showsOverrideBadge { return Copy.Twitch.powerOverridePill }
+        return Copy.Twitch.emotesPaused(power.reason)
+    }
+
+    private var powerPillTint: Color {
+        if emotesPausedByReduceMotion { return CobaltColor.caption }
+        if showsOverrideBadge { return TwitchChatPalette.twitch }
+        return Color.orange
+    }
+
+    private var powerStatusMenu: some View {
+        Menu {
+            if emotesPausedByReduceMotion {
+                Text(Copy.Twitch.reduceMotionReason)
+            } else if emotesPausedByPower {
+                Text(Copy.Twitch.powerPausedReason(power.reason, tier: power.tier))
+                if let onSelectPowerPreference {
+                    Divider()
+                    Button {
+                        onSelectPowerPreference(.fullPower)
+                    } label: {
+                        Label(Copy.Twitch.powerOverrideButton, systemImage: Symbol.Twitch.powerOverride)
+                    }
+                    .accessibilityIdentifier("twitch.chat.powerOverride")
+                }
+            } else if showsOverrideBadge {
+                Text(Copy.Twitch.powerOverrideDetail)
+                if let onSelectPowerPreference {
+                    Divider()
+                    Button {
+                        onSelectPowerPreference(.auto)
+                    } label: {
+                        Label(Copy.Twitch.powerReturnAuto, systemImage: Symbol.Twitch.powerGauge)
+                    }
+                }
+            }
+
+            if let onSelectPowerPreference {
+                Divider()
+                Menu(Copy.Twitch.powerModeMenu) {
+                    ForEach(PowerPreference.allCases, id: \.self) { pref in
+                        Button {
+                            onSelectPowerPreference(pref)
+                        } label: {
+                            if pref == powerPreference {
+                                Label(Copy.Power.option(pref), systemImage: "checkmark")
+                            } else {
+                                Text(Copy.Power.option(pref))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let onTogglePause, !isPaused {
+                Divider()
+                Button(action: onTogglePause) {
+                    Label(Copy.TwitchDualChat.pauseChat, systemImage: "pause.fill")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: powerPillIcon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(powerPillLabel)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(powerPillTint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(powerPillTint.opacity(0.15), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(powerPillTint.opacity(0.35), lineWidth: 0.75)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("twitch.chat.powerStatus")
     }
 
     private var statusText: String? {
@@ -214,17 +359,16 @@ private struct TwitchChatLines: View {
     let onResumeChat: () -> Void
     let onReply: (TwitchChatLine) -> Void
     let onAddEmote: (ChatEmote) -> Void
+    let onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)?
 
     @Environment(\.lifecycle) private var lifecycle
 
     /// Kept at the newest line; false once the owner scrolls up.
     @State private var following = true
     @State private var atBottom = true
-    @State private var isChatScrolling = false
+    @State private var isUserDragging = false
     /// The newest line when the owner scrolled away, to count what came since.
     @State private var pausedAt: String?
-    @State private var scrollToBottomTask: Task<Void, Never>?
-    @State private var lastAutoScrollAt: ContinuousClock.Instant = .now
 
     private static let bottom = "twitch-chat-bottom"
 
@@ -249,9 +393,9 @@ private struct TwitchChatLines: View {
                             paint: snapshot?.paints[line.login],
                             sevenTvBadge: snapshot?.sevenTvBadges[line.login],
                             canAddEmotes: canAddEmotes,
-                            paused: isChatScrolling,
                             onReply: canReply ? onReply : nil,
-                            onAddEmote: onAddEmote)
+                            onAddEmote: onAddEmote,
+                            onTapEmote: onTapEmote)
                         .equatable()
                     }
                     Color.clear.frame(height: 1).id(Self.bottom)
@@ -259,36 +403,52 @@ private struct TwitchChatLines: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
             }
-            .defaultScrollAnchor(.bottom)
+            // Pin short chats to the bottom while keeping sizeChanges/initialOffset anchored at top so
+            // LazyVStack row appends and top trims never fight our explicit non-animated scrollTo.
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
+            .defaultScrollAnchor(.top, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                if following && !isChatPaused {
+                    DispatchQueue.main.async {
+                        scrollToBottomImmediately(proxy: proxy)
+                    }
+                }
+            }
             .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 40
+                g.visibleRect.maxY >= g.contentSize.height - 72
             } action: { _, now in
                 atBottom = now
             }
-            .onScrollPhaseChange { old, new in
-                let scrolling = new == .tracking || new == .interacting || new == .decelerating
-                if isChatScrolling != scrolling {
-                    isChatScrolling = scrolling
+            .onScrollGeometryChange(for: CGSize.self) { g in
+                CGSize(width: g.containerSize.height, height: g.contentSize.height)
+            } action: { _, _ in
+                if following && !isChatPaused && !isUserDragging {
+                    scrollToBottomImmediately(proxy: proxy)
                 }
-                if new == .tracking || new == .interacting {
+            }
+            // Only the owner's own scrolling decides `following`; programmatic scrollTo animations never do.
+            .onScrollPhaseChange { old, new in
+                let dragging = new == .tracking || new == .interacting
+                if isUserDragging != dragging {
+                    isUserDragging = dragging
+                }
+                if dragging {
                     if following { pausedAt = lines.last?.id }
                     following = false
-                    scrollToBottomTask?.cancel()
-                    scrollToBottomTask = nil
-                } else if new == .idle, old != .idle {
+                } else if new == .idle, old == .interacting || old == .decelerating || old == .tracking {
                     following = atBottom
                     if following { pausedAt = nil }
                 }
             }
             .onChange(of: lines.last?.id) {
-                if following && !isChatPaused {
-                    scheduleScrollToBottom(proxy: proxy)
+                if following && !isChatPaused && !isUserDragging {
+                    scrollToBottomImmediately(proxy: proxy)
                 }
             }
             .onDisappear {
-                scrollToBottomTask?.cancel()
-                scrollToBottomTask = nil
+                isUserDragging = false
             }
             .overlay(alignment: .bottom) {
                 if isChatPaused {
@@ -298,13 +458,8 @@ private struct TwitchChatLines: View {
                     Button {
                         following = true
                         pausedAt = nil
-                        scrollToBottomTask?.cancel()
-                        scrollToBottomTask = nil
-                        lastAutoScrollAt = .now
                         if lifecycle.power.isConserving {
-                            var tx = Transaction()
-                            tx.disablesAnimations = true
-                            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                            scrollToBottomImmediately(proxy: proxy)
                         } else {
                             withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
                         }
@@ -327,33 +482,10 @@ private struct TwitchChatLines: View {
         }
     }
 
-    private func scheduleScrollToBottom(proxy: ScrollViewProxy) {
-        let minGapMs = max(60, lifecycle.power.chatPublishGapMs / 2)
-        let minGap = Duration.milliseconds(minGapMs)
-        let elapsed = ContinuousClock.now - lastAutoScrollAt
-        if elapsed >= minGap {
-            scrollToBottomTask?.cancel()
-            scrollToBottomTask = nil
-            lastAutoScrollAt = .now
-            performAutoScroll(proxy: proxy)
-        } else if scrollToBottomTask == nil {
-            let remaining = minGap - elapsed
-            scrollToBottomTask = Task { @MainActor in
-                try? await Task.sleep(for: remaining)
-                scrollToBottomTask = nil
-                guard !Task.isCancelled, following, !isChatPaused else { return }
-                lastAutoScrollAt = .now
-                performAutoScroll(proxy: proxy)
-            }
-        }
-    }
-
-    private func performAutoScroll(proxy: ScrollViewProxy) {
-        if lifecycle.power.isConserving {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
-        } else {
+    private func scrollToBottomImmediately(proxy: ScrollViewProxy) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
             proxy.scrollTo(Self.bottom, anchor: .bottom)
         }
     }
@@ -368,20 +500,20 @@ private struct TwitchCombinedChatContent: View {
     let showsLabel: Bool
     let includesComposer: Bool
     let filterTrailingClearance: CGFloat
+    let pendingInsert: TwitchEmoteInsertToken?
     let onAddEmote: (ChatEmote) -> Void
-
-    @Environment(\.lifecycle) private var lifecycle
+    let onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)?
 
     var body: some View {
         let isPaused = combined.isChatPaused
-        let hasLines = !combined.visibleLines.isEmpty
         VStack(spacing: 0) {
             TwitchChatHeader(
                 status: combined.headerStatus,
                 room: combined.headerRoom,
                 showsLabel: showsLabel,
                 isPaused: isPaused,
-                isConservingPower: lifecycle.power.isConserving,
+                powerPreference: model.settings.powerPreference,
+                onSelectPowerPreference: { model.settings.powerPreference = $0 },
                 onTogglePause: { combined.setChatPaused(!combined.isChatPaused) })
             if combined.isDualChannel {
                 TwitchDualChatFilterBar(
@@ -390,26 +522,23 @@ private struct TwitchCombinedChatContent: View {
                     trailingClearance: filterTrailingClearance,
                     onSelect: { combined.setFilter($0) })
             }
-            if delay > 0 && hasLines && !isPaused {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    linesView(cutoff: context.date.addingTimeInterval(-delay))
-                }
-            } else {
-                linesView(cutoff: delay > 0 ? Date.now.addingTimeInterval(-delay) : nil)
+            TwitchDelayedChatCutoff(delay: delay, active: !isPaused) { cutoff in
+                TwitchCombinedChatLines(
+                    combined: combined,
+                    cutoff: cutoff,
+                    canAddEmotes: model.sevenTv.isLinked,
+                    onAddEmote: onAddEmote,
+                    onTapEmote: onTapEmote)
             }
             if includesComposer {
-                TwitchChatComposerDock(model: model, combined: combined, onAddEmote: onAddEmote)
+                TwitchChatComposerDock(
+                    model: model,
+                    combined: combined,
+                    pendingInsert: pendingInsert,
+                    onAddEmote: onAddEmote)
             }
         }
         .background(CobaltColor.bg)
-    }
-
-    private func linesView(cutoff: Date?) -> some View {
-        TwitchCombinedChatLines(
-            combined: combined,
-            cutoff: cutoff,
-            canAddEmotes: model.sevenTv.isLinked,
-            onAddEmote: onAddEmote)
     }
 }
 
@@ -507,15 +636,14 @@ private struct TwitchCombinedChatLines: View {
     let cutoff: Date?
     let canAddEmotes: Bool
     let onAddEmote: (ChatEmote) -> Void
+    let onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)?
 
     @Environment(\.lifecycle) private var lifecycle
 
     @State private var following = true
     @State private var atBottom = true
-    @State private var isChatScrolling = false
+    @State private var isUserDragging = false
     @State private var pausedAt: String?
-    @State private var scrollToBottomTask: Task<Void, Never>?
-    @State private var lastAutoScrollAt: ContinuousClock.Instant = .now
 
     private static let bottom = "twitch-combined-chat-bottom"
 
@@ -548,9 +676,9 @@ private struct TwitchCombinedChatLines: View {
                             channelAccent: isDual ? combined.accent(for: line.channel) : nil,
                             avoidAccentHues: avoidHues,
                             tapToReply: isDual && canReply,
-                            paused: isChatScrolling,
                             onReply: canReply ? { combined.beginReply(to: $0) } : nil,
-                            onAddEmote: onAddEmote)
+                            onAddEmote: onAddEmote,
+                            onTapEmote: onTapEmote)
                         .equatable()
                     }
                     Color.clear.frame(height: 1).id(Self.bottom)
@@ -558,44 +686,54 @@ private struct TwitchCombinedChatLines: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
             }
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
+            .defaultScrollAnchor(.top, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                if following && !isPaused {
+                    DispatchQueue.main.async {
+                        scrollToBottomImmediately(proxy: proxy)
+                    }
+                }
+            }
             .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 40
+                g.visibleRect.maxY >= g.contentSize.height - 72
             } action: { _, now in
                 atBottom = now
             }
-            .onScrollPhaseChange { old, new in
-                let scrolling = new == .tracking || new == .interacting || new == .decelerating
-                if isChatScrolling != scrolling {
-                    isChatScrolling = scrolling
+            .onScrollGeometryChange(for: CGSize.self) { g in
+                CGSize(width: g.containerSize.height, height: g.contentSize.height)
+            } action: { _, _ in
+                if following && !isPaused && !isUserDragging {
+                    scrollToBottomImmediately(proxy: proxy)
                 }
-                if new == .tracking || new == .interacting {
+            }
+            .onScrollPhaseChange { old, new in
+                let dragging = new == .tracking || new == .interacting
+                if isUserDragging != dragging {
+                    isUserDragging = dragging
+                }
+                if dragging {
                     if following { pausedAt = lines.last?.id }
                     following = false
-                    scrollToBottomTask?.cancel()
-                    scrollToBottomTask = nil
-                } else if new == .idle, old != .idle {
+                } else if new == .idle, old == .interacting || old == .decelerating || old == .tracking {
                     following = atBottom
                     if following { pausedAt = nil }
                 }
             }
             .onChange(of: lines.last?.id) {
-                if following && !isPaused {
-                    scheduleScrollToBottom(proxy: proxy)
+                if following && !isPaused && !isUserDragging {
+                    scrollToBottomImmediately(proxy: proxy)
                 }
             }
             .onChange(of: combined.filter) {
                 following = true
                 pausedAt = nil
-                scrollToBottomTask?.cancel()
-                scrollToBottomTask = nil
-                lastAutoScrollAt = .now
-                performAutoScroll(proxy: proxy)
+                scrollToBottomImmediately(proxy: proxy)
             }
             .onDisappear {
-                scrollToBottomTask?.cancel()
-                scrollToBottomTask = nil
+                isUserDragging = false
             }
             .overlay(alignment: .bottom) {
                 if isPaused {
@@ -607,13 +745,8 @@ private struct TwitchCombinedChatLines: View {
                     Button {
                         following = true
                         pausedAt = nil
-                        scrollToBottomTask?.cancel()
-                        scrollToBottomTask = nil
-                        lastAutoScrollAt = .now
                         if lifecycle.power.isConserving {
-                            var tx = Transaction()
-                            tx.disablesAnimations = true
-                            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                            scrollToBottomImmediately(proxy: proxy)
                         } else {
                             withAnimation(.snappy) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
                         }
@@ -636,33 +769,10 @@ private struct TwitchCombinedChatLines: View {
         }
     }
 
-    private func scheduleScrollToBottom(proxy: ScrollViewProxy) {
-        let minGapMs = max(60, lifecycle.power.chatPublishGapMs / 2)
-        let minGap = Duration.milliseconds(minGapMs)
-        let elapsed = ContinuousClock.now - lastAutoScrollAt
-        if elapsed >= minGap {
-            scrollToBottomTask?.cancel()
-            scrollToBottomTask = nil
-            lastAutoScrollAt = .now
-            performAutoScroll(proxy: proxy)
-        } else if scrollToBottomTask == nil {
-            let remaining = minGap - elapsed
-            scrollToBottomTask = Task { @MainActor in
-                try? await Task.sleep(for: remaining)
-                scrollToBottomTask = nil
-                guard !Task.isCancelled, following, !combined.isChatPaused else { return }
-                lastAutoScrollAt = .now
-                performAutoScroll(proxy: proxy)
-            }
-        }
-    }
-
-    private func performAutoScroll(proxy: ScrollViewProxy) {
-        if lifecycle.power.isConserving {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
-        } else {
+    private func scrollToBottomImmediately(proxy: ScrollViewProxy) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
             proxy.scrollTo(Self.bottom, anchor: .bottom)
         }
     }
@@ -677,6 +787,7 @@ private struct TwitchCombinedChatLines: View {
 struct TwitchChatComposerDock: View {
     let model: AppModel
     var combined: TwitchCombinedChatModel? = nil
+    var pendingInsert: TwitchEmoteInsertToken? = nil
     let onAddEmote: (ChatEmote) -> Void
 
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -912,6 +1023,11 @@ struct TwitchChatComposerDock: View {
                 picking = false
                 focused = true
             }
+        }
+        .onChange(of: pendingInsert) { _, token in
+            guard let token, canSendToTarget else { return }
+            pick(token.emote)
+            if !picking { focused = true }
         }
     }
 

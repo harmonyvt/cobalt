@@ -771,7 +771,7 @@ extension TwitchStore: LifecycleAware {
             if !activeChannels.isEmpty {
                 syncActiveStreamPresence()
             }
-        case .memoryWarning, .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged:
+        case .memoryWarning, .memoryPressureCleared, .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged:
             setPowerPolicy(snapshot.power)
         case .willTerminate:
             ActiveStreamPresence.clear(defaults: ctx.settings.defaults)

@@ -87,14 +87,19 @@ public enum MediaPipeline {
     }
 
     /// A 7TV emote's first frame at `maxPixel`: the shared cache, else the bytes from `EmoteCache` (memory, disk, else one
-    /// fetch) decoded and downsampled. Runs off the caller's actor; nil when the picture cannot be had.
+    /// fetch) decoded and downsampled under a bounded concurrency gate so scroll-up bursts cannot saturate Swift's
+    /// cooperative thread pool. Runs off the caller's actor; nil when the picture cannot be had or the task is cancelled.
     public static func emoteStill(_ url: URL, maxPixel: Int, emotes: EmoteCache = .shared) async -> ImageBox? {
         let key = key("e", url, maxPixel: maxPixel)
         if let hit = memory.image(forKey: key) { return hit }
-        guard let data = await emotes.data(for: url), !Task.isCancelled,
-              let box = still(data: data, maxPixel: maxPixel)
-        else { return nil }
-        memory.store(box, forKey: key)
+        guard !Task.isCancelled, let data = await emotes.data(for: url), !Task.isCancelled else { return nil }
+        if let hit = memory.image(forKey: key) { return hit }
+        guard let box = await EmoteStillDecodeGate.shared.withPermit({
+            if let hit = memory.image(forKey: key) { return hit }
+            guard let decoded = still(data: data, maxPixel: maxPixel) else { return nil }
+            memory.store(decoded, forKey: key)
+            return decoded
+        }) else { return nil }
         return box
     }
 
@@ -126,6 +131,82 @@ public enum MediaPipeline {
     static func fitted(width: Int, height: Int, maxPixel: Int) -> (Int, Int) {
         let scale = min(1, Double(max(maxPixel, 1)) / Double(max(width, height, 1)))
         return (max(1, Int((Double(width) * scale).rounded())), max(1, Int((Double(height) * scale).rounded())))
+    }
+}
+
+/// Limits concurrent off-main emote still decodes so fast scroll-up bursts through uncached chat history cannot
+/// saturate Swift's cooperative thread pool and starve live HLS demuxing.
+private actor EmoteStillDecodeGate {
+    static let shared = EmoteStillDecodeGate(maxConcurrent: 3)
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private let maxConcurrent: Int
+    private var inFlight = 0
+    private var waiters: [Waiter] = []
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func withPermit<T: Sendable>(_ work: @escaping @Sendable () -> T?) async -> T? {
+        guard !Task.isCancelled else { return nil }
+        guard await acquire() else { return nil }
+        defer { release() }
+        guard !Task.isCancelled else { return nil }
+        let decodeTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return nil as T? }
+            return work()
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+    }
+
+    private func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if inFlight < maxConcurrent {
+            inFlight += 1
+            return true
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if inFlight < maxConcurrent {
+                    inFlight += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append(Waiter(id: id, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    private func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        inFlight = max(0, inFlight - 1)
     }
 }
 

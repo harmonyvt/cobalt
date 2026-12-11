@@ -36,6 +36,7 @@ public enum LifecycleEvent: Sendable, Equatable {
     case didEnterBackground
     case willTerminate
     case memoryWarning
+    case memoryPressureCleared
     case thermalChanged(ProcessInfo.ThermalState)
     case lowPowerModeChanged(Bool)
     case powerPreferenceChanged(PowerPreference)
@@ -150,6 +151,8 @@ public enum LifecycleRules {
         case .memoryWarning:
             next.memoryPressure = true
             purge = .memoryWarning
+        case .memoryPressureCleared:
+            next.memoryPressure = false
         case .thermalChanged(let state):
             next.thermal = state
         case .lowPowerModeChanged(let enabled):
@@ -197,6 +200,7 @@ public final class AppLifecycle {
     private var purgeables: [PurgeEntry] = []
     private var observers: [any NSObjectProtocol] = []
     private var continuations: [UUID: AsyncStream<LifecycleSnapshot>.Continuation] = [:]
+    private var memoryPressureClearTask: Task<Void, Never>?
     private var seq = 0
     private(set) var started = false
 
@@ -285,6 +289,23 @@ public final class AppLifecycle {
 
     /// Delivers one event: snapshot first, then subscribers in order, then purges. Public for the app delegate and tests.
     public func feed(_ event: LifecycleEvent) {
+        switch event {
+        case .memoryWarning:
+            memoryPressureClearTask?.cancel()
+            memoryPressureClearTask = nil
+            if !RunningTests.now {
+                memoryPressureClearTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(45))
+                    guard !Task.isCancelled else { return }
+                    self?.feed(.memoryPressureCleared)
+                }
+            }
+        case .becameActive, .memoryPressureCleared, .didEnterBackground:
+            memoryPressureClearTask?.cancel()
+            memoryPressureClearTask = nil
+        default:
+            break
+        }
         let outcome = LifecycleRules.apply(event, to: snapshot)
         guard outcome.deliver else { return }
         snapshot = outcome.snapshot

@@ -2931,8 +2931,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         applyExtremeSingleDecoderGate()
 
         let tier = powerPolicy.tier
-        let thermalActive = lastThermalShouldThrottle || (tier >= .balanced && AppLifecycle.shared.snapshot.thermal != .nominal)
-        let conserve = tier != .standard || thermalActive
+        let isOverride = powerPolicy.preference == .fullPower
+        let thermalActive = !isOverride && (lastThermalShouldThrottle || (tier >= .balanced && AppLifecycle.shared.snapshot.thermal != .nominal))
+        let conserve = !isOverride && (tier != .standard || thermalActive)
         let hasFocusInsetCompanionCap = (count == 2 && dualStageMode == .focusInset)
         let needsBudget = conserve || count >= 3 || hasFocusInsetCompanionCap
         let spotlight: TwitchStreamSlot = count >= 3
@@ -2998,8 +2999,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
         let performRestore: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
+            let isOverride = self.powerPolicy.preference == .fullPower
             let stillUncapped = self.powerPolicy.tier == .standard
-                && !self.lastThermalShouldThrottle
+                && (isOverride || !self.lastThermalShouldThrottle)
                 && (self.activeChannels.count <= 1 || (self.activeChannels.count == 2 && self.dualStageMode == .split5050))
             guard stillUncapped else { return }
             let saved = self.preBudgetVariantIDs
@@ -4040,7 +4042,13 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             ])
         }
         if powerChanged || lpmChanged || thermalChanged {
-            applyQualityBudget()
+            let allowImmediateRestore: Bool
+            if case .powerPreferenceChanged(.fullPower) = event {
+                allowImmediateRestore = true
+            } else {
+                allowImmediateRestore = false
+            }
+            applyQualityBudget(allowImmediateRestore: allowImmediateRestore)
             if isMinimizedBarMode {
                 applyMinimizedBarSlotGating()
             }

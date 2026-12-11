@@ -31,13 +31,20 @@ private actor SharedEmoteScheduler {
     private var activeKeys: Set<EmoteAnimationKey> = []
     private var loadTasks: [EmoteAnimationKey: Task<Void, Never>] = [:]
     private var tickTask: Task<Void, Never>?
+    private var tickGeneration: UInt64 = 0
+    private var lastSeqByKey: [EmoteAnimationKey: UInt64] = [:]
+    private var lastStopAllSeq: UInt64 = 0
 
     func activate(
+        seq: UInt64,
         key: EmoteAnimationKey,
         memoryData: Data?,
         emotes: EmoteCache,
         onBatch: @escaping @MainActor @Sendable ([(EmoteAnimationKey, ImageBox)]) -> Void
     ) {
+        if seq < lastStopAllSeq { return }
+        if let last = lastSeqByKey[key], seq < last { return }
+        lastSeqByKey[key] = seq
         activeKeys.insert(key)
         if decoders[key] != nil {
             ensureTickLoop(onBatch: onBatch)
@@ -54,45 +61,63 @@ private actor SharedEmoteScheduler {
         loadTasks[key] = Task(priority: .userInitiated) { [weak self] in
             let data = await emotes.data(for: key.url)
             guard !Task.isCancelled, let self else { return }
-            await self.finishLoad(key: key, data: data, onBatch: onBatch)
+            await self.finishLoad(seq: seq, key: key, data: data, onBatch: onBatch)
         }
     }
 
     private func finishLoad(
+        seq: UInt64,
         key: EmoteAnimationKey,
         data: Data?,
         onBatch: @escaping @MainActor @Sendable ([(EmoteAnimationKey, ImageBox)]) -> Void
     ) {
         loadTasks[key] = nil
+        if seq < lastStopAllSeq { return }
+        if let last = lastSeqByKey[key], seq < last { return }
         guard activeKeys.contains(key), let data, !data.isEmpty else { return }
         guard let decoder = EmoteAnimationDecoder(data: data, maxPixel: key.maxPixel) else { return }
         decoders[key] = decoder
         ensureTickLoop(onBatch: onBatch)
     }
 
-    func deactivate(key: EmoteAnimationKey) {
+    func deactivate(seq: UInt64, key: EmoteAnimationKey) {
+        if let last = lastSeqByKey[key], seq < last { return }
+        lastSeqByKey[key] = seq
         activeKeys.remove(key)
         loadTasks.removeValue(forKey: key)?.cancel()
         decoders.removeValue(forKey: key)
         if decoders.isEmpty {
+            tickGeneration &+= 1
             tickTask?.cancel()
             tickTask = nil
         }
     }
 
-    func stopAll() {
-        activeKeys.removeAll()
-        for task in loadTasks.values { task.cancel() }
-        loadTasks.removeAll()
-        decoders.removeAll()
-        tickTask?.cancel()
-        tickTask = nil
+    func stopAll(seq: UInt64) {
+        if seq < lastStopAllSeq { return }
+        lastStopAllSeq = seq
+        for key in Array(activeKeys) where (lastSeqByKey[key] ?? 0) <= seq {
+            activeKeys.remove(key)
+        }
+        for key in Array(loadTasks.keys) where (lastSeqByKey[key] ?? 0) <= seq {
+            loadTasks.removeValue(forKey: key)?.cancel()
+        }
+        for key in Array(decoders.keys) where (lastSeqByKey[key] ?? 0) <= seq {
+            decoders.removeValue(forKey: key)
+        }
+        lastSeqByKey = lastSeqByKey.filter { $0.value > seq }
+        if decoders.isEmpty {
+            tickGeneration &+= 1
+            tickTask?.cancel()
+            tickTask = nil
+        }
     }
 
     func refreshPolicy(onBatch: @escaping @MainActor @Sendable ([(EmoteAnimationKey, ImageBox)]) -> Void) {
         let policy = AppLifecycle.currentPowerPolicy()
         let fps = policy.allowAnimatedEmotes ? policy.emoteMaxFPS : 0
         if fps <= 0 {
+            tickGeneration &+= 1
             tickTask?.cancel()
             tickTask = nil
         } else if !decoders.isEmpty {
@@ -106,16 +131,19 @@ private actor SharedEmoteScheduler {
         guard tickTask == nil, !decoders.isEmpty else { return }
         let policy = AppLifecycle.currentPowerPolicy()
         guard policy.allowAnimatedEmotes, policy.emoteMaxFPS > 0 else { return }
+        tickGeneration &+= 1
+        let myGen = tickGeneration
         tickTask = Task.detached(priority: .medium) { [weak self] in
-            await self?.runTickLoop(onBatch: onBatch)
+            await self?.runTickLoop(gen: myGen, onBatch: onBatch)
         }
     }
 
     private func runTickLoop(
+        gen myGen: UInt64,
         onBatch: @escaping @MainActor @Sendable ([(EmoteAnimationKey, ImageBox)]) -> Void
     ) async {
         var lastTick = ContinuousClock.now
-        while !Task.isCancelled && !decoders.isEmpty {
+        while !Task.isCancelled && tickGeneration == myGen && !decoders.isEmpty {
             let policy = AppLifecycle.currentPowerPolicy()
             let fps = policy.allowAnimatedEmotes ? policy.emoteMaxFPS : 0
             guard fps > 0 else { break }
@@ -158,7 +186,9 @@ private actor SharedEmoteScheduler {
                 await Task.yield()
             }
         }
-        tickTask = nil
+        if tickGeneration == myGen {
+            tickTask = nil
+        }
     }
 }
 
@@ -202,6 +232,12 @@ public final class SharedEmoteAnimation {
         hub?.activatePlayback(for: key)
     }
 
+    func ensurePlayingIfGranted() {
+        if ticket.granted, !isPlaying, refCount > 0 {
+            startPlayback()
+        }
+    }
+
     func applyFrame(_ frame: ImageBox) {
         guard isPlaying, ticket.granted else { return }
         image = frame
@@ -236,6 +272,11 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
     private let emotes: EmoteCache
     private let scheduler = SharedEmoteScheduler()
     private var entries: [EmoteAnimationKey: SharedEmoteAnimation] = [:]
+    private var recentFrames: [EmoteAnimationKey: ImageBox] = [:]
+    private var recentFrameOrder: [EmoteAnimationKey] = []
+    private var commandSeq: UInt64 = 0
+
+    private static let maxRecentFrames = 64
 
     public init(budget: MotionBudget, emotes: EmoteCache = .shared) {
         self.budget = budget
@@ -244,6 +285,29 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
 
     /// Number of unique quantized `(url, maxPixel)` animated emotes currently leased (tests and diagnostics).
     public var activeEntryCount: Int { entries.count }
+
+    /// Returns the currently displayed or most recently decoded frame for `(url, maxPixel)` (quantized),
+    /// avoiding blank flashes when an emote leaves and re-enters the viewport.
+    public func cachedFrame(url: URL, maxPixel: Int) -> ImageBox? {
+        let key = EmoteAnimationKey(url: url, maxPixel: maxPixel)
+        return entries[key]?.image ?? recentFrames[key]
+    }
+
+    private func nextCommandSeq() -> UInt64 {
+        commandSeq &+= 1
+        return commandSeq
+    }
+
+    private func storeRecentFrame(_ frame: ImageBox, for key: EmoteAnimationKey) {
+        if recentFrames[key] == nil {
+            recentFrameOrder.append(key)
+            if recentFrameOrder.count > Self.maxRecentFrames {
+                let evicted = recentFrameOrder.removeFirst()
+                recentFrames.removeValue(forKey: evicted)
+            }
+        }
+        recentFrames[key] = frame
+    }
 
     /// Retains a shared animation for `key`, requesting a `MotionBudget` slot on the first viewer.
     public func retain(_ key: EmoteAnimationKey) -> SharedEmoteAnimation {
@@ -270,6 +334,7 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
     }
 
     fileprivate func activatePlayback(for key: EmoteAnimationKey) {
+        let seq = nextCommandSeq()
         let memoryData = emotes.memoryData(for: key.url)
         let emotesCache = self.emotes
         let scheduler = self.scheduler
@@ -277,30 +342,49 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
             self?.applyFrameBatch(batch)
         }
         Task {
-            await scheduler.activate(key: key, memoryData: memoryData, emotes: emotesCache, onBatch: onBatch)
+            await scheduler.activate(seq: seq, key: key, memoryData: memoryData, emotes: emotesCache, onBatch: onBatch)
         }
     }
 
     fileprivate func deactivatePlayback(for key: EmoteAnimationKey) {
+        let seq = nextCommandSeq()
         let scheduler = self.scheduler
         Task {
-            await scheduler.deactivate(key: key)
+            await scheduler.deactivate(seq: seq, key: key)
         }
     }
 
     private func applyFrameBatch(_ batch: [(EmoteAnimationKey, ImageBox)]) {
         for (key, frame) in batch {
+            let isFirstFrame = entries[key].map { !$0.hasFrame } ?? (recentFrames[key] == nil)
             entries[key]?.applyFrame(frame)
+            storeRecentFrame(frame, for: key)
+            if isFirstFrame {
+                let stillKey = MediaPipeline.key("e", key.url, maxPixel: key.maxPixel)
+                if MediaPipeline.memory.image(forKey: stillKey) == nil {
+                    MediaPipeline.memory.store(frame, forKey: stillKey)
+                }
+            }
         }
     }
 
     public func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
         switch event {
         case .didEnterBackground, .hidden:
+            for entry in entries.values {
+                entry.stopPlayback()
+            }
+            let seq = nextCommandSeq()
             let scheduler = self.scheduler
-            Task { await scheduler.stopAll() }
+            Task { await scheduler.stopAll(seq: seq) }
         case .becameActive, .willEnterForeground, .unhidden,
-             .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged, .memoryWarning:
+             .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged,
+             .memoryWarning, .memoryPressureCleared:
+            if snapshot.phase != .background && snapshot.power.allowAnimatedEmotes {
+                for entry in entries.values {
+                    entry.ensurePlayingIfGranted()
+                }
+            }
             let scheduler = self.scheduler
             let onBatch: @MainActor @Sendable ([(EmoteAnimationKey, ImageBox)]) -> Void = { [weak self] batch in
                 self?.applyFrameBatch(batch)
@@ -312,13 +396,16 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
     }
 
     public func purge(_ level: PurgeLevel) {
+        recentFrames.removeAll(keepingCapacity: false)
+        recentFrameOrder.removeAll(keepingCapacity: false)
         switch level {
         case .background:
             for entry in entries.values {
                 entry.stopPlayback()
             }
+            let seq = nextCommandSeq()
             let scheduler = self.scheduler
-            Task { await scheduler.stopAll() }
+            Task { await scheduler.stopAll(seq: seq) }
         case .memoryWarning:
             for entry in entries.values where !entry.ticket.granted || entry.refCount <= 0 {
                 entry.stopPlayback()

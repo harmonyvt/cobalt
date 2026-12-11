@@ -28,6 +28,7 @@ struct TwitchChatRow: View, Equatable {
 
     var onReply: ((TwitchChatLine) -> Void)?
     var onAddEmote: ((ChatEmote) -> Void)?
+    var onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)?
 
     nonisolated static func == (a: TwitchChatRow, b: TwitchChatRow) -> Bool {
         a.line == b.line
@@ -38,6 +39,7 @@ struct TwitchChatRow: View, Equatable {
             && a.avoidAccentHues == b.avoidAccentHues
             && a.tapToReply == b.tapToReply
             && a.paused == b.paused
+            && (a.onTapEmote != nil) == (b.onTapEmote != nil)
     }
 
     @Environment(\.colorScheme) private var scheme
@@ -210,7 +212,7 @@ struct TwitchChatRow: View, Equatable {
             case .stack(let e, let more): all = [e] + more
             default: all = []
             }
-            for e in all where e.source != .twitch && seen.insert(e.id).inserted { out.append(e) }
+            for e in all where e.asHit != nil && seen.insert(e.id).inserted { out.append(e) }
         }
         return Array(out.prefix(4))
     }
@@ -272,11 +274,11 @@ struct TwitchChatRow: View, Equatable {
 
     private var coalescedPieces: [CoalescedPiece] {
         var out: [CoalescedPiece] = []
-        out.reserveCapacity(max(1, line.renderPieces.count / 3))
+        out.reserveCapacity(max(1, line.renderPieces.count / 2))
         var run = ""
         var wordsInRun = 0
-        let maxRunChars = 28
-        let maxWordsPerRun = 5
+        let maxRunChars = 16
+        let maxWordsPerRun = 3
 
         func flushRun() {
             if !run.isEmpty {
@@ -316,6 +318,17 @@ struct TwitchChatRow: View, Equatable {
         return out
     }
 
+    private func pieceIdentity(_ piece: CoalescedPiece, offset: Int) -> String {
+        switch piece {
+        case .textRun: return "t-\(offset)"
+        case .mention(let m): return "m-\(offset)-\(m)"
+        case .link(let u): return "l-\(offset)-\(u.absoluteString)"
+        case .emote(let base, let over):
+            if over.isEmpty { return "e-\(offset)-\(base.id)" }
+            return "e-\(offset)-\(base.id)-\(over.map(\.id).joined(separator: "+"))"
+        }
+    }
+
     @ViewBuilder private var message: some View {
         if isPlainTextOnly {
             plainTextMessage
@@ -328,13 +341,14 @@ struct TwitchChatRow: View, Equatable {
                 if line.mentionsMe {
                     mentionMicroBadge
                 }
-                ForEach(Array(line.badges.enumerated()), id: \.offset) { _, badge in
+                ForEach(Array(line.badges.enumerated()), id: \.element.id) { _, badge in
                     badgeView(badge)
                 }
                 if let sevenTvBadge { badgeView(sevenTvBadge) }
                 nameWithOptionalColonView
-                ForEach(Array(pieces.enumerated()), id: \.offset) { _, piece in
+                ForEach(Array(pieces.enumerated()), id: \.offset) { offset, piece in
                     pieceView(piece)
+                        .id(pieceIdentity(piece, offset: offset))
                 }
             }
         }
@@ -357,6 +371,7 @@ struct TwitchChatRow: View, Equatable {
                 .foregroundStyle(plainNameColor)
                 .strikethrough(line.deleted)
             return Text("\(namePart)\(bodyPart)")
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             let colonPart = Text(body.isEmpty ? ":" : ": ")
@@ -367,6 +382,7 @@ struct TwitchChatRow: View, Equatable {
                 .foregroundStyle(CobaltColor.text)
                 .strikethrough(line.deleted)
             return Text("\(namePart)\(colonPart)\(bodyPart)")
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -455,7 +471,17 @@ struct TwitchChatRow: View, Equatable {
                 .foregroundStyle(CobaltColor.linkBlue)
                 .lineLimit(1)
         case .emote(let base, let over):
-            TwitchEmoteView(emote: base, over: over, paused: paused)
+            if let onTapEmote {
+                Button {
+                    onTapEmote(base, over)
+                } label: {
+                    TwitchEmoteView(emote: base, over: over, paused: paused)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                TwitchEmoteView(emote: base, over: over, paused: paused)
+            }
         }
     }
 }
@@ -582,8 +608,10 @@ struct TwitchFlow: Layout {
             row.items.append(Item(index: i, size: size))
         }
         if !row.items.isEmpty { rows.append(row) }
-        cache.lastWidth = width
-        cache.lastRows = rows
+        if width.isFinite {
+            cache.lastWidth = width
+            cache.lastRows = rows
+        }
         return rows
     }
 }

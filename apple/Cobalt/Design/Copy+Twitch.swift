@@ -1,3 +1,4 @@
+import CobaltKit
 import Foundation
 
 /// Copy for the twitch tab (APP-API-CONTRACT 70; all new, lowercase): the channel list, the player, the chat and the composer.
@@ -309,5 +310,54 @@ extension Copy {
         static func offlineCacheSummary(bytes: Int64) -> String {
             "\(Copy.Storage.size(bytes)) offline"
         }
+
+        // MARK: emote inspector
+
+        static let emoteInsert = "insert in chat"
+        static let emoteCopyName = "copy name"
+        static let emoteCopied = "copied"
+        static let emoteOpenSevenTv = "open on 7tv"
+        static let emoteAnimated = "animated"
+        static let emoteZeroWidth = "zero-width"
+        static let emoteStackLabel = "stacked emotes"
+        static func emoteSource(_ source: ChatEmote.Source) -> String {
+            switch source {
+            case .twitch: "twitch"
+            case .sevenTv: "7tv channel"
+            case .sevenTvGlobal: "7tv global"
+            case .kick: "kick"
+            case .youtube: "youtube"
+            }
+        }
+
+        // MARK: power & emote pause feedback
+
+        static let emotesPausedReduceMotion = "emotes paused · reduce motion"
+        static func emotesPaused(_ reason: PowerReason) -> String {
+            "emotes paused · \(reason.shortLabel)"
+        }
+        static let powerOverridePill = "full power"
+        static let powerOverrideButton = "override · keep emotes & quality"
+        static let powerReturnAuto = "return to auto power"
+        static let powerModeMenu = "power mode"
+        static let reduceMotionReason = "animated emotes are paused because reduce motion is turned on in system accessibility settings."
+        static func powerPausedReason(_ reason: PowerReason, tier: PowerTier) -> String {
+            let tierName = tier.label.lowercased()
+            switch reason {
+            case .lowPowerMode:
+                return "animated emotes are paused because ios low power mode is on (\(tierName))."
+            case .thermalFair, .thermalSerious:
+                return "animated emotes are paused because your device is warm (\(tierName))."
+            case .thermalCritical:
+                return "animated emotes are paused because your device is hot (\(tierName))."
+            case .memoryPressure:
+                return "animated emotes are paused temporarily due to memory pressure (\(tierName))."
+            case .userPreference:
+                return "animated emotes are paused by your power mode setting (\(tierName))."
+            case .normal:
+                return "animated emotes are paused (\(tierName))."
+            }
+        }
+        static let powerOverrideDetail = "ignoring battery and thermal limits so emotes and stream quality stay uncapped."
     }
 }

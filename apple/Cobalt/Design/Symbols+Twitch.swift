@@ -76,5 +76,12 @@ extension Symbol {
         static let unfavourite = "star.slash"
         static let syncEmotes = "arrow.triangle.2.circlepath"
         static let offlineEmotes = "checkmark.circle.fill"
+        // power status & override
+        static let powerOverride = "bolt.circle.fill"
+        static let powerBattery = "battery.25"
+        static let powerThermal = "thermometer.medium"
+        static let powerMemory = "memorychip"
+        static let powerReduceMotion = "figure.walk.motion"
+        static let powerGauge = "gauge.with.dots.needle.33percent"
     }
 }

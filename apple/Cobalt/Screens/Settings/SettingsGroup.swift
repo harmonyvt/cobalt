@@ -122,9 +122,12 @@ private struct SettingsPowerSection: View {
             } label: {
                 Label(Copy.Power.picker, systemImage: "battery.75percent")
             }
-            if settings.powerPreference == .auto {
+            if settings.powerPreference == .auto || settings.powerPreference == .fullPower || lifecycle.power.tier != .standard {
                 SettingsRows.row(Copy.Power.activeTier, "gauge.with.dots.needle.33percent") {
-                    SettingsRows.value(lifecycle.power.tier.label)
+                    let detail = lifecycle.power.reason == .normal
+                        ? lifecycle.power.tier.label
+                        : "\(lifecycle.power.tier.label) · \(lifecycle.power.reason.shortLabel)"
+                    SettingsRows.value(detail)
                 }
             }
         } header: {

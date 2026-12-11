@@ -36,7 +36,7 @@ struct EmotePicture: View {
         if animated && !reduceMotion && lifecycle.isForeground && lifecycle.power.allowAnimatedEmotes, let url {
             AnimatedEmotePicture(url: url, side: side, maxPixel: maxPixel, fill: fill, paused: paused, fixedFrame: fixedFrame)
         } else {
-            EmoteStill(url: url, maxPixel: maxPixel, fill: fill)
+            EmoteStill(url: url, maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel), fill: fill)
                 .frame(width: (fill || !fixedFrame) ? nil : side, height: (fill || !fixedFrame) ? nil : side)
         }
     }
@@ -59,8 +59,10 @@ private struct AnimatedEmotePicture: View {
         guard let active, active.isGranted, active.hasFrame else { return nil }
         return active.image
     }
+    /// Synchronous lookup against `SharedEmoteAnimationHub` so newly mounted chat rows repeating an
+    /// already-playing emote render its live frame on Frame 1 with zero blank or Frame-0 flicker.
     private var displayFrame: ImageBox? {
-        liveFrame ?? frozenFrame
+        liveFrame ?? frozenFrame ?? SharedEmoteAnimationHub.shared.cachedFrame(url: url, maxPixel: maxPixel)
     }
 
     var body: some View {
@@ -82,7 +84,7 @@ private struct AnimatedEmotePicture: View {
                         .aspectRatio(contentMode: .fit)
                 }
             } else {
-                EmoteStill(url: url, maxPixel: maxPixel, fill: fill)
+                EmoteStill(url: url, maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel), fill: fill)
             }
         }
         .frame(width: (fill || !fixedFrame) ? nil : side, height: (fill || !fixedFrame) ? nil : side)
@@ -165,6 +167,11 @@ private struct EmoteStill: View {
         .task(id: key) {
             guard let key else { still = nil; shown = nil; return }
             if shown == key, still != nil { return }
+            if let cached = MediaPipeline.cachedEmoteStill(key.url, maxPixel: key.maxPixel) {
+                still = cached
+                shown = key
+                return
+            }
             let frame = await MediaPipeline.emoteStill(key.url, maxPixel: key.maxPixel)
             guard !Task.isCancelled else { return }
             still = frame

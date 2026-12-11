@@ -1,11 +1,13 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Synchronization
 import Testing
 @testable import CobaltKit
 
-@Suite("power policy")
+@Suite("power policy", .serialized)
 struct PowerPolicyTests {
-    // MARK: - Complete resolution matrix (4 preferences × 4 thermal states × 2 LPM × 2 memoryPressure = 64 cells)
+    // MARK: - Complete resolution matrix (5 preferences × 4 thermal states × 2 LPM × 2 memoryPressure = 80 cells)
 
     @Test func resolveCoversEntirePreferenceThermalLpmMemoryMatrix() {
         let thermals: [ProcessInfo.ThermalState] = [.nominal, .fair, .serious, .critical]
@@ -22,49 +24,108 @@ struct PowerPolicyTests {
                             memoryPressure: mem
                         )
                         let expected: PowerTier
+                        let expectedReason: PowerReason
                         switch pref {
+                        case .fullPower:
+                            expected = .standard
+                            expectedReason = .normal
                         case .auto:
-                            if lpm || thermal == .critical {
+                            if lpm {
                                 expected = .extreme
-                            } else if thermal == .serious || mem {
+                                expectedReason = .lowPowerMode
+                            } else if thermal == .critical {
+                                expected = .extreme
+                                expectedReason = .thermalCritical
+                            } else if thermal == .serious {
                                 expected = .lowPower
+                                expectedReason = .thermalSerious
+                            } else if mem {
+                                expected = .lowPower
+                                expectedReason = .memoryPressure
                             } else if thermal == .fair {
                                 expected = .balanced
+                                expectedReason = .thermalFair
                             } else {
                                 expected = .standard
+                                expectedReason = .normal
                             }
                         case .standard:
                             if thermal == .critical {
                                 expected = .extreme
+                                expectedReason = .thermalCritical
                             } else if mem {
                                 expected = .lowPower
+                                expectedReason = .memoryPressure
                             } else if thermal == .serious {
                                 expected = .balanced
+                                expectedReason = .thermalSerious
                             } else {
                                 expected = .standard
+                                expectedReason = .normal
                             }
                         case .lowPower:
-                            if lpm || thermal == .critical {
+                            if lpm {
                                 expected = .extreme
+                                expectedReason = .lowPowerMode
+                            } else if thermal == .critical {
+                                expected = .extreme
+                                expectedReason = .thermalCritical
                             } else {
                                 expected = .lowPower
+                                expectedReason = .userPreference
                             }
                         case .extreme:
                             expected = .extreme
+                            expectedReason = .userPreference
                         }
 
                         #expect(
                             policy.tier == expected,
                             "Expected \(expected) for pref=\(pref), thermal=\(thermal.rawValue), lpm=\(lpm), mem=\(mem); got \(policy.tier)"
                         )
+                        #expect(
+                            policy.reason == expectedReason,
+                            "Expected reason \(expectedReason) for pref=\(pref), thermal=\(thermal.rawValue), lpm=\(lpm), mem=\(mem); got \(policy.reason)"
+                        )
                         #expect(policy.preference == pref)
-                        #expect(policy == PowerPolicy.forTier(expected, preference: pref))
+                        #expect(policy == PowerPolicy.forTier(expected, preference: pref, reason: expectedReason))
                         checked += 1
                     }
                 }
             }
         }
-        #expect(checked == 64)
+        #expect(checked == 80)
+    }
+
+    @Test func fullPowerOverrideIgnoresBatteryThermalAndMemoryPressure() {
+        #expect(PowerPreference.fullPower.isOverride)
+        #expect(!PowerPreference.auto.isOverride)
+        #expect(!PowerPreference.standard.isOverride)
+        #expect(!PowerPreference.lowPower.isOverride)
+        #expect(!PowerPreference.extreme.isOverride)
+
+        let policy = PowerPolicy.resolve(
+            preference: .fullPower,
+            thermal: .critical,
+            isLowPowerMode: true,
+            memoryPressure: true
+        )
+        #expect(policy.tier == .standard)
+        #expect(policy.preference == .fullPower)
+        #expect(policy.reason == .normal)
+        #expect(policy.allowAnimatedEmotes)
+        #expect(policy.allowHLSOverlapPrefetch)
+        #expect(!policy.isConserving)
+    }
+
+    @Test func powerReasonShortLabelsMatchContract() {
+        #expect(PowerReason.normal.shortLabel == "normal")
+        #expect(PowerReason.userPreference.shortLabel == "power mode")
+        #expect(PowerReason.lowPowerMode.shortLabel == "iOS low power")
+        #expect(PowerReason.thermalFair.shortLabel == "warm")
+        #expect(PowerReason.thermalSerious.shortLabel == "warm")
+        #expect(PowerReason.thermalCritical.shortLabel == "hot")
+        #expect(PowerReason.memoryPressure.shortLabel == "low memory")
     }
 
     @Test func iOSLowPowerModeMapsDirectlyToExtremeUnderAuto() {
@@ -100,6 +161,7 @@ struct PowerPolicyTests {
         #expect(PowerTier.extreme.label == "Extreme Low Power")
         #expect(PowerPreference.auto.label == "Auto (Follow iOS)")
         #expect(PowerPreference.standard.label == "Standard")
+        #expect(PowerPreference.fullPower.label == "Full Power (Ignore Battery)")
         #expect(PowerPreference.lowPower.label == "Low Power")
         #expect(PowerPreference.extreme.label == "Extreme Low Power")
 
@@ -148,6 +210,7 @@ struct PowerPolicyTests {
 
         // Exact tier table verification
         let std = tiers[0], bal = tiers[1], low = tiers[2], ext = tiers[3]
+        #expect(std.allowHLSOverlapPrefetch && bal.allowHLSOverlapPrefetch && !low.allowHLSOverlapPrefetch && !ext.allowHLSOverlapPrefetch)
         #expect(std.hlsPlaylistPollMs == 650 && bal.hlsPlaylistPollMs == 950 && low.hlsPlaylistPollMs == 1500 && ext.hlsPlaylistPollMs == 2500)
         #expect(std.hlsStatsIntervalMs == 1000 && bal.hlsStatsIntervalMs == 1500 && low.hlsStatsIntervalMs == 2000 && ext.hlsStatsIntervalMs == 3000)
         #expect(std.hlsDelayQuantumSeconds == 0.5 && bal.hlsDelayQuantumSeconds == 0.5 && low.hlsDelayQuantumSeconds == 1.0 && ext.hlsDelayQuantumSeconds == 1.0)
@@ -249,5 +312,92 @@ struct PowerPolicyTests {
         let lowSlice = try #require(lpmEvents.first { $0.name == "energy_slice" })
         #expect(lowSlice.values["power_tier"] == .string("low_power"))
         #expect(lowSlice.values["power_pref"] == .string("lowPower"))
+    }
+
+    // MARK: - Memory pressure auto-clear & SharedEmoteAnimationHub recent-frame cache
+
+    @Test func lifecycleMemoryPressureClearedRestoresStandardTier() {
+        let initial = LifecycleSnapshot(phase: .active, memoryPressure: false, thermal: .nominal, isLowPowerMode: false, powerPreference: .auto)
+        #expect(initial.power.tier == .standard)
+
+        let warned = LifecycleRules.apply(.memoryWarning, to: initial)
+        #expect(warned.deliver)
+        #expect(warned.purge == .memoryWarning)
+        #expect(warned.snapshot.memoryPressure)
+        #expect(warned.snapshot.power.tier == .lowPower)
+        #expect(warned.snapshot.power.reason == .memoryPressure)
+
+        let cleared = LifecycleRules.apply(.memoryPressureCleared, to: warned.snapshot)
+        #expect(cleared.deliver)
+        #expect(cleared.purge == nil)
+        #expect(!cleared.snapshot.memoryPressure)
+        #expect(cleared.snapshot.power.tier == .standard)
+        #expect(cleared.snapshot.power.reason == .normal)
+
+        // Repeat clear is suppressed when memoryPressure is already false.
+        let repeatClear = LifecycleRules.apply(.memoryPressureCleared, to: cleared.snapshot)
+        #expect(!repeatClear.deliver)
+    }
+
+    @MainActor
+    @Test func sharedEmoteAnimationHubCachesRecentFramesAcrossReleaseAndClearsOnPurge() async throws {
+        let prevPref = AppLifecycle.shared.snapshot.powerPreference
+        AppLifecycle.shared.feed(.powerPreferenceChanged(.fullPower))
+        defer { AppLifecycle.shared.feed(.powerPreferenceChanged(prevPref)) }
+
+        // Build a minimal 2-frame animated GIF off-main.
+        let gifData: Data = try await Task.detached {
+            let out = NSMutableData()
+            let dest = try #require(CGImageDestinationCreateWithData(out, "com.compuserve.gif" as CFString, 2, nil))
+            let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+            let ctx = try #require(CGContext(
+                data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            let img1 = try #require(ctx.makeImage())
+            ctx.setFillColor(CGColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            let img2 = try #require(ctx.makeImage())
+            let props: [CFString: Any] = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.05]]
+            CGImageDestinationAddImage(dest, img1, props as CFDictionary)
+            CGImageDestinationAddImage(dest, img2, props as CFDictionary)
+            #expect(CGImageDestinationFinalize(dest))
+            return out as Data
+        }.value
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = EmoteCache(directory: dir, fetch: { _ in gifData })
+        let budget = MotionBudget(limit: 4, watchPower: false)
+        let hub = SharedEmoteAnimationHub(budget: budget, emotes: cache)
+        let url = URL(string: "https://cdn.7tv.app/emote/hub-cache-\(UUID().uuidString)/2x.gif")!
+        let quantized = EmoteAnimationKey.quantizedPixel(84)
+        defer { MediaPipeline.memory.remove(forKey: MediaPipeline.key("e", url, maxPixel: quantized)) }
+
+        #expect(hub.cachedFrame(url: url, maxPixel: 84) == nil)
+
+        let lease = EmoteAnimationLease(hub: hub)
+        lease.update(url: url, maxPixel: 84, want: true)
+
+        // Wait up to 2 s for the off-main scheduler to emit frame 0.
+        for _ in 0..<80 {
+            if hub.cachedFrame(url: url, maxPixel: 84) != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let liveFrame = try #require(hub.cachedFrame(url: url, maxPixel: 84))
+        #expect(MediaPipeline.cachedEmoteStill(url, maxPixel: quantized) != nil)
+
+        // Releasing the lease removes the active entry, but recentFrames still serves the last frame immediately.
+        lease.release()
+        #expect(hub.activeEntryCount == 0)
+        let cachedAfterRelease = try #require(hub.cachedFrame(url: url, maxPixel: 84))
+        #expect(cachedAfterRelease.image === liveFrame.image)
+
+        // Memory warning purges recentFrames.
+        hub.purge(.memoryWarning)
+        #expect(hub.cachedFrame(url: url, maxPixel: 84) == nil)
     }
 }

@@ -537,6 +537,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
     private var pendingSegmentPDT: Date?
 
     private var onPlayingChange: (@Sendable (Bool, UInt64) -> Void)?
+    private var onBufferingResume: (@Sendable (UInt64) -> Void)?
     private var audioRequestRegistered = false
     private var observers: [NSObjectProtocol] = []
     private var videoFlushObserver: NSObjectProtocol?
@@ -572,10 +573,12 @@ private final class SampleBufferPipeline: @unchecked Sendable {
     }
 
     func setCallbacks(
-        onPlayingChange: @escaping @Sendable (Bool, UInt64) -> Void
+        onPlayingChange: @escaping @Sendable (Bool, UInt64) -> Void,
+        onBufferingResume: (@Sendable (UInt64) -> Void)? = nil
     ) {
         queue.async {
             self.onPlayingChange = onPlayingChange
+            self.onBufferingResume = onBufferingResume
         }
     }
 
@@ -943,6 +946,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         drainVideo()
         drainAudio()
         startClockIfReady()
+        resumeFromBufferingIfReady()
     }
 
     private func recordAnchorIfNeeded(ptsSeconds: Double) {
@@ -1014,6 +1018,16 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         let startTime = CMTime(seconds: start, preferredTimescale: MPEGTSDemuxer.timescale)
         synchronizer.setRate(1.0, time: startTime)
         onPlayingChange?(true, activeGeneration)
+    }
+
+    private func resumeFromBufferingIfReady() {
+        guard clockStarted, isBuffering, !isPaused, !isInterrupted else { return }
+        let resumeTarget = isLowLatency ? 0.35 : 0.85
+        guard currentBufferSecondsOnQueue() >= resumeTarget else { return }
+        isBuffering = false
+        bufferingSince = nil
+        synchronizer.rate = 1.0
+        onBufferingResume?(activeGeneration)
     }
 
     private func currentBufferSecondsOnQueue() -> Double {
@@ -1248,6 +1262,10 @@ public actor TwitchNativeEngine {
             onPlayingChange: { [weak self] playing, gen in
                 guard let self else { return }
                 Task { await self.handlePlayingChange(playing, gen: gen) }
+            },
+            onBufferingResume: { [weak self] gen in
+                guard let self else { return }
+                Task { await self.pollTelemetry(gen: gen) }
             }
         )
         registerAudioObserverIfNeeded()
@@ -2150,8 +2168,13 @@ public actor TwitchNativeEngine {
 
             let preferStandard = powerPolicy.preferStandardHLSSegments
             let burstMode = powerPolicy.useBurstHLSFetching
-            let effectivePrefetch = preferStandard ? [] : playlist.prefetchSegments
-            let all = preferStandard ? playlist.segments : playlist.allSegments
+            let latestCompletedSeq = playlist.segments.last?.sequence
+            let bridgingFromPrefetch = preferStandard
+                && lastConsumedSeq != nil
+                && (latestCompletedSeq == nil || latestCompletedSeq! < lastConsumedSeq!)
+                && !playlist.prefetchSegments.isEmpty
+            let effectivePrefetch = (preferStandard && !bridgingFromPrefetch) ? [] : playlist.prefetchSegments
+            let all = (preferStandard && !bridgingFromPrefetch) ? playlist.segments : playlist.allSegments
             guard !all.isEmpty else {
                 emptyCandidatePolls += 1
                 if emptyCandidatePolls >= emptyPlaylistRefreshPolls, tokenRefreshes < 3 {
@@ -2164,7 +2187,7 @@ public actor TwitchNativeEngine {
                     }
                 }
                 let waitMs = playlistPollWaitMs(
-                    isLowLatency: !preferStandard,
+                    isLowLatency: (!preferStandard || bridgingFromPrefetch) && playlist.isLowLatency,
                     audioOnly: activeVariant.isAudioOnly,
                     emptyPolls: emptyCandidatePolls
                 )
@@ -2228,7 +2251,7 @@ public actor TwitchNativeEngine {
                 } else {
                     // Already caught up to the latest segment; wait a beat and poll again.
                     let waitMs = playlistPollWaitMs(
-                        isLowLatency: !preferStandard && playlist.isLowLatency,
+                        isLowLatency: (!preferStandard || bridgingFromPrefetch) && playlist.isLowLatency,
                         audioOnly: activeVariant.isAudioOnly,
                         emptyPolls: emptyCandidatePolls
                     )
@@ -2465,7 +2488,7 @@ public actor TwitchNativeEngine {
         if bufferSec > lowWaterSec + 0.5 {
             sleepSec = min(maxSleepSec, max(pollFloorSec, bufferSec - lowWaterSec))
         } else {
-            sleepSec = pollFloorSec
+            sleepSec = bufferSec < 2.0 ? min(pollFloorSec, 0.6) : min(pollFloorSec, 1.2)
         }
         let sleepDuration = Duration.milliseconds(Int((sleepSec * 1000).rounded()))
         let sleeper = Task<Void, Never> {

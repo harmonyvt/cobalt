@@ -549,9 +549,19 @@ public actor TwitchStreamResolver {
     value signature } }
     """
 
+    /// Dedicated ephemeral session so HLS playlist polls never contend with chat, 7TV, or Helix on `URLSession.shared`.
+    public static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
     private let fetch: Fetch
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = TwitchStreamResolver.defaultSession) {
         self.fetch = { request in
             MainThreadGuard.assertOffMain()
             let (data, response) = try await session.data(for: request)

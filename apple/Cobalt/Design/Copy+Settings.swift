@@ -35,6 +35,8 @@ extension Copy {
                 "follows ios low power mode and device thermals. ios low power mode activates extreme low power automatically."
             case .standard:
                 "full stream latency, animated emotes, and effects unless device thermals or memory pressure step in."
+            case .fullPower:
+                "overrides battery and thermal throttling: keeps animated emotes, full stream quality, and low latency even in low power mode."
             case .lowPower:
                 "pauses emote animation, relaxes chat and stream polling, and skips background telemetry uploads."
             case .extreme:

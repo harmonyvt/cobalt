@@ -63,6 +63,8 @@ struct TwitchStreamPage: View {
     @State private var showingDrafts = false
     @State private var editingDraftID: String?
     @State private var addingEmoteToSet: SevenTvAddToSetModel?
+    @State private var inspectedEmote: TwitchInspectedEmote?
+    @State private var pendingComposerEmote: TwitchEmoteInsertToken?
     @State private var containerSize: CGSize = .zero
 
     private var store: TwitchStore { model.twitch }
@@ -259,6 +261,21 @@ struct TwitchStreamPage: View {
         }
         .sheet(item: $addingEmoteToSet) { picker in
             SevenTvAddToSetSheet(picker: picker)
+        }
+        .sheet(item: $inspectedEmote) { inspected in
+            TwitchEmoteInspectorSheet(
+                inspected: inspected,
+                canSend: isDualStream ? store.combinedChat.canSendToTarget : store.canSend,
+                canAddToSet: model.sevenTv.isLinked,
+                onInsert: { emote in
+                    pendingComposerEmote = TwitchEmoteInsertToken(emote: emote)
+                },
+                onAddToSet: presentAddEmote
+            )
+            #if os(iOS)
+            .presentationDetents([.height(320), .medium])
+            .presentationDragIndicator(.visible)
+            #endif
         }
         #if os(iOS)
         .fullScreenCover(isPresented: Binding(
@@ -619,6 +636,27 @@ struct TwitchStreamPage: View {
                 Button(Copy.Twitch.openOnPlatform(StreamAddress.platform(for: login).lowercaseName), systemImage: Symbol.Twitch.open) {
                     openChannelOnTwitch(login)
                 }
+            }
+            Divider()
+            Menu {
+                ForEach(PowerPreference.allCases, id: \.self) { pref in
+                    Button {
+                        model.settings.powerPreference = pref
+                    } label: {
+                        if pref == model.settings.powerPreference {
+                            Label(Copy.Power.option(pref), systemImage: "checkmark")
+                        } else {
+                            Text(Copy.Power.option(pref))
+                        }
+                    }
+                }
+            } label: {
+                Label(
+                    "\(Copy.Twitch.powerModeMenu) · \(lifecycle.power.tier.label.lowercased())",
+                    systemImage: model.settings.powerPreference == .fullPower
+                        ? Symbol.Twitch.powerOverride
+                        : Symbol.Twitch.powerGauge
+                )
             }
             Divider()
             Button(Copy.Twitch.stop, systemImage: "stop.fill", role: .destructive) {
@@ -1199,7 +1237,10 @@ struct TwitchStreamPage: View {
             combined: isDualStream ? store.combinedChat : nil,
             includesComposer: false,
             filterTrailingClearance: 0,
-            onAddEmote: presentAddEmote
+            onAddEmote: presentAddEmote,
+            onTapEmote: { base, over in
+                inspectedEmote = TwitchInspectedEmote(base: base, over: over)
+            }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1208,6 +1249,7 @@ struct TwitchStreamPage: View {
         TwitchChatComposerDock(
             model: model,
             combined: isDualStream ? store.combinedChat : nil,
+            pendingInsert: pendingComposerEmote,
             onAddEmote: presentAddEmote
         )
         .frame(maxWidth: .infinity)
@@ -2240,16 +2282,47 @@ struct TwitchChatCard: View {
     }
 
     @State private var addingToSet: SevenTvAddToSetModel?
+    @State private var inspectedEmote: TwitchInspectedEmote?
+    @State private var pendingInsert: TwitchEmoteInsertToken?
 
     var body: some View {
-        TwitchChatPane(model: model, delay: delay, showsLabel: false, combined: combined) { emote in
-            guard let hit = emote.asHit else { return }
-            SevenTvEmoteHits.remember(hit)
-            addingToSet = model.sevenTv.addToSetPicker(emote: hit)
-        }
+        TwitchChatPane(
+            model: model,
+            delay: delay,
+            showsLabel: false,
+            combined: combined,
+            pendingInsert: pendingInsert,
+            onAddEmote: { emote in
+                guard let hit = emote.asHit else { return }
+                SevenTvEmoteHits.remember(hit)
+                addingToSet = model.sevenTv.addToSetPicker(emote: hit)
+            },
+            onTapEmote: { base, over in
+                inspectedEmote = TwitchInspectedEmote(base: base, over: over)
+            }
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $addingToSet) { picker in
             SevenTvAddToSetSheet(picker: picker)
+        }
+        .sheet(item: $inspectedEmote) { inspected in
+            TwitchEmoteInspectorSheet(
+                inspected: inspected,
+                canSend: combined?.canSendToTarget ?? model.twitch.canSend,
+                canAddToSet: model.sevenTv.isLinked,
+                onInsert: { emote in
+                    pendingInsert = TwitchEmoteInsertToken(emote: emote)
+                },
+                onAddToSet: { emote in
+                    guard let hit = emote.asHit else { return }
+                    SevenTvEmoteHits.remember(hit)
+                    addingToSet = model.sevenTv.addToSetPicker(emote: hit)
+                }
+            )
+            #if os(iOS)
+            .presentationDetents([.height(320), .medium])
+            .presentationDragIndicator(.visible)
+            #endif
         }
     }
 }
