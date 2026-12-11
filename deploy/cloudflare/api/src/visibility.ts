@@ -193,6 +193,30 @@ export async function sessionItem(
     }
 }
 
+// Batched sessionItem() for studio.recent: resolves newest live original per r2_key in one query.
+export async function sessionItemsByR2Key(
+    db: D1Database,
+    r2Keys: string[],
+): Promise<Map<string, { item_id: string; visibility: "public" | "private" }>> {
+    const out = new Map<string, { item_id: string; visibility: "public" | "private" }>();
+    const uniq = [...new Set(r2Keys.filter(Boolean))];
+    if (uniq.length === 0) return out;
+    try {
+        const { results } = await db
+            .prepare(
+                `SELECT ${ITEM_COLUMNS} FROM media_items WHERE bucket = 'originals' AND r2_key IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL ORDER BY created_at DESC, id DESC`,
+            )
+            .bind(JSON.stringify(uniq))
+            .all<MediaRow>();
+        for (const r of results) {
+            if (!out.has(r.r2_key)) out.set(r.r2_key, { item_id: r.id, visibility: effectiveVisibility(r) });
+        }
+        return out;
+    } catch {
+        return new Map();
+    }
+}
+
 // ---- edge cache purge ---------------------------------------------------------------------------
 
 export const PURGE_TIMEOUT_MS = 3000;

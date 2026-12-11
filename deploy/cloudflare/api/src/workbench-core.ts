@@ -62,7 +62,8 @@ export type WorkbenchDeps = {
 
 export type BoxRun = { code: number; stdout: string; stderr: string; timed_out: boolean; ms: number };
 export type BoxStat = { size: number; head: number[] };
-export type BoxError = { error: string };
+export type BoxErrorCode = "not_found" | "quota" | "unavailable" | "invalid";
+export type BoxError = { error: string; code?: BoxErrorCode };
 export type BoxWrite = { size: number };
 
 // A name box.pull may write in /workspace: one plain file name, no path, no dot files.
@@ -125,7 +126,7 @@ export class WorkbenchCore {
                 l = markAsleep(l, now);
             }
             await this.#save(l);
-            return { error: `the workbench is used up for today (${this.#d.capMinutes} awake minutes); it opens again at midnight UTC` };
+            return { error: `the workbench is used up for today (${this.#d.capMinutes} awake minutes); it opens again at midnight UTC`, code: "quota" };
         }
         if (this.#d.running() && l.owner !== thread) {
             // another thread's box: never hand its files over
@@ -148,8 +149,24 @@ export class WorkbenchCore {
             const err = new Clip();
             await drain(init.stderr, err);
             const code = await init.exitCode;
-            if (code !== 0) return { error: `the workbench did not start (box-init ${code}: ${err.text().trim().slice(0, 300)})` };
+            if (code !== 0) return { error: `the workbench did not start (box-init ${code}: ${err.text().trim().slice(0, 300)})`, code: "unavailable" };
             this.#ready = true;
+        }
+        return null;
+    }
+
+    // Fast-path for read-only ops (stat/read): a sleeping container has an empty disk and another thread's container
+    // holds no files for this thread, so refuse immediately without booting a fresh box or wiping the other thread.
+    async #ensureOwnedRunning(thread: string, path: string): Promise<BoxError | null> {
+        const l = await this.ledger();
+        if (!this.#d.running()) {
+            if (l.awake_since !== null || l.owner !== null) {
+                await this.#save(markAsleep(l, this.#d.now()));
+            }
+            return { error: `no such file: ${path}`, code: "not_found" };
+        }
+        if (l.owner !== thread) {
+            return { error: `no such file: ${path}`, code: "not_found" };
         }
         return null;
     }
@@ -198,7 +215,7 @@ export class WorkbenchCore {
             return { code: timedOut ? 124 : code, stdout: out.text(), stderr: timedOut ? `${err.text()}\n(killed after ${limit / 1000} s)`.trimStart() : err.text(), timed_out: timedOut, ms: this.#d.now() - t0 };
         } catch (e) {
             if (timedOut) return { code: 124, stdout: "", stderr: `(killed after ${limit / 1000} s)`, timed_out: true, ms: this.#d.now() - t0 };
-            return { error: `the command could not start: ${e instanceof Error ? e.message : String(e)}` };
+            return { error: `the command could not start: ${e instanceof Error ? e.message : String(e)}`, code: "unavailable" };
         } finally {
             clearT(timer);
             stopKeep();
@@ -211,7 +228,7 @@ export class WorkbenchCore {
     async write(thread: string, name: string, body: ReadableStream<Uint8Array>): Promise<BoxWrite | BoxError> {
         if (!BOX_NAME_REGEX.test(name) || name.includes("..")) {
             await body.cancel().catch(() => {});
-            return { error: `not a plain file name: ${name}` };
+            return { error: `not a plain file name: ${name}`, code: "invalid" };
         }
         const p = await this.#prepare(thread);
         if (p) {
@@ -226,11 +243,11 @@ export class WorkbenchCore {
             const err = new Clip();
             await Promise.all([drain(proc.stdout, out), drain(proc.stderr, err)]);
             const code = await proc.exitCode;
-            if (code !== 0) return { error: err.text().trim().slice(0, 300) || `could not write ${name}` };
+            if (code !== 0) return { error: err.text().trim().slice(0, 300) || `could not write ${name}`, code: "unavailable" };
             const size = Number(out.text().trim());
-            return Number.isSafeInteger(size) ? { size } : { error: `could not write ${name}` };
+            return Number.isSafeInteger(size) ? { size } : { error: `could not write ${name}`, code: "unavailable" };
         } catch (e) {
-            return { error: `could not write ${name}: ${e instanceof Error ? e.message : String(e)}` };
+            return { error: `could not write ${name}: ${e instanceof Error ? e.message : String(e)}`, code: "unavailable" };
         } finally {
             stopKeep();
             await this.#touch();
@@ -239,6 +256,8 @@ export class WorkbenchCore {
 
     // box.save, step 1: the file's size and first 64 bytes (the Worker types it by them).
     async stat(thread: string, path: string): Promise<BoxStat | BoxError> {
+        const miss = await this.#ensureOwnedRunning(thread, path);
+        if (miss) return miss;
         const p = await this.#prepare(thread);
         if (p) return p;
         const script = 'f="$1"; [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; stat -L -c %s -- "$f" && head -c 64 -- "$f" | od -An -v -tx1';
@@ -248,20 +267,24 @@ export class WorkbenchCore {
         await Promise.all([drain(proc.stdout, out), drain(proc.stderr, err)]);
         const code = await proc.exitCode;
         await this.#touch();
-        if (code !== 0) return { error: err.text().trim().slice(0, 300) || `could not read ${path}` };
+        if (code !== 0) {
+            return { error: err.text().trim().slice(0, 300) || `could not read ${path}`, code: code === 2 ? "not_found" : "unavailable" };
+        }
         const [first, ...rest] = out.text().trim().split("\n");
         const size = Number(first);
-        if (!Number.isSafeInteger(size)) return { error: `could not read ${path}` };
+        if (!Number.isSafeInteger(size)) return { error: `could not read ${path}`, code: "unavailable" };
         const head = rest.join(" ").trim().split(/\s+/).filter(Boolean).map((h) => parseInt(h, 16));
         return { size, head };
     }
 
     // box.save, step 2: the file's bytes as a stream (the Worker gives it a known length and stores it like an upload).
     async read(thread: string, path: string): Promise<ReadableStream<Uint8Array> | BoxError> {
+        const miss = await this.#ensureOwnedRunning(thread, path);
+        if (miss) return miss;
         const p = await this.#prepare(thread);
         if (p) return p;
         const proc = await this.#d.exec(["cat", "--", path], { cwd: WORKDIR, env: BOX_ENV, user: BOX_USER, stderr: "ignore" });
-        if (!proc.stdout) return { error: `could not read ${path}` };
+        if (!proc.stdout) return { error: `could not read ${path}`, code: "unavailable" };
         const stopKeep = this.#keepAwake();
         const touch = () => {
             stopKeep();

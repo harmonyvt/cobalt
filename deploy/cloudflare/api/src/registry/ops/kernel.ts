@@ -16,6 +16,7 @@ import {
     cleanClient,
     cleanId,
     CLIENT_HEADER,
+    httpSurface,
     INSTALL_HEADER,
     SESSION_HEADER,
     unkernelAssetEvent,
@@ -532,7 +533,7 @@ function captureUnkernelAsset(
         method: "GET" | "HEAD";
         status: number;
         isRange: boolean;
-        bytesSent: number;
+        contentLengthBytes: number;
         ok: boolean;
         errorCode?: string;
     },
@@ -546,8 +547,9 @@ function captureUnkernelAsset(
                 method: fields.method,
                 status: fields.status,
                 is_range: fields.isRange,
-                bytes_sent: fields.bytesSent,
-                ms: Math.max(0, Math.round(Date.now() - startedAt)),
+                content_length_bytes: fields.contentLengthBytes,
+                ttfb_ms: Math.max(0, Math.round(Date.now() - startedAt)),
+                surface: httpSurface(ctx.caller, request),
                 ok: fields.ok,
                 ...(fields.errorCode ? { error_code: fields.errorCode } : {}),
                 $session_id: cleanId(h.get(SESSION_HEADER)) ?? undefined,
@@ -583,7 +585,7 @@ export const unkernelManifestOp = defineOp({
                 method: "GET",
                 status: 502,
                 isRange: false,
-                bytesSent: 0,
+                contentLengthBytes: 0,
                 ok: false,
                 errorCode: "error.unkernel.storage",
             });
@@ -596,7 +598,7 @@ export const unkernelManifestOp = defineOp({
                 method: "GET",
                 status: 404,
                 isRange: false,
-                bytesSent: 0,
+                contentLengthBytes: 0,
                 ok: false,
                 errorCode: "error.unkernel.no_manifest",
             });
@@ -618,13 +620,13 @@ export const unkernelManifestOp = defineOp({
                 method: "GET",
                 status: 304,
                 isRange: false,
-                bytesSent: 0,
+                contentLengthBytes: 0,
                 ok: true,
             });
             return new Response(null, { status: 304, headers });
         }
 
-        const bytesSent = typeof obj.size === "number" ? obj.size : 0;
+        const contentLengthBytes = typeof obj.size === "number" ? obj.size : 0;
         if (typeof obj.size === "number") headers.set("content-length", String(obj.size));
         captureUnkernelAsset(ctx, request, started, {
             op: "manifest",
@@ -632,7 +634,7 @@ export const unkernelManifestOp = defineOp({
             method: "GET",
             status: 200,
             isRange: false,
-            bytesSent,
+            contentLengthBytes,
             ok: true,
         });
         return new Response(obj.body, { status: 200, headers });
@@ -668,7 +670,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: reqMethod,
                     status: 400,
                     isRange: false,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.invalid_asset",
                 });
@@ -676,6 +678,57 @@ const unkernelAssetOp = (method: HttpMethod) =>
             }
 
             const r2Key = `${UNKERNEL_ASSET_PREFIX}${name}`;
+
+            // Narrow fast-path: unconditional full GET fetches from R2 in 1 op (skipping head).
+            if (!isHead && !request.headers.get("range")?.trim() && !request.headers.get("if-none-match")?.trim()) {
+                let obj: Awaited<ReturnType<typeof ctx.env.ORIGINALS.get>>;
+                try {
+                    obj = await ctx.env.ORIGINALS.get(r2Key);
+                } catch {
+                    captureUnkernelAsset(ctx, request, started, {
+                        op: "asset",
+                        method: "GET",
+                        status: 502,
+                        isRange: false,
+                        contentLengthBytes: 0,
+                        ok: false,
+                        errorCode: "error.unkernel.storage",
+                    });
+                    return unkernelJsonErr(502, "error.unkernel.storage");
+                }
+                if (!obj) {
+                    captureUnkernelAsset(ctx, request, started, {
+                        op: "asset",
+                        method: "GET",
+                        status: 404,
+                        isRange: false,
+                        contentLengthBytes: 0,
+                        ok: false,
+                        errorCode: "error.unkernel.asset_not_found",
+                    });
+                    return unkernelJsonErr(404, "error.unkernel.asset_not_found");
+                }
+                const headers = new Headers({
+                    "content-type": "application/octet-stream",
+                    "accept-ranges": "bytes",
+                    "cache-control": "private, no-cache",
+                    "content-length": String(obj.size),
+                });
+                if (obj.httpEtag) headers.set("etag", obj.httpEtag);
+                if (obj.uploaded) headers.set("last-modified", obj.uploaded.toUTCString());
+                const contentLengthBytes = typeof obj.size === "number" ? obj.size : 0;
+                captureUnkernelAsset(ctx, request, started, {
+                    op: "asset",
+                    assetName: name,
+                    method: "GET",
+                    status: 200,
+                    isRange: false,
+                    contentLengthBytes,
+                    ok: true,
+                });
+                return new Response(obj.body, { status: 200, headers });
+            }
+
             let known: Awaited<ReturnType<typeof ctx.env.ORIGINALS.head>>;
             try {
                 known = await ctx.env.ORIGINALS.head(r2Key);
@@ -685,7 +738,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: reqMethod,
                     status: 502,
                     isRange: false,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.storage",
                 });
@@ -697,7 +750,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: reqMethod,
                     status: 404,
                     isRange: false,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.asset_not_found",
                 });
@@ -720,7 +773,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: reqMethod,
                     status: 304,
                     isRange: false,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: true,
                 });
                 return new Response(null, { status: 304, headers });
@@ -736,7 +789,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: reqMethod,
                     status: 416,
                     isRange: false,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.bad_range",
                 });
@@ -768,7 +821,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: "HEAD",
                     status,
                     isRange: partial,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: true,
                 });
                 return new Response(null, { status, headers });
@@ -787,7 +840,7 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: "GET",
                     status: 502,
                     isRange: partial,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.storage",
                 });
@@ -800,21 +853,21 @@ const unkernelAssetOp = (method: HttpMethod) =>
                     method: "GET",
                     status: 404,
                     isRange: partial,
-                    bytesSent: 0,
+                    contentLengthBytes: 0,
                     ok: false,
                     errorCode: "error.unkernel.asset_not_found",
                 });
                 return unkernelJsonErr(404, "error.unkernel.asset_not_found");
             }
             if (!partial && obj.size !== total) headers.set("content-length", String(obj.size));
-            const bytesSent = partial ? range.length : typeof obj.size === "number" ? obj.size : total;
+            const contentLengthBytes = partial ? range.length : typeof obj.size === "number" ? obj.size : total;
             captureUnkernelAsset(ctx, request, started, {
                 op: "asset",
                 assetName: name,
                 method: "GET",
                 status,
                 isRange: partial,
-                bytesSent,
+                contentLengthBytes,
                 ok: true,
             });
             return new Response(obj.body, { status, headers });

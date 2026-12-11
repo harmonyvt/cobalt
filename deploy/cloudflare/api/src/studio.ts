@@ -49,7 +49,7 @@ import { AUDIO_KICK_MAX, AudioLevelService, parseAudioTarget } from "./audio-lou
 import { publishStudio } from "./publish";
 import { atReady, sessionPostKey, type Gate } from "./hidden";
 import { hiddenRows } from "./hidden-store";
-import { ITEM_COLUMNS, getRow, makePublic, publishOriginal, purgeUrls, sessionItem, effectiveVisibility, setVisibility, type MediaRow, type PurgeFn } from "./visibility";
+import { ITEM_COLUMNS, getRow, makePublic, publishOriginal, purgeUrls, sessionItem, sessionItemsByR2Key, effectiveVisibility, setVisibility, type MediaRow, type PurgeFn } from "./visibility";
 
 export const SID_LENGTH = 22;
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -2300,20 +2300,43 @@ export class StudioService {
             return studioErr(503, "error.api.generic");
         }
         mine.sort((a, b) => b.at - a.at);
+        const sids = mine.slice(0, limit).map((m) => m.sid);
+        if (sids.length === 0) return { status: 200, body: { status: "success", now, sessions: [] } };
         const sessions: unknown[] = [];
         try {
-            for (const { sid } of mine.slice(0, limit)) {
-                const row = await getSession(this.d.db, sid);
+            const { results } = await this.d.db
+                .prepare("SELECT * FROM studio_sessions WHERE id IN (SELECT value FROM json_each(?1))")
+                .bind(JSON.stringify(sids))
+                .all<SessionRow>();
+            const byId = new Map<string, SessionRow>();
+            for (const row of results) byId.set(row.id, row);
+            const liveRows: SessionRow[] = [];
+            for (const sid of sids) {
+                const row = byId.get(sid);
                 // an expired session is gone for the app too; a row of another key never shows
                 if (!row || row.key_id !== keyId || row.expires_at <= now) continue;
+                liveRows.push(row);
+            }
+            if (liveRows.length === 0) return { status: 200, body: { status: "success", now, sessions: [] } };
+            const [hidden, items] = await Promise.all([
+                hiddenRows(
+                    this.d.db,
+                    liveRows.map((r) => sessionPostKey(r.id, r.link)),
+                ),
+                sessionItemsByR2Key(
+                    this.d.db,
+                    liveRows.map((r) => r.r2_key).filter((k): k is string => !!k),
+                ),
+            ]);
+            for (const row of liveRows) {
                 // nor a hidden post's (section 37.2)
-                if ((await hiddenRows(this.d.db, [sessionPostKey(row.id, row.link)])).get(sessionPostKey(row.id, row.link))?.state === "hidden") continue;
+                if (hidden.get(sessionPostKey(row.id, row.link))?.state === "hidden") continue;
                 sessions.push(
                     sessionBody(
                         row,
                         [],
                         this.progress.get(row.id),
-                        await sessionItem(this.d.db, row.r2_key),
+                        row.r2_key ? (items.get(row.r2_key) ?? null) : null,
                         row.status === "saving" ? await this.saveQueueAhead(row.id) : null,
                     ),
                 );

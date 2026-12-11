@@ -118,10 +118,15 @@ export function httpSurface(caller: "key" | "service" | "chat" | "open", request
     return "tool";
 }
 
+// Unkernel asset hosting ops emit their own richer `unkernel_asset` event; suppress duplicate `op` events except on
+// 5xx failures (which also emit `$exception` OpFailed), 401 auth rejections, and service-caller rejections.
+const UNKERNEL_ASSET_OPS = new Set(["unkernel.manifest", "unkernel.asset", "unkernel.asset.head"]);
+
 // Whether an op call is worth an event. Public hosts (share pages, the stage canvas, studio) answer crawlers and OBS
 // all day: only their failures are sent. /telemetry is its own mirror (below).
 export function worthSending(c: OpCall): boolean {
     if (c.op === "telemetry") return false;
+    if (UNKERNEL_ASSET_OPS.has(c.op)) return c.status >= 500 || c.status === 401 || c.surface === "service";
     if (c.surface === "public") return c.status >= 500;
     return true;
 }
@@ -164,12 +169,16 @@ export type MirrorApp = { version: string; build: string; platform: string; os?:
 export type MirrorBatch = {
     app: MirrorApp;
     install: string;
-    events: { ts: number; level: string; cat: string; msg: string; data: Record<string, string | number | boolean> | null }[];
-    crashes: { ts: number; kind: string; summary: string }[];
+    session?: string | null;
+    events: { ts: number; level: string; cat: string; msg: string; data: Record<string, string | number | boolean> | null; session?: string | null }[];
+    crashes: { ts: number; kind: string; summary: string; session?: string | null }[];
 };
 
 // Warn and error lines become `app_log`, crashes `$exception`. Debug and info lines stay in D1 only (volume).
-export function telemetryEvents(b: MirrorBatch, session: string | null): PostHogEvent[] {
+export function telemetryEvents(b: MirrorBatch, headerSession: string | null): PostHogEvent[] {
+    const batchFallback = b.session === null ? undefined : (cleanId(b.session) ?? cleanId(headerSession) ?? undefined);
+    const resolveSession = (itemSession: string | null | undefined): string | undefined =>
+        itemSession === null ? undefined : (cleanId(itemSession) ?? batchFallback);
     const base = {
         install: cleanId(b.install) ?? undefined,
         platform: b.app.platform,
@@ -178,19 +187,19 @@ export function telemetryEvents(b: MirrorBatch, session: string | null): PostHog
         os_version: b.app.os ?? undefined,
         device: b.app.device ?? undefined,
         process: b.app.process,
-        $session_id: cleanId(session) ?? undefined,
     };
     const out: PostHogEvent[] = [];
     for (const e of b.events) {
         if (e.level !== "warn" && e.level !== "error") continue;
         const data: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(e.data ?? {})) data[`data_${k}`] = v;
-        out.push(makeEvent("app_log", e.ts, { ...base, ...data, level: e.level, cat: e.cat, msg: e.msg }));
+        out.push(makeEvent("app_log", e.ts, { ...base, $session_id: resolveSession(e.session), ...data, level: e.level, cat: e.cat, msg: e.msg }));
     }
     for (const c of b.crashes) {
         out.push(
             makeEvent("$exception", c.ts, {
                 ...base,
+                $session_id: resolveSession(c.session),
                 source: "app",
                 crash_kind: c.kind,
                 $exception_list: [{ type: c.kind, value: c.summary, mechanism: { handled: false, synthetic: true } }],
