@@ -1,32 +1,33 @@
 import UIKit
 import XCTest
 
-/// The iPhone's four tabs and header (apple 04-PHASE4 4.1, 4.5), on the preview data (`-previewScenario`, Debug build only).
+/// The iPhone's five tabs and header (apple 04-PHASE4 4.1, 4.5), on the preview data (`-previewScenario`, Debug build only).
 ///
-/// - `testPhoneNavigation4TabsAndSettingsGear`: capture, library, live (stage | twitch | 7tv) and tools are the only tabs ("more" is
-///   gone); each root screen has the activity pill and the settings gear, once each; the gear opens settings in a sheet where a
-///   group page pushes and `done` closes it; the tools list pushes its rows; the live picker switches screens.
+/// - `testPhoneNavigation5TabsAndSettingsGear`: capture, library, chat (chat | swarms), live (stage | twitch | 7tv) and tools are
+///   the only tabs ("more" is gone); each root screen has the activity pill and the settings gear, once each; the gear opens
+///   settings in a sheet where a group page pushes and `done` closes it; the tools list pushes its rows (without a duplicate chat
+///   row); the chat and live pickers switch screens.
 /// - `testPhoneActivityPillAndHealthInspector`: on a cold start the pill opens the sheet, and its system segment is the health
 ///   inspector (containers, library sync).
 ///
 /// Identifiers: `phone.settings` (the gear), `phone.settings.done`, `settings.group.<name>` (Cobalt/Screens/Settings),
-/// `live.segments`, `tools.row.<name>`, `tools.assistants.segments` (Cobalt/Screens/Live, Cobalt/Screens/Tools),
+/// `chat.segments`, `live.segments`, `tools.row.<name>` (Cobalt/Screens/Live, Cobalt/Screens/Tools),
 /// `activity.pill`, `activity.sheet`, `activity.system`, `activity.sync.toggle` (Cobalt/Screens/Activity).
 @MainActor
 final class PhoneNavigationUITests: XCTestCase {
     private let wait: TimeInterval = 30
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
-    func testPhoneNavigation4TabsAndSettingsGear() throws {
-        try XCTSkipIf(isPad, "the four tabs are the iPhone's (the iPad keeps its sidebar)")
+    func testPhoneNavigation5TabsAndSettingsGear() throws {
+        try XCTSkipIf(isPad, "the five tabs are the iPhone's (the iPad keeps its sidebar)")
         let app = launch(tab: "save")
         let bar = app.tabBars.firstMatch
         XCTAssertTrue(bar.waitForExistence(timeout: wait), "no tab bar")
-        for name in ["capture", "library", "live", "tools"] {
+        for name in ["capture", "library", "chat", "live", "tools"] {
             XCTAssertTrue(bar.buttons[name].exists, "no \(name) tab")
         }
         XCTAssertFalse(bar.buttons["more"].exists, "the more tab is back")
-        XCTAssertEqual(bar.buttons.count, 4, "the tab bar has \(bar.buttons.count) buttons: \(bar.buttons.allElementsBoundByIndex.map(\.label))")
+        XCTAssertEqual(bar.buttons.count, 5, "the tab bar has \(bar.buttons.count) buttons: \(bar.buttons.allElementsBoundByIndex.map(\.label))")
 
         // capture: the pill and the gear (once each), then the gear's sheet; a group pushes inside it and done closes it
         assertHeader(app, "capture")
@@ -50,6 +51,22 @@ final class PhoneNavigationUITests: XCTestCase {
         openSettings(app)
         closeSettings(app)
 
+        // chat: top-level chat | swarms picker under the same root bar (pill, gear)
+        bar.buttons["chat"].tap()
+        let chatSegments = find(app, "chat.segments")
+        XCTAssertTrue(chatSegments.waitForExistence(timeout: wait), "no chat | swarms picker")
+        assertHeader(app, "chat")
+        let swarmsButton = chatSegments.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] 'swarms'")).firstMatch
+        XCTAssertTrue(swarmsButton.exists, "no swarms segment; have \(chatSegments.buttons.allElementsBoundByIndex.map(\.label))")
+        swarmsButton.tap()
+        settle(1.5)
+        assertHeader(app, "chat (swarms)")
+        chatSegments.buttons["chat"].tap()
+        settle(1.5)
+        assertHeader(app, "chat (again)")
+        openSettings(app)
+        closeSettings(app)
+
         // live: stage | twitch | 7tv, one at a time under the same bar
         bar.buttons["live"].tap()
         let segments = find(app, "live.segments")
@@ -65,16 +82,17 @@ final class PhoneNavigationUITests: XCTestCase {
         openSettings(app)
         closeSettings(app)
 
-        // tools: a list whose rows push, with the gear from the list
+        // tools: a list whose rows push (with no duplicate chat/assistants row), with the gear from the list
         bar.buttons["tools"].tap()
         XCTAssertTrue(find(app, "tools.row.links").waitForExistence(timeout: wait), "the tools list has no links row")
+        XCTAssertFalse(find(app, "tools.row.assistants").exists, "duplicate assistants row still exists in tools")
         assertHeader(app, "tools")
         openSettings(app)
         closeSettings(app)
-        find(app, "tools.row.assistants").tap()
-        XCTAssertTrue(find(app, "tools.assistants.segments").waitForExistence(timeout: wait), "no chat | swarms picker")
+        find(app, "tools.row.links").tap()
+        XCTAssertTrue(app.navigationBars.buttons.firstMatch.waitForExistence(timeout: wait), "links did not push")
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(find(app, "tools.row.links").waitForExistence(timeout: wait), "back from chat did not return to the tools list")
+        XCTAssertTrue(find(app, "tools.row.links").waitForExistence(timeout: wait), "back from links did not return to the tools list")
 
         // back on capture (`model.selectedTab` follows the screen really showing; `-debugHooks 1` logs `phone.active=`)
         bar.buttons["capture"].tap()

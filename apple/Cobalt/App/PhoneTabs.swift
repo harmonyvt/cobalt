@@ -2,14 +2,14 @@
 import CobaltKit
 import SwiftUI
 
-/// The iPhone's tab bar (apple 04-PHASE4 4.1): four tabs, no "more". capture (the save screen), library, live (the OBS stage,
-/// twitch and 7tv under one picker) and tools (a list of the rest). Every root screen has the activity pill and the settings
-/// gear in its bar; settings is a sheet over whichever tab is up.
+/// The iPhone's tab bar (apple 04-PHASE4 4.1): five top-level tabs, no "more". capture (the save screen), library,
+/// chat (chat & swarms under one picker), live (the OBS stage, twitch and 7tv under one picker) and tools (a list of the rest).
+/// Every root screen has the activity pill and the settings gear in its bar; settings is a sheet over whichever tab is up.
 ///
 /// `model.selectedTab` stays the one answer to "which screen is in front" (the studio's polling, the library's hidden album,
-/// the home screen's pastes read it), so it is kept true: `PhoneNavState.active` is the screen really showing (a live segment, the
-/// row the tools tab has pushed, the tools list itself) and is written into `selectedTab` the moment it changes. The other
-/// way round, anything that writes `selectedTab` (a deep link, a paste, a launch argument) moves the tabs there
+/// the home screen's pastes read it), so it is kept true: `PhoneNavState.active` is the screen really showing (a chat or live
+/// segment, the row the tools tab has pushed, the tools list itself) and is written into `selectedTab` the moment it changes.
+/// The other way round, anything that writes `selectedTab` (a deep link, a paste, a launch argument) moves the tabs there
 /// (`PhoneNavState.show`), counted by `model.tabSets` so a request for the screen that is already selected still lands.
 struct PhoneTabs<Screen: View>: View {
     let model: AppModel
@@ -25,6 +25,9 @@ struct PhoneTabs<Screen: View>: View {
         self.screen = screen
         let nav = PhoneNavState()
         nav.show(model.selectedTab)
+        if model.capabilities.kind != .unreachable {
+            nav.settle(with: model)
+        }
         #if DEBUG
         DebugHooks.applyPhonePreviewTab(to: nav)
         #endif
@@ -40,7 +43,11 @@ struct PhoneTabs<Screen: View>: View {
                 Tab(slot.title, systemImage: slot.symbol, value: slot) {
                     root(slot)
                 }
-                .badge(slot == .tools ? model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel) : 0)
+                .badge(PhoneNavState.badgeCount(
+                    for: slot,
+                    swarmsWaiting: model.swarms.waitingCount,
+                    unkernelBadge: UnkernelNavStatus.badgeCount(for: model.unkernel)
+                ))
             }
         }
         .environment(nav)
@@ -48,7 +55,7 @@ struct PhoneTabs<Screen: View>: View {
         .modifier(PaneBarAccessory(model: model))
         .sheet(isPresented: $nav.settingsShown) { settingsSheet }
         // the screen that shows is what `selectedTab` says: written the moment it changes (the old "more" left it stale)
-        .onChange(of: nav.active, initial: true) { _, active in
+        .onChange(of: nav.active(for: model.capabilities), initial: true) { _, active in
             #if DEBUG
             DebugHooks.log("phone.active=\(active.rawValue) slot=\(nav.slot.rawValue)")      // `-debugHooks 1`
             #endif
@@ -61,14 +68,17 @@ struct PhoneTabs<Screen: View>: View {
     }
 
     private func follow(_ tab: AppTab) {
+        let current = nav.active(for: model.capabilities)
         // the queue is a sheet: `QueueTabRedirect` opens it and selects capture
-        guard tab != .queue, tab != nav.active || tab == .settings else { return }
+        guard tab != .queue, tab != current || tab == .settings else { return }
         nav.show(tab)
+        if model.capabilities.kind != .unreachable { nav.settle(with: model) }
         // settings opened as a sheet leaves the tab where it was: `selectedTab` says so again
-        if model.selectedTab != nav.active { model.selectedTab = nav.active }
+        let next = nav.active(for: model.capabilities)
+        if model.selectedTab != next { model.selectedTab = next }
     }
 
-    // MARK: the four roots
+    // MARK: the five roots
 
     @ViewBuilder
     private func root(_ slot: PhoneSlot) -> some View {
@@ -83,6 +93,10 @@ struct PhoneTabs<Screen: View>: View {
         case .library:
             // the library brings its own stack and ends its bar with `PhoneRootToolbar` (pill, gear)
             screen(.library)
+        case .chat:
+            NavigationStack {
+                AssistantsScreen(model: model) { half in screen(half.tab) }
+            }
         case .live:
             NavigationStack {
                 LiveScreen(model: model) { segment in screen(segment.tab) }
@@ -102,7 +116,6 @@ struct PhoneTabs<Screen: View>: View {
     private func toolsScreen(_ destination: ToolsDestination) -> some View {
         switch destination {
         case .links: screen(.links)
-        case .assistants: AssistantsScreen(model: model) { half in screen(half.tab) }
         case .editor: ToolsEditsScreen(model: model)
         case .booru: screen(.booru)
         case .names: screen(.names)
@@ -120,7 +133,7 @@ struct PhoneTabs<Screen: View>: View {
     }
 }
 
-/// Shared Settings modal sheet for compact iPhone (`PhoneTabs`) and iPhone Duo (`RegularFourTabs`),
+/// Shared Settings modal sheet for compact iPhone (`PhoneTabs`) and iPhone Duo (`RegularFiveTabs`),
 /// using the unified Spotify-style circular Liquid Glass `<` back button below the Duo status circle.
 struct CobaltSettingsSheet: View {
     let model: AppModel
