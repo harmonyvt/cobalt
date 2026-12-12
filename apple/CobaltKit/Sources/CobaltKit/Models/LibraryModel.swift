@@ -120,6 +120,9 @@ public final class LibraryModel {
     @ObservationIgnored var hiddenSyncing = false
     /// The on-device library, when `sync.engine` is on. Nil leaves every load on `GET /library`.
     @ObservationIgnored var sync: LibrarySync?
+    /// Posts or individual files removed by the server (via `LibrarySync` or legacy `GET /library` refresh):
+    /// `AppModel` hooks in here to clean up matching local/Finder files.
+    @ObservationIgnored var onRemoteDeletes: (@MainActor (SyncApplyDelta) async -> Void)?
     /// Bumped when `sync` is created or dropped (`setSyncEnabled`): `sync` itself is not observed, and a
     /// screen that reads `syncStatus` has to redraw when the engine appears or goes.
     var syncVersion = 0
@@ -178,10 +181,19 @@ public final class LibraryModel {
         }
         // A delete queued by an earlier launch: the device's copy of that post goes now.
         engine.onDeleteConfirmed = { [weak self] post in
-            guard let store = self?.ctx.store else { return }
-            await store.boot()
-            guard let media = store.media(joining: post) else { return }
-            await store.removeMedia(media.id)
+            guard let self else { return }
+            if let onRemoteDeletes = self.onRemoteDeletes {
+                await onRemoteDeletes(SyncApplyDelta(removedPosts: [post]))
+                return
+            }
+            await self.ctx.store.boot()
+            let matched = self.ctx.store.recordIDs(matchingPost: post)
+            if !matched.records.isEmpty || !matched.media.isEmpty {
+                await self.ctx.store.removeDeleted(ids: matched.records, mediaIDs: matched.media)
+            }
+        }
+        engine.onRemoteDeletes = { [weak self] delta in
+            await self?.onRemoteDeletes?(delta)
         }
     }
 
@@ -245,13 +257,40 @@ public final class LibraryModel {
         ctx.settings.hiddenIndex = HiddenIndex()             // another server: nothing is known about what it hides
     }
 
-    func apply(_ page: LibraryPage, replacing: Bool) {
+    @discardableResult
+    func apply(_ page: LibraryPage, replacing: Bool) -> (delta: SyncApplyDelta, needsHiddenCheck: [LibraryPost]) {
         let wasEmpty = posts.isEmpty
+        let previousPosts = posts
+        let previousByID = Dictionary(previousPosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // A post the server calls hidden (or this device just hid) is in no list but the hidden album, whatever page it
         // came on (APP-API-CONTRACT 37.2).
         let listed = page.posts.filter { !$0.hidden && !recentlyHidden.contains($0.id) }
+        var delta = SyncApplyDelta()
+        var needsHiddenCheck: [LibraryPost] = []
+        for post in listed {
+            if let old = previousByID[post.id] {
+                let currentFileIDs = Set(post.files.map(\.id))
+                for oldFile in old.files where !currentFileIDs.contains(oldFile.id) {
+                    delta.removedFiles.append(.init(post: old, file: oldFile))
+                }
+            }
+        }
         if replacing {
             posts = listed
+            if page.next == nil, !statusInFlight, !previousPosts.isEmpty {
+                let currentIDs = Set(page.posts.map(\.id))
+                let knownHidden = Set(hiddenPosts.map(\.id)).union(ctx.settings.hiddenIndex.postIDs)
+                let disappeared = previousPosts.filter {
+                    !currentIDs.contains($0.id) && !recentlyHidden.contains($0.id) && !knownHidden.contains($0.id)
+                }
+                if !disappeared.isEmpty {
+                    if page.hiddenCount == 0 || !ctx.capabilities.hidden {
+                        delta.removedPosts.append(contentsOf: disappeared)
+                    } else {
+                        needsHiddenCheck = disappeared
+                    }
+                }
+            }
         } else {
             let known = Set(posts.map(\.id))
             posts += listed.filter { !known.contains($0.id) }
@@ -263,6 +302,7 @@ public final class LibraryModel {
         hasMore = page.next != nil
         didApply(page: page)
         if wasEmpty, !posts.isEmpty { LaunchTiming.noteFirstContent(source: "network") }
+        return (delta, needsHiddenCheck)
     }
 
     /// Called after every page (refresh, `loadMore`, `loadAll`, `locate`, the seed) has joined `posts`:
@@ -317,12 +357,24 @@ public final class LibraryModel {
                 if ctx.capabilities.titles { await ctx.titles.flush(client: client) }       // titles that failed to send, before the page reads them
                 let epoch = statusEpoch
                 let page = try await ctx.libraryPage(cursor: nil, limit: Self.pageSize)
-                apply(page, replacing: true)
+                let applied = apply(page, replacing: true)
                 if epoch == statusEpoch, !statusInFlight { recentlyHidden = []; recentlyUnhidden = [] }       // asked after the last change: it is the truth
                 failure = nil
                 FinderLibraryEvents.noteRefresh()
-                // quiet, and not waited for: the refresh is done when the library page is
-                hiddenSyncTask = Task { [weak self] in await self?.syncHiddenIndex() }
+                if !applied.delta.isEmpty { await onRemoteDeletes?(applied.delta) }
+                if !applied.needsHiddenCheck.isEmpty {
+                    await hiddenSyncTask?.value
+                    if await syncHiddenIndex(force: true) {
+                        let stillPresent = Set(posts.map(\.id)).union(hiddenPosts.map(\.id)).union(recentlyHidden)
+                        let confirmed = applied.needsHiddenCheck.filter { !stillPresent.contains($0.id) }
+                        if !confirmed.isEmpty {
+                            await onRemoteDeletes?(SyncApplyDelta(removedPosts: confirmed))
+                        }
+                    }
+                } else {
+                    // quiet, and not waited for: the refresh is done when the library page is
+                    hiddenSyncTask = Task { [weak self] in _ = await self?.syncHiddenIndex() }
+                }
             } catch {
                 if let f = pipelineFailure(from: error, during: .saving) { failure = f }
             }
@@ -337,8 +389,9 @@ public final class LibraryModel {
         defer { isLoading = false }
         do {
             let page = try await ctx.libraryPage(cursor: cursor, limit: Self.pageSize)
-            apply(page, replacing: false)
+            let applied = apply(page, replacing: false)
             failure = nil
+            if !applied.delta.isEmpty { await onRemoteDeletes?(applied.delta) }
         } catch {
             if let f = pipelineFailure(from: error, during: .saving) { failure = f }
         }
@@ -391,8 +444,9 @@ public final class LibraryModel {
             while posts.count < cap {
                 let limit = min(Self.wholePageSize, cap - posts.count)
                 let page = try await ctx.libraryPage(cursor: next, limit: limit)
-                apply(page, replacing: next == nil && posts.isEmpty)
+                let applied = apply(page, replacing: next == nil && posts.isEmpty)
                 failure = nil
+                if !applied.delta.isEmpty { await onRemoteDeletes?(applied.delta) }
                 if progress { loadingAll = (loaded: posts.count, total: max(postCount, posts.count)) }
                 next = page.next
                 if next == nil || page.posts.isEmpty || found(page.posts) { break }
@@ -507,13 +561,41 @@ public final class LibraryModel {
 
     /// Deletes our copy only (`DELETE /library/items/<id>/post`). 7TV is not called.
     public func removeEmote(fileID: String) async throws {
+        let owningPost = posts.first { $0.files.contains { $0.id == fileID } }
+            ?? hiddenPosts.first { $0.files.contains { $0.id == fileID } }
         _ = try await ctx.client.deletePost(anchor: fileID)
-        drop(files: [fileID])
+        if let owningPost {
+            drop(post: owningPost.id)
+            let delta = SyncApplyDelta(removedPosts: [owningPost])
+            if let onRemoteDeletes {
+                await onRemoteDeletes(delta)
+            } else {
+                await ctx.store.boot()
+                let matched = ctx.store.recordIDs(matchingPost: owningPost)
+                if !matched.records.isEmpty || !matched.media.isEmpty {
+                    await ctx.store.removeDeleted(ids: matched.records, mediaIDs: matched.media)
+                }
+            }
+        } else {
+            drop(files: [fileID])
+            let delta = SyncApplyDelta(gonePostIDs: [fileID])
+            if let onRemoteDeletes {
+                await onRemoteDeletes(delta)
+            } else {
+                await ctx.store.boot()
+                let matched = ctx.store.recordIDs(matchingPostID: fileID)
+                if !matched.records.isEmpty || !matched.media.isEmpty {
+                    await ctx.store.removeDeleted(ids: matched.records, mediaIDs: matched.media)
+                }
+            }
+        }
     }
 
     /// Only when `file.deletable`; removes it from `posts`.
     public func delete(_ file: LibraryFile) async throws {
         guard file.deletable, let name = file.mediaName else { throw PipelineFailure.unsupported }
+        let owningPost = posts.first { $0.files.contains { $0.id == file.id } }
+            ?? hiddenPosts.first { $0.files.contains { $0.id == file.id } }
         do {
             try await ctx.client.deleteMedia(name: name)
         } catch {
@@ -521,13 +603,26 @@ public final class LibraryModel {
         }
         forgetSearched(files: [file.id])
         dropHidden(files: [file.id])
-        guard let index = posts.firstIndex(where: { $0.files.contains { $0.id == file.id } }) else { return }
-        posts[index].files.removeAll { $0.id == file.id }
-        fileCount = max(0, fileCount - 1)
-        if posts[index].files.isEmpty {
-            if expandedPostID == posts[index].id { expandedPostID = nil }
-            posts.remove(at: index)
-            postCount = max(0, postCount - 1)
+        if let index = posts.firstIndex(where: { $0.files.contains { $0.id == file.id } }) {
+            posts[index].files.removeAll { $0.id == file.id }
+            fileCount = max(0, fileCount - 1)
+            if posts[index].files.isEmpty {
+                if expandedPostID == posts[index].id { expandedPostID = nil }
+                posts.remove(at: index)
+                postCount = max(0, postCount - 1)
+            }
+        }
+        if let owningPost {
+            let delta = SyncApplyDelta(removedFiles: [.init(post: owningPost, file: file)])
+            if let onRemoteDeletes {
+                await onRemoteDeletes(delta)
+                return
+            }
+        }
+        await ctx.store.boot()
+        let matched = ctx.store.recordIDs(matchingFile: file, post: owningPost)
+        if !matched.records.isEmpty || !matched.media.isEmpty {
+            await ctx.store.removeDeleted(ids: matched.records, pruneMediaIDs: matched.media)
         }
     }
 

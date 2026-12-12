@@ -209,6 +209,10 @@ public final class Pipeline: Identifiable {
         self.runStart = context.clock.now()
     }
 
+    isolated deinit {
+        releaseStorePins()
+    }
+
     // MARK: - Derived
 
     /// `capabilities.limits.maxWebpSeconds`
@@ -301,6 +305,13 @@ public final class Pipeline: Identifiable {
     func releaseStorePins() {
         for id in pinnedStoreIDs { ctx.store.unpin(id) }
         pinnedStoreIDs = []
+    }
+
+    func releaseStorePins(matching ids: Set<String>) {
+        let hit = pinnedStoreIDs.intersection(ids)
+        guard !hit.isEmpty else { return }
+        for id in hit { ctx.store.unpin(id) }
+        pinnedStoreIDs.subtract(hit)
     }
 
     // MARK: - Job records (app relaunch, share handoff)

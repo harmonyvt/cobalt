@@ -304,12 +304,108 @@ extension AppModel {
 
     // MARK: - Removing
 
+    /// Whether `pipeline` is actively running work that must keep its pinned files intact.
+    private static func isPipelineActivelyRunning(_ p: Pipeline) -> Bool {
+        switch p.state {
+        case .fetching, .uploading, .saving, .reading, .rendering:
+            return true
+        case .gallery:
+            return !p.galleryIsSettled
+        default:
+            return p.keepRequest != nil || p.hostRequest != nil
+        }
+    }
+
+    /// Releases store pins held by finished/settled pipelines (e.g., a saved job waiting to retire in `JobQueue`
+    /// or a settled gallery preview) for `recordIDs` so explicit or remote deletes are not blocked by stale pins.
+    func releaseSettledPipelinePins(for recordIDs: Set<String>) {
+        guard !recordIDs.isEmpty else { return }
+        for job in queue.jobs where !Self.isPipelineActivelyRunning(job.pipeline) {
+            job.pipeline.releaseStorePins(matching: recordIDs)
+        }
+        if !Self.isPipelineActivelyRunning(queue.idlePipeline) {
+            queue.idlePipeline.releaseStorePins(matching: recordIDs)
+        }
+        for run in ctx.background.runs where !Self.isPipelineActivelyRunning(run) {
+            run.releaseStorePins(matching: recordIDs)
+        }
+    }
+
+    /// Cancels every queued, downloading, or mid-landing transfer (and share-sheet `PendingOriginals`) associated with
+    /// `item` or the specified `renditions`.
+    func cancelDownloads(for item: MediaItem, renditions: [Rendition]? = nil) {
+        let targets = renditions ?? item.renditions
+        var keys = targets.flatMap { OfflineKey.aliases(of: $0) }
+        var recordIDs: Set<String> = []
+        var mediaIDs: Set<String> = []
+        var sessionIDs: Set<String> = []
+        var libraryIDs: Set<String> = []
+        var remoteURLs: Set<URL> = []
+
+        if renditions == nil {
+            if let local = item.local {
+                mediaIDs.insert(local.id)
+                sessionIDs.formUnion(local.sessionIDs)
+                for r in local.renditions {
+                    recordIDs.insert(r.id)
+                    if let lid = r.libraryID { libraryIDs.insert(lid) }
+                    if let url = r.remoteURL { remoteURLs.insert(url) }
+                    if let url = r.publicURL { remoteURLs.insert(url) }
+                }
+            }
+            if let post = item.post {
+                sessionIDs.insert(post.id)
+                if let sid = post.session?.id { sessionIDs.insert(sid) }
+                for f in post.files {
+                    libraryIDs.insert(f.id)
+                    if let url = f.url { remoteURLs.insert(url) }
+                }
+            }
+        }
+        for r in targets {
+            if let local = r.local {
+                recordIDs.insert(local.id)
+                if renditions == nil { mediaIDs.insert(local.mediaID) }
+                if let sid = local.sessionID, renditions == nil { sessionIDs.insert(sid) }
+                if let lid = local.libraryID { libraryIDs.insert(lid) }
+                if let url = local.remoteURL { remoteURLs.insert(url) }
+                if let url = local.publicURL { remoteURLs.insert(url) }
+            }
+            for id in r.serverFileIDs { libraryIDs.insert(id) }
+            if let url = r.file?.url { remoteURLs.insert(url) }
+            if let url = r.hosted?.url { remoteURLs.insert(url) }
+            if let url = r.publicURL { remoteURLs.insert(url) }
+        }
+        keys += libraryIDs.map { "f:\($0)" }
+        keys += recordIDs.map { "l:\($0)" }
+        keys += sessionIDs.map { "s:\($0)" }
+        offlineDownloads.cancelMatching(
+            keys: keys, recordIDs: recordIDs, mediaIDs: mediaIDs,
+            sessionIDs: sessionIDs, libraryIDs: libraryIDs, remoteURLs: remoteURLs)
+    }
+
     /// "remove from this iphone": every local record of the media goes, the server keeps its copies.
     /// False (nothing removed) when a rendition is in use.
     @discardableResult
     public func removeFromDevice(_ item: MediaItem) async -> Bool {
-        guard let local = item.local else { return false }
-        return await store.removeMedia(local.id)
+        await store.boot()
+        var mediaIDs: [String] = []
+        if let local = item.local, store.media(id: local.id) != nil { mediaIDs.append(local.id) }
+        if let post = item.post {
+            for m in store.allMedia(joining: post) where !mediaIDs.contains(m.id) {
+                mediaIDs.append(m.id)
+            }
+        }
+        guard !mediaIDs.isEmpty else { return false }
+        let recordIDs = Set(mediaIDs.flatMap { store.media(id: $0)?.renditions.map(\.id) ?? [] })
+        releaseSettledPipelinePins(for: recordIDs)
+        if recordIDs.contains(where: { store.isInUse($0) }) { return false }
+        cancelDownloads(for: item)
+        var removed = false
+        for id in mediaIDs {
+            if await store.removeMedia(id) { removed = true }
+        }
+        return removed
     }
 
     /// True while this device runs something for the media: the focus (any run on a session of the
@@ -357,14 +453,21 @@ extension AppModel {
             try await deleteOnServer(name)
             if let file = rendition.file { library.drop(files: [file.id]) }
         }
-        if let local = rendition.local { await store.remove(local.id) }
+        cancelDownloads(for: item, renditions: [rendition])
+        savePull.noteDeleted(fileIDs: rendition.serverFileIDs)
+        await store.boot()
+        let matched = store.recordIDs(matchingRendition: rendition, in: item)
+        releaseSettledPipelinePins(for: matched.records)
+        if !matched.records.isEmpty || !matched.media.isEmpty {
+            await store.removeDeleted(ids: matched.records, pruneMediaIDs: matched.media)
+        }
     }
 
     /// `delete everything` (CONTRACT-MEDIA 1.12): the whole media for everyone.
     /// (b) when `capabilities.deletePost` and the item has a post: one call,
     /// `client.deletePost(anchor: post.files.first.id)`. (a) otherwise: `deleteMedia(name:)` for every
     /// webp with a deletable name, one at a time. Local records are removed for every rendition the
-    /// server confirmed gone; on (b) `.done` the whole local media goes (`store.removeMedia`) and
+    /// server confirmed gone; on (b) `.done` the whole local media goes (`store.removeDeleted`) and
     /// `library` drops the post. Throws `PipelineFailure.serverBusy` for the server's 409 and the
     /// mapped failure when no answer came; never throws for a partial result. The Photos album and its
     /// ledger are never touched: what is in Photos stays, and is never added again.
@@ -378,18 +481,57 @@ extension AppModel {
     /// Device files leave only after the server has accepted the delete. A refusal puts the library row back
     /// and the files are still here.
     private func removeLocalMedia(of item: MediaItem, remaining: Set<String> = []) async {
+        await store.boot()
         guard remaining.isEmpty else {
             // Partial: what the server confirmed gone leaves this device too; the rest stays.
+            var goneRecords: Set<String> = []
+            var pruneMedia: Set<String> = []
+            var goneRenditions: [Rendition] = []
+            var goneFileIDs: [String] = []
             for rendition in item.renditions {
                 let ids = Set(rendition.serverFileIDs)
-                guard !ids.isEmpty, ids.isDisjoint(with: remaining), let local = rendition.local else { continue }
-                await store.remove(local.id)
+                guard !ids.isEmpty, ids.isDisjoint(with: remaining) else { continue }
+                goneRenditions.append(rendition)
+                goneFileIDs.append(contentsOf: rendition.serverFileIDs)
+                let matched = store.recordIDs(matchingRendition: rendition, in: item)
+                goneRecords.formUnion(matched.records)
+                pruneMedia.formUnion(matched.media)
+            }
+            if let post = item.post {
+                for file in post.files where !remaining.contains(file.id) {
+                    goneFileIDs.append(file.id)
+                    let matched = store.recordIDs(matchingFile: file, post: post)
+                    goneRecords.formUnion(matched.records)
+                    pruneMedia.formUnion(matched.media)
+                }
+            }
+            if !goneRenditions.isEmpty { cancelDownloads(for: item, renditions: goneRenditions) }
+            if !goneFileIDs.isEmpty {
+                offlineDownloads.cancelMatching(libraryIDs: Set(goneFileIDs))
+                savePull.noteDeleted(fileIDs: goneFileIDs)
+            }
+            releaseSettledPipelinePins(for: goneRecords)
+            if !goneRecords.isEmpty || !pruneMedia.isEmpty {
+                await store.removeDeleted(ids: goneRecords, pruneMediaIDs: pruneMedia)
             }
             return
         }
-        guard let local = item.local else { return }
-        if !(await store.removeMedia(local.id)) {
-            for record in local.renditions where !store.isInUse(record.id) { await store.remove(record.id) }
+        cancelDownloads(for: item)
+        let fileIDs = item.post?.files.map(\.id) ?? item.renditions.flatMap(\.serverFileIDs)
+        savePull.noteDeleted(postID: item.post?.id, fileIDs: fileIDs)
+
+        let matched: (records: Set<String>, media: Set<String>)
+        if let post = item.post {
+            matched = store.recordIDs(matchingPost: post, localMediaID: item.local?.id)
+        } else if let local = item.local {
+            let current = store.media(id: local.id) ?? local
+            matched = (Set(current.renditions.map(\.id)), [current.id])
+        } else {
+            return
+        }
+        releaseSettledPipelinePins(for: matched.records)
+        if !matched.records.isEmpty || !matched.media.isEmpty {
+            await store.removeDeleted(ids: matched.records, mediaIDs: matched.media)
         }
     }
 
@@ -421,18 +563,12 @@ extension AppModel {
         let remaining = Set(result.remaining)
         if remaining.isEmpty {
             library.drop(post: post.id)
-            if let local = item.local, !(await store.removeMedia(local.id)) {
-                for record in local.renditions where !store.isInUse(record.id) { await store.remove(record.id) }
-            }
+            await removeLocalMedia(of: item)
             return .done
         }
         // Partial: what the server confirmed gone leaves this device too; the rest stays on the tabs.
         library.drop(files: Set(post.files.map(\.id)).subtracting(remaining))
-        for rendition in item.renditions {
-            let ids = Set(rendition.serverFileIDs)
-            guard !ids.isEmpty, ids.isDisjoint(with: remaining), let local = rendition.local else { continue }
-            await store.remove(local.id)
-        }
+        await removeLocalMedia(of: item, remaining: remaining)
         return .partial(remaining: result.remaining.count)
     }
 
@@ -452,13 +588,79 @@ extension AppModel {
                 continue
             }
             if let file = webp.file { library.drop(files: [file.id]) }
-            if let local = webp.local { await store.remove(local.id) }
+            cancelDownloads(for: item, renditions: [webp])
+            savePull.noteDeleted(fileIDs: webp.serverFileIDs)
+            await store.boot()
+            let matched = store.recordIDs(matchingRendition: webp, in: item)
+            releaseSettledPipelinePins(for: matched.records)
+            if !matched.records.isEmpty || !matched.media.isEmpty {
+                await store.removeDeleted(ids: matched.records, pruneMediaIDs: matched.media)
+            }
         }
         if remaining > 0 { return .partial(remaining: remaining) }
         let video = item.video
         let hostedLink = video?.publicURL != nil
         let privateCopy = video?.file != nil || (item.post == nil && video?.local?.sessionID != nil)
         return hostedLink || privateCopy ? .leftOnServer(hostedLink: hostedLink, privateCopy: privateCopy) : .done
+    }
+
+    /// Cleans up local records, in-flight downloads, and Finder copies for posts or individual files removed
+    /// on the server (e.g., deleted on iOS, Web, or MCP and synced to macOS). Purely local/unsynced saves,
+    /// hidden posts, and in-flight local sessions are never touched.
+    func handleRemoteDeletes(_ delta: SyncApplyDelta) async {
+        guard !delta.isEmpty else { return }
+        await store.boot()
+
+        var wholeRecords: Set<String> = []
+        var wholeMedia: Set<String> = []
+        var singleRecords: Set<String> = []
+        var pruneMedia: Set<String> = []
+
+        for post in delta.removedPosts {
+            if holdsSession(post.id) || (post.session.map { holdsSession($0.id) } == true) { continue }
+            if library.hiddenPosts.contains(where: { $0.id == post.id }) { continue }
+
+            var sessions: Set<String> = [post.id]
+            if let sid = post.session?.id { sessions.insert(sid) }
+            let fileIDs = Set(post.files.map(\.id))
+            let urls = Set(post.files.compactMap(\.url))
+            let matched = store.recordIDs(matchingPost: post)
+            offlineDownloads.cancelMatching(
+                recordIDs: matched.records, mediaIDs: matched.media,
+                sessionIDs: sessions, libraryIDs: fileIDs, remoteURLs: urls)
+            savePull.noteDeleted(postID: post.id, fileIDs: post.files.map(\.id))
+            wholeRecords.formUnion(matched.records)
+            wholeMedia.formUnion(matched.media)
+        }
+
+        for postID in delta.gonePostIDs where !postID.isEmpty {
+            if holdsSession(postID) || library.hiddenPosts.contains(where: { $0.id == postID }) { continue }
+            let matched = store.recordIDs(matchingPostID: postID)
+            offlineDownloads.cancelMatching(
+                recordIDs: matched.records, mediaIDs: matched.media,
+                sessionIDs: [postID], libraryIDs: [postID])
+            savePull.noteDeleted(postID: postID)
+            wholeRecords.formUnion(matched.records)
+            wholeMedia.formUnion(matched.media)
+        }
+
+        for removed in delta.removedFiles {
+            if holdsSession(removed.post.id) || (removed.post.session.map { holdsSession($0.id) } == true) { continue }
+            let matched = store.recordIDs(matchingFile: removed.file, post: removed.post)
+            offlineDownloads.cancelMatching(
+                recordIDs: matched.records,
+                libraryIDs: [removed.file.id],
+                remoteURLs: removed.file.url.map { [$0] } ?? [])
+            savePull.noteDeleted(fileIDs: [removed.file.id])
+            singleRecords.formUnion(matched.records)
+            pruneMedia.formUnion(matched.media)
+        }
+
+        let allRecords = wholeRecords.union(singleRecords)
+        releaseSettledPipelinePins(for: allRecords)
+        if !allRecords.isEmpty || !wholeMedia.isEmpty || !pruneMedia.isEmpty {
+            await store.removeDeleted(ids: allRecords, mediaIDs: wholeMedia, pruneMediaIDs: pruneMedia)
+        }
     }
 
     /// `DELETE /media/<name>`; a webp the server no longer has (404) is as good as deleted.

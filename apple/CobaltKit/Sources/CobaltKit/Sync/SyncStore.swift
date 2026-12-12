@@ -117,16 +117,26 @@ actor SyncStore {
     func cursor() -> Int64 { Int64(meta("cursor") ?? "0") ?? 0 }
 
     /// Applies one page. Pending edits are laid over the pulled rows in the same transaction, so a
-    /// post the device just renamed does not flicker back to the older title.
-    func apply(_ page: SyncPage) throws {
+    /// post the device just renamed does not flicker back to the older title. Returns any posts or
+    /// individual files removed by this page so the caller can clean up local/Finder copies.
+    @discardableResult
+    func apply(_ page: SyncPage) throws -> SyncApplyDelta {
+        var delta = SyncApplyDelta()
         try transaction {
             let pending = try readOps()
             let held = try heldGone()
             for post in page.posts {
+                let existing = try self.post(id: post.id)
                 // the server lists it again: an older delete marker for it no longer holds
                 if held.contains(post.id) { try releaseGone(post.id) }
                 if let merged = SyncMerge.overlay(post, ops: pending) {
                     try write(merged)
+                    if let existing {
+                        let currentFileIDs = Set(merged.files.map(\.id))
+                        for oldFile in existing.files where !currentFileIDs.contains(oldFile.id) {
+                            delta.removedFiles.append(.init(post: existing, file: oldFile))
+                        }
+                    }
                 } else {
                     try removePost(post.id)
                 }
@@ -138,6 +148,11 @@ actor SyncStore {
                         // applied then (`applyHeldGone`).
                         try holdGone(gone.id)
                         continue
+                    }
+                    if let existing = try self.post(id: gone.id) {
+                        delta.removedPosts.append(existing)
+                    } else {
+                        delta.gonePostIDs.append(gone.id)
                     }
                     try removePost(gone.id)
                 } else if let table = Self.table(for: gone.entity) {
@@ -153,6 +168,7 @@ actor SyncStore {
             try putMeta("ready", "1")
             try putMeta("caught_up", page.more ? "0" : "1")
         }
+        return delta
     }
 
     /// `410`: the cursor is too old to trust, so the copy is dropped and the next pull starts at 0.
@@ -254,18 +270,23 @@ actor SyncStore {
         }
     }
 
-    func removeOp(_ id: String) throws {
+    @discardableResult
+    func removeOp(_ id: String) throws -> SyncApplyDelta {
+        var delta = SyncApplyDelta()
         try transaction {
             let target = try readOps().first { $0.opID == id }?.target
             guard try deleteOp(id), let target else { return }
-            try applyHeldGone(target)
+            delta.merge(try applyHeldGone(target))
         }
+        return delta
     }
 
     /// The server took the op. `post` is its answer where that is not what the device assumed; edits
     /// still queued for the post are laid over it. Nothing is written when the op is no longer in the
     /// outbox (it was wiped for another server while the request was out).
-    func settle(_ op: SyncOp, post: LibraryPost?) throws {
+    @discardableResult
+    func settle(_ op: SyncOp, post: LibraryPost?) throws -> SyncApplyDelta {
+        var delta = SyncApplyDelta()
         try transaction {
             guard try deleteOp(op.opID) else { return }
             if let post {
@@ -276,8 +297,9 @@ actor SyncStore {
                     try removePost(post.id)
                 }
             }
-            try applyHeldGone(op.target)
+            delta.merge(try applyHeldGone(op.target))
         }
+        return delta
     }
 
     /// Puts `before` back and drops the op. Returns the restored post, or nil when nothing went back:
@@ -289,7 +311,13 @@ actor SyncStore {
     /// second refusal does not bring the first one's change back.
     @discardableResult
     func rollback(_ op: SyncOp) throws -> LibraryPost? {
+        try rollbackWithDelta(op).restored
+    }
+
+    /// Same as `rollback(_:)`, also returning any held `gone` delete applied when this was the last op for `op.target`.
+    func rollbackWithDelta(_ op: SyncOp) throws -> (restored: LibraryPost?, removed: SyncApplyDelta) {
         var restored = op.payload.before.flatMap(SyncPostCoding.decode)
+        var removed = SyncApplyDelta()
         try transaction {
             guard try deleteOp(op.opID) else {
                 restored = nil
@@ -298,7 +326,7 @@ actor SyncStore {
             let later = try readOps().filter { $0.target == op.target }
             if try heldGone().contains(op.target) {
                 restored = nil
-                if later.isEmpty { try applyHeldGone(op.target) }
+                if later.isEmpty { removed.merge(try applyHeldGone(op.target)) }
                 return
             }
             var base = restored
@@ -314,7 +342,7 @@ actor SyncStore {
             }
             if let base { try write(base) } else { try removePost(op.target) }
         }
-        return restored
+        return (restored, removed)
     }
 
     // MARK: - SQL
@@ -502,11 +530,19 @@ actor SyncStore {
     }
 
     /// The last edit for a post has left the outbox: a delete marker that was held for it is applied.
-    private func applyHeldGone(_ target: String) throws {
-        guard try heldGone().contains(target) else { return }
-        if try readOps().contains(where: { $0.target == target }) { return }
+    @discardableResult
+    private func applyHeldGone(_ target: String) throws -> SyncApplyDelta {
+        guard try heldGone().contains(target) else { return SyncApplyDelta() }
+        if try readOps().contains(where: { $0.target == target }) { return SyncApplyDelta() }
+        var delta = SyncApplyDelta()
+        if let existing = try self.post(id: target) {
+            delta.removedPosts.append(existing)
+        } else {
+            delta.gonePostIDs.append(target)
+        }
         try removePost(target)
         try releaseGone(target)
+        return delta
     }
 
     private func insert(_ op: SyncOp) throws {

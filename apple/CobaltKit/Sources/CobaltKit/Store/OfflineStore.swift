@@ -245,6 +245,9 @@ public final class OfflineStore {
     @ObservationIgnored var onAdd: (@MainActor (StoredVideo, AddOrigin) -> Void)?
     /// Entries a running pipeline reads frames from or plays: never evicted while pinned.
     @ObservationIgnored private(set) var pins: [String: Int] = [:]
+    /// Record ids whose deletion was requested while they were transiently pinned (e.g. flipbook decoding):
+    /// removed as soon as the last pin is released.
+    @ObservationIgnored private var deferredDeletions: Set<String> = []
     /// The index as last read or written; `usage` sums it, with no disk I/O.
     @ObservationIgnored private(set) var records: [Record] = []
     /// Where the index is read and written off the main thread, one job at a time (`OfflineIndexEngine`).
@@ -446,11 +449,22 @@ public final class OfflineStore {
     public func clearAll() async {
         await boot()                                           // decides from the records it holds
         let keep = pinnedIDs
-        let refused = await purgeVisible(of: records.filter { !keep.contains($0.id) })      // a file not provably its own stays
-        let stay = keep.union(refused)
+        if visibleRoot != nil {
+            if rootMode == .macFolder { await resolveRoot() }
+            let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
+            let outcome = await inGate { visible in
+                await OfflineFolder.removeRecords(
+                    ids: [], mediaIDs: [], pinned: keep, atomicMedia: nil, allUnpinned: true,
+                    hasConfiguredRoot: true, deferWhenUnreachable: false,
+                    hiddenRoot: hidden, visibleRoot: visible, ops: ops, now: stamp, excludesBackup: excludes)
+            }
+            if let written = outcome.records { adopt(written) }
+            if outcome.noTrash { trashRefused = true } else if outcome.refused.isEmpty { trashRefused = false }
+            return
+        }
         guard let gone = try? await write({ records -> [Record] in
-            let gone = records.filter { !stay.contains($0.id) }
-            records.removeAll { !stay.contains($0.id) }
+            let gone = records.filter { !keep.contains($0.id) }
+            records.removeAll { !keep.contains($0.id) }
             return gone
         }) else { return }
         await engine.delete(
@@ -508,10 +522,169 @@ public final class OfflineStore {
 
     func unpin(_ id: String) {
         guard let n = pins[id] else { return }
-        if n <= 1 { pins[id] = nil } else { pins[id] = n - 1 }
+        if n <= 1 {
+            pins[id] = nil
+            if deferredDeletions.remove(id) != nil {
+                Task { @MainActor [weak self] in
+                    await self?.removeDeleted(ids: [id])
+                }
+            }
+        } else {
+            pins[id] = n - 1
+        }
     }
 
     var pinnedIDs: Set<String> { Set(pins.keys) }
+
+    /// Every media (in `media` order) that `MediaItem.joins` to `post`. Unlike `media(joining:)`, which returns
+    /// only the first match, this finds every split or adopted local media associated with the post.
+    public func allMedia(joining post: LibraryPost) -> [StoredMedia] {
+        media.filter { MediaItem.joins($0, post) }
+    }
+
+    /// Resolves every local record id and media id belonging to `post` (plus an optional `localMediaID`),
+    /// matching by media id, session id, library file id, and webp URL/media name.
+    func recordIDs(matchingPost post: LibraryPost, localMediaID: String? = nil) -> (records: Set<String>, media: Set<String>) {
+        var matchedMedia: Set<String> = []
+        if let localMediaID { matchedMedia.insert(localMediaID) }
+        for m in allMedia(joining: post) { matchedMedia.insert(m.id) }
+        var sessions: Set<String> = [post.id]
+        if let sid = post.session?.id { sessions.insert(sid) }
+        let fileIDs = Set(post.files.map(\.id))
+        var matchedRecords: Set<String> = []
+        for r in records {
+            if matchedMedia.contains(r.media) {
+                matchedRecords.insert(r.id)
+                continue
+            }
+            if let sid = r.sessionID, sessions.contains(sid) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if let lib = r.libraryID, fileIDs.contains(lib) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if r.kind == .webp, let url = r.remoteURL, post.files.contains(where: { MediaItem.isSameWebp($0, url) }) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+        }
+        // Include any sibling renditions of every matched media so no partial remnants stay behind.
+        for r in records where matchedMedia.contains(r.media) {
+            matchedRecords.insert(r.id)
+        }
+        return (matchedRecords, matchedMedia)
+    }
+
+    /// Resolves every local record id and media id matching a bare server `postID` (e.g. a `SyncPage.gone` marker
+    /// for a post that was not cached in SQLite). Never matches purely local saves (`sessionID == nil && libraryID == nil`).
+    func recordIDs(matchingPostID postID: String) -> (records: Set<String>, media: Set<String>) {
+        guard !postID.isEmpty else { return ([], []) }
+        var matchedMedia: Set<String> = []
+        var matchedRecords: Set<String> = []
+        for r in records {
+            if r.sessionID == postID || r.libraryID == postID {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+            }
+        }
+        for r in records where matchedMedia.contains(r.media) {
+            matchedRecords.insert(r.id)
+        }
+        return (matchedRecords, matchedMedia)
+    }
+
+    /// Resolves local record ids matching one server `LibraryFile` (for single-rendition and remote per-file deletes).
+    func recordIDs(matchingFile file: LibraryFile, post: LibraryPost? = nil) -> (records: Set<String>, media: Set<String>) {
+        var sessions: Set<String> = []
+        if let post {
+            sessions.insert(post.id)
+            if let sid = post.session?.id { sessions.insert(sid) }
+        }
+        var matchedRecords: Set<String> = []
+        var matchedMedia: Set<String> = []
+        for r in records {
+            if r.libraryID == file.id {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if file.role == .webp, r.kind == .webp, let url = r.remoteURL, MediaItem.isSameWebp(file, url) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if file.galleryRole == .item, let idx = file.itemIndex,
+               r.role == .item, r.itemIndex == idx, let sid = r.sessionID, sessions.contains(sid) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if file.role == .privateCopy, r.isPlainOriginal, let sid = r.sessionID, sessions.contains(sid) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+            if let role = file.galleryRole, role != .item,
+               let url = file.url, (r.remoteURL == url || r.publicURL == url) {
+                matchedRecords.insert(r.id)
+                matchedMedia.insert(r.media)
+                continue
+            }
+        }
+        return (matchedRecords, matchedMedia)
+    }
+
+    /// Resolves local record ids matching `rendition` inside `item`, even if `rendition.local` was nil or stale.
+    func recordIDs(matchingRendition rendition: Rendition, in item: MediaItem) -> (records: Set<String>, media: Set<String>) {
+        var matchedRecords: Set<String> = []
+        var matchedMedia: Set<String> = []
+        if let local = rendition.local {
+            matchedRecords.insert(local.id)
+            matchedMedia.insert(local.mediaID)
+        }
+        if let file = rendition.file {
+            let found = recordIDs(matchingFile: file, post: item.post)
+            matchedRecords.formUnion(found.records)
+            matchedMedia.formUnion(found.media)
+        }
+        if let hosted = rendition.hosted {
+            let found = recordIDs(matchingFile: hosted, post: item.post)
+            matchedRecords.formUnion(found.records)
+            matchedMedia.formUnion(found.media)
+        }
+        if rendition.isWebp {
+            let url = rendition.publicURL
+            let name = rendition.deletableName ?? url.flatMap(MediaItem.mediaName(of:))
+            for r in records where r.kind == .webp {
+                if let url, r.remoteURL == url {
+                    matchedRecords.insert(r.id)
+                    matchedMedia.insert(r.media)
+                } else if let name, let rURL = r.remoteURL, MediaItem.mediaName(of: rURL) == name {
+                    matchedRecords.insert(r.id)
+                    matchedMedia.insert(r.media)
+                }
+            }
+        }
+        if let index = rendition.itemIndex {
+            var sessions = item.local?.sessionIDs ?? []
+            if let post = item.post {
+                sessions.insert(post.id)
+                if let sid = post.session?.id { sessions.insert(sid) }
+            }
+            for r in records where r.role == .item && r.itemIndex == index {
+                if (item.local.map { r.media == $0.id } == true) || (r.sessionID.map(sessions.contains) == true) {
+                    matchedRecords.insert(r.id)
+                    matchedMedia.insert(r.media)
+                }
+            }
+        }
+        return (matchedRecords, matchedMedia)
+    }
 
     // MARK: reading
 
@@ -911,7 +1084,19 @@ public final class OfflineStore {
 
     public func remove(_ id: String) async {
         await boot()                                           // decides from the records it holds
-        guard await purgeVisible(of: records.filter { $0.id == id }).isEmpty else { return }   // a file not provably its own stays
+        if visibleRoot != nil {
+            if rootMode == .macFolder { await resolveRoot() }
+            let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
+            let outcome = await inGate { visible in
+                await OfflineFolder.removeRecords(
+                    ids: [id], mediaIDs: [], pinned: [], atomicMedia: nil,
+                    hasConfiguredRoot: true, deferWhenUnreachable: false,
+                    hiddenRoot: hidden, visibleRoot: visible, ops: ops, now: stamp, excludesBackup: excludes)
+            }
+            if let written = outcome.records { adopt(written) }
+            if outcome.noTrash { trashRefused = true } else if outcome.refused.isEmpty { trashRefused = false }
+            return
+        }
         // `try?` flattens: nil when the write failed and when there was no such record
         guard let removed = try? await write({ records -> Record? in
             guard let index = records.firstIndex(where: { $0.id == id }) else { return nil }
@@ -931,8 +1116,19 @@ public final class OfflineStore {
     public func removeMedia(_ id: String) async -> Bool {
         await boot()                                           // decides from the records it holds
         let pinned = pinnedIDs
-        let current = records.filter { $0.media == id }
-        if !current.contains(where: { pinned.contains($0.id) }), !(await purgeVisible(of: current)).isEmpty { return false }
+        if visibleRoot != nil {
+            if rootMode == .macFolder { await resolveRoot() }
+            let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
+            let outcome = await inGate { visible in
+                await OfflineFolder.removeRecords(
+                    ids: [], mediaIDs: [], pinned: pinned, atomicMedia: id,
+                    hasConfiguredRoot: true, deferWhenUnreachable: false,
+                    hiddenRoot: hidden, visibleRoot: visible, ops: ops, now: stamp, excludesBackup: excludes)
+            }
+            if let written = outcome.records { adopt(written) }
+            if outcome.noTrash { trashRefused = true } else if outcome.refused.isEmpty && !outcome.blocked { trashRefused = false }
+            return !outcome.blocked && outcome.refused.isEmpty && !outcome.removed.isEmpty
+        }
         guard let outcome = try? await write({ records -> (gone: [Record], blocked: Bool) in
             let members = records.filter { $0.media == id }
             if members.contains(where: { pinned.contains($0.id) }) { return ([], true) }
@@ -947,6 +1143,55 @@ public final class OfflineStore {
                     previews: gone.flatMap { $0.previewNames ?? [] }))
         }
         return !blocked && !gone.isEmpty
+    }
+
+    /// Authoritative removal for media or files deleted on the server (locally via `deleteEverything`, `deleteWebp`,
+    /// `deleteItems`, `deleteMade`, or remotely via sync).
+    /// - `ids`: specific record ids to remove.
+    /// - `mediaIDs`: whole media ids whose every record should be removed.
+    /// - `pruneMediaIDs`: media ids whose empty cobalt-tagged gallery folders should be pruned if no files remain
+    ///   (without removing sibling renditions).
+    /// - Any target record currently pinned (e.g. mid-flipbook decode) is queued in `deferredDeletions` and removed
+    ///   as soon as its last pin is released.
+    /// - Any target record whose visible file sits on a currently unreachable root (e.g. disconnected external drive)
+    ///   is recorded in `OfflinePendingPurges` and tombstoned immediately so the Finder file moves to Trash as soon
+    ///   as the root becomes `.ready` again, while the record leaves the index now.
+    func removeDeleted(ids: Set<String>, mediaIDs: Set<String> = [], pruneMediaIDs: Set<String> = []) async {
+        await boot()
+        let targets = Set(records.filter { ids.contains($0.id) || mediaIDs.contains($0.media) }.map(\.id)).union(ids)
+        let allPruneMedia = mediaIDs.union(pruneMediaIDs).union(records.filter { targets.contains($0.id) }.map(\.media))
+        let pinned = pinnedIDs
+        let deferred = targets.intersection(pinned)
+        if !deferred.isEmpty { deferredDeletions.formUnion(deferred) }
+        let immediate = targets.subtracting(pinned)
+
+        if visibleRoot != nil {
+            if rootMode == .macFolder { await resolveRoot() }
+            let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
+            let outcome = await inGate { visible in
+                await OfflineFolder.removeRecords(
+                    ids: immediate, mediaIDs: deferred.isEmpty ? mediaIDs : [],
+                    pruneMediaIDs: deferred.isEmpty ? allPruneMedia : [],
+                    pinned: pinned, atomicMedia: nil,
+                    hasConfiguredRoot: true, deferWhenUnreachable: true,
+                    hiddenRoot: hidden, visibleRoot: visible, ops: ops, now: stamp, excludesBackup: excludes)
+            }
+            if let written = outcome.records { adopt(written) }
+            if outcome.noTrash { trashRefused = true } else if outcome.refused.isEmpty { trashRefused = false }
+            return
+        }
+        guard !immediate.isEmpty else { return }
+        guard let gone = try? await write({ records -> [Record] in
+            let gone = records.filter { immediate.contains($0.id) }
+            records.removeAll { immediate.contains($0.id) }
+            return gone
+        }) else { return }
+        if !gone.isEmpty {
+            await engine.delete(
+                Eviction(
+                    files: gone.compactMap(\.fileName), posters: gone.compactMap(\.posterName),
+                    previews: gone.flatMap { $0.previewNames ?? [] }))
+        }
     }
 
     /// Records the public link of a hosted original on the entries it belongs to: the originals
@@ -1045,6 +1290,7 @@ public final class OfflineStore {
     public func removeOfflineCopy(_ id: String) async -> Bool {
         await boot()                                           // decides from the records it holds
         guard !isInUse(id), records.contains(where: { $0.id == id }) else { return false }
+        if rootMode == .macFolder { await resolveRoot() }
         // Both tiers run inside the gate (a promotion's move and its index write are one step to this), and the
         // visible file goes by identity, not by the path remembered (review fixes B1, S5).
         let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
@@ -1059,24 +1305,6 @@ public final class OfflineStore {
     /// The old name of `removeOfflineCopy(_:)`.
     @discardableResult
     public func evict(_ id: String) async -> Bool { await removeOfflineCopy(id) }
-
-    /// Deletes the visible files of `gone` (a record is being removed for good), each by identity (the file must carry
-    /// the record's own tag; see `OfflineFolder.removeVisibleChecked`). Before the index write, never after: a
-    /// tagged file with no record would be rebuilt by the next scan. Returns the ids whose file could not be
-    /// proved theirs, which the caller leaves in place.
-    private func purgeVisible(of gone: [Record]) async -> Set<String> {
-        guard visibleRoot != nil else { return [] }
-        let ids = gone.filter { $0.visiblePath != nil }.map(\.id)
-        guard !ids.isEmpty else { return [] }
-        let (hidden, ops, stamp, excludes) = (root, ops, now(), excludesBackup)
-        let outcome = await inGate { visible in
-            // a root that cannot be used (an unplugged disk) refuses: the files are there, and the records stay with them
-            guard let visible else { return OfflineFolder.PurgeOutcome(refused: Set(ids)) }
-            return await OfflineFolder.purge(ids: ids, hiddenRoot: hidden, visibleRoot: visible, ops: ops, now: stamp, excludesBackup: excludes)
-        }
-        if outcome.noTrash { trashRefused = true } else if outcome.refused.isEmpty { trashRefused = false }
-        return outcome.refused
-    }
 
     /// Previews: writes poster-less, file-less entries into the index so `reload()` keeps them. Synchronous on purpose: the
     /// preview context seeds before its first frame.

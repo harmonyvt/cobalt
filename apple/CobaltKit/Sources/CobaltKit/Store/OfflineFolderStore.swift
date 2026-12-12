@@ -168,6 +168,7 @@ extension OfflineStore {
             // an unreachable root changes nothing at all (decision 6, last row; 13.6)
             return OfflineScanReport(rootMissing: true)
         }
+        if result.noTrash { trashRefused = true }
         if result.report.indexUnreadable {
             return result.report                          // already in telemetry (once), with a copy of the index beside it
         }

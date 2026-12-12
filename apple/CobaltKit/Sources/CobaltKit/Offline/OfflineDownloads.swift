@@ -140,6 +140,8 @@ public final class OfflineDownloads {
     @ObservationIgnored private var attached = false
     @ObservationIgnored private var foreground: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var landing: Set<String> = []
+    /// Keys cancelled while `land(_:)` was suspended on `markNotNew` or `store.add`/`attach`.
+    @ObservationIgnored private var cancelledLanding: Set<String> = []
 
     init(
         store: OfflineStore, queue: OfflineQueue, transport: (any OfflineTransport)?, clock: any PipelineClock,
@@ -369,7 +371,7 @@ public final class OfflineDownloads {
         for (key, t) in tracks where t.origin == .share && transferStops[key] == nil { forget(key) }
     }
 
-    private static func isCancellation(_ error: Error) -> Bool {
+    private nonisolated static func isCancellation(_ error: Error) -> Bool {
         if error is CancellationError { return true }
         if let e = error as? CobaltError { return e == .cancelled || e == .network(.cancelled) }
         return (error as? URLError)?.code == .cancelled
@@ -420,6 +422,7 @@ public final class OfflineDownloads {
         for job in jobs {
             let (entry, isNew) = queue.enqueue(job, now: now)
             guard isNew else { continue }
+            cancelledLanding.remove(entry.key)
             queue.clearResume(key: entry.key)
             foreground[entry.key]?.cancel()
             foreground[entry.key] = nil
@@ -433,7 +436,9 @@ public final class OfflineDownloads {
     /// "stop downloading": the task is cancelled, its resume data deleted, the entry dropped. A post-only media
     /// whose download was cancelled has no local record (nothing was added).
     func cancel(keys: [String]) {
+        for key in keys where landing.contains(key) { cancelledLanding.insert(key) }
         for entry in entries(forKeys: keys) {
+            if landing.contains(entry.key) { cancelledLanding.insert(entry.key) }
             // the entry goes first: the cancel's own failure event then finds nothing and is ignored
             queue.remove(entry.key)
             forget(entry.key)
@@ -449,6 +454,55 @@ public final class OfflineDownloads {
             }
             Telemetry.log(.info, .sync, "offline cancelled")
         }
+    }
+
+    /// Cancels every queued, downloading, or mid-landing entry matching any of the given keys, record IDs, media IDs,
+    /// session IDs, library file IDs, or remote URLs, plus any matching share-sheet `PendingOriginals` entries.
+    func cancelMatching(
+        keys: [String] = [], recordIDs: Set<String> = [], mediaIDs: Set<String> = [],
+        sessionIDs: Set<String> = [], libraryIDs: Set<String> = [], remoteURLs: Set<URL> = []
+    ) {
+        var wantedKeys = Set(keys)
+        for id in libraryIDs { wantedKeys.insert("f:\(id)") }
+        for id in recordIDs { wantedKeys.insert("l:\(id)") }
+        for id in sessionIDs { wantedKeys.insert("s:\(id)") }
+
+        var matchedKeys = Array(wantedKeys)
+        for entry in queue.all() {
+            if wantedKeys.contains(entry.key) || !wantedKeys.isDisjoint(with: entry.job.aliases) {
+                matchedKeys.append(entry.key)
+                continue
+            }
+            let hitTarget: Bool = switch entry.job.target {
+            case .existing(let id):
+                recordIDs.contains(id) || store.videos.first(where: { $0.id == id }).map { v in
+                    mediaIDs.contains(v.mediaID)
+                        || v.sessionID.map { sessionIDs.contains($0) } == true
+                        || v.libraryID.map { libraryIDs.contains($0) } == true
+                        || v.remoteURL.map { remoteURLs.contains($0) } == true
+                } == true
+            case .new(let n):
+                n.mediaID.map { mediaIDs.contains($0) } == true
+                    || n.sessionID.map { sessionIDs.contains($0) } == true
+                    || n.libraryID.map { libraryIDs.contains($0) } == true
+                    || n.remoteURL.map { remoteURLs.contains($0) } == true
+                    || n.publicURL.map { remoteURLs.contains($0) } == true
+            }
+            if hitTarget {
+                matchedKeys.append(entry.key)
+                continue
+            }
+            let hitSource = entry.job.sources.contains { src in
+                switch src {
+                case .studioSource(let sid): return sessionIDs.contains(sid)
+                case .libraryItem(let fid): return libraryIDs.contains(fid)
+                case .open(let url): return remoteURLs.contains(url)
+                }
+            }
+            if hitSource { matchedKeys.append(entry.key) }
+        }
+        if !matchedKeys.isEmpty { cancel(keys: matchedKeys) }
+        for sid in sessionIDs where !sid.isEmpty { pending?.cancel(session: sid) }
     }
 
     /// "stop all".
@@ -537,6 +591,9 @@ public final class OfflineDownloads {
             do {
                 return try await client.download(source, to: destination, progress: progress)
             } catch {
+                if Self.isCancellation(error) {
+                    try? FileManager.default.removeItem(at: destination)
+                }
                 last = error
                 guard OfflineSources.isGone(error) else { throw error }
             }
@@ -669,7 +726,10 @@ public final class OfflineDownloads {
     func land(_ key: String) async {
         guard !landing.contains(key), let entry = queue.entry(key), case .arrived(let file) = entry.state else { return }
         landing.insert(key)
-        defer { landing.remove(key) }
+        defer {
+            landing.remove(key)
+            cancelledLanding.remove(key)
+        }
         guard FileManager.default.fileExists(atPath: file.path) else {
             // the inbox was swept: fetch it again
             queue.update(key, now: clock.now()) { $0.state = .queued }
@@ -680,21 +740,39 @@ public final class OfflineDownloads {
         let isOwnSave = entry.job.origin == Self.saveOrigin
         // before the file lands: nothing racing the album's pass sees a "new save" (a save made here is one)
         if !isOwnSave { await markNotNew?(entry.job.notNewKeys(store: store)) }
+        guard !cancelledLanding.contains(key), queue.entry(key) != nil else {
+            try? FileManager.default.removeItem(at: file)
+            forget(key)
+            return
+        }
         let origin: AddOrigin = entry.job.isPulled ? .pulled : (isOwnSave ? .save : .keepOffline)
+        var landedID: String?
+        var landedMediaID: String?
         do {
             switch entry.job.target {
             case .existing(let id):
-                _ = try await store.attach(file: file, to: id, move: true, keep: true, origin: origin)
+                let video = try await store.attach(file: file, to: id, move: true, keep: true, origin: origin)
+                landedID = video.id
+                landedMediaID = video.mediaID
             case .new(let n):
                 // a made file the pull brings replaces this device's older one of the same kind first (R8, 13.7), so the
                 // new file takes the free name
                 if entry.job.isPulled { await replaceOlderMade(n) }
+                guard !cancelledLanding.contains(key), queue.entry(key) != nil else {
+                    try? FileManager.default.removeItem(at: file)
+                    forget(key)
+                    return
+                }
                 let video = try await store.add(
                     file: file, kind: n.kind, media: n.media, sessionID: n.sessionID, link: n.link, remoteURL: n.remoteURL,
                     move: true, publicURL: n.publicURL, mediaID: n.mediaID, clip: nil, keep: true, createdAt: n.createdAt,
                     origin: origin, role: n.role, itemIndex: n.itemIndex, madeFrom: n.madeFrom, madeSpec: n.madeSpec,
                     libraryID: n.libraryID, postItems: n.postItems)
-                if let title = n.title { await store.setTitle(title, media: video.mediaID) }
+                landedID = video.id
+                landedMediaID = video.mediaID
+                if let title = n.title, !cancelledLanding.contains(key), queue.entry(key) != nil {
+                    await store.setTitle(title, media: video.mediaID)
+                }
             }
         } catch OfflineStoreError.notFound {
             // the record was removed while it downloaded
@@ -703,6 +781,11 @@ public final class OfflineDownloads {
             forget(key)
             return
         } catch {
+            if cancelledLanding.contains(key) || queue.entry(key) == nil {
+                try? FileManager.default.removeItem(at: file)
+                forget(key)
+                return
+            }
             if OfflineSources.isDiskFull(error) {
                 try? FileManager.default.removeItem(at: file)
                 fail(key, .full)
@@ -713,6 +796,14 @@ public final class OfflineDownloads {
                     fail(key, .other((error as NSError).code))
                 }
             }
+            return
+        }
+        if cancelledLanding.contains(key) || queue.entry(key) == nil {
+            if let landedID {
+                await store.removeDeleted(ids: [landedID], mediaIDs: landedMediaID.map { [$0] } ?? [])
+            }
+            try? FileManager.default.removeItem(at: file)
+            forget(key)
             return
         }
         queue.remove(key)

@@ -861,6 +861,7 @@ public final class JobQueue {
         serverLine.release(id)                                          // whichever line it was in
         localLine.release(id)
         if job.pipeline !== idlePipeline {
+            job.pipeline.releaseStorePins()
             job.pipeline.jobEvent = nil
             ctx.liveRouter.unmute(job.pipeline)
         }

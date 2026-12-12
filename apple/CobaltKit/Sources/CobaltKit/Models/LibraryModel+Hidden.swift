@@ -126,12 +126,13 @@ extension LibraryModel {
     /// device hid or unhid a post. Cheap when little is hidden (one request); a long album is read again only when its
     /// count moved or after five minutes. Quiet: no spinner, a failure says nothing. The answer is dropped when this device
     /// changed the hidden posts (a hide, an unhide, a delete) while its pages were on their way.
-    func syncHiddenIndex(force: Bool = false) async {
-        guard ctx.capabilities.hidden, !hiddenLoading, !hiddenSyncing, !statusInFlight else { return }
+    @discardableResult
+    func syncHiddenIndex(force: Bool = false) async -> Bool {
+        guard ctx.capabilities.hidden, !hiddenLoading, !hiddenSyncing, !statusInFlight else { return false }
         let now = ctx.clock.now()
         let moved = hiddenCount != (hiddenSyncedCount ?? -1)
         let stale = hiddenSyncedAt.map { now.timeIntervalSince($0) > 300 } ?? true
-        guard force || moved || stale || hiddenCount <= Self.wholePageSize else { return }
+        guard force || moved || stale || hiddenCount <= Self.wholePageSize else { return false }
         hiddenSyncing = true
         defer { hiddenSyncing = false }
         let epoch = hiddenEpoch
@@ -139,7 +140,7 @@ extension LibraryModel {
         var cursor: String?
         var last: LibraryPage?
         repeat {
-            guard let page = try? await ctx.client.hiddenLibrary(cursor: cursor, limit: Self.wholePageSize) else { return }
+            guard let page = try? await ctx.client.hiddenLibrary(cursor: cursor, limit: Self.wholePageSize) else { return false }
             collected += page.posts
             cursor = page.next
             last = page
@@ -147,11 +148,12 @@ extension LibraryModel {
         } while cursor != nil && collected.count < Self.syncCap && !Task.isCancelled
         await afterHiddenRead?()
         // this device changed what is hidden meanwhile (or a request is on its way): that answer began before it
-        guard epoch == hiddenEpoch, !statusInFlight, var whole = last else { return }
+        guard epoch == hiddenEpoch, !statusInFlight, var whole = last else { return false }
         let complete = cursor == nil || last?.posts.isEmpty == true
         whole.posts = collected
         applyHidden(whole, replacing: true, authoritative: complete)
         hiddenSyncedAt = now
+        return complete
     }
 
     /// Previews: the album starts with these posts.

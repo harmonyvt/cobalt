@@ -53,6 +53,8 @@ actor SyncEngine {
     private var onDegraded: (@Sendable () async -> Void)?
     /// Reports what a pass did, for the sync status. Never changes what is sent or pulled.
     private var onActivity: (@Sendable (SyncActivity) async -> Void)?
+    /// Posts or individual files removed by the server during a pull, repull, or held-gone settlement.
+    private var onRemoteDeletes: (@Sendable (SyncApplyDelta) async -> Void)?
 
     func setCallbacks(
         snapshot: @escaping @Sendable (SyncLibrarySnapshot) async -> Void,
@@ -60,7 +62,8 @@ actor SyncEngine {
         acknowledged: @escaping @Sendable (SyncOp, SyncReceipt) async -> Void,
         refused: @escaping @Sendable (SyncOp, String) async -> Void,
         pullFailed: (@Sendable (any Error) async -> Void)? = nil,
-        degraded: (@Sendable () async -> Void)? = nil
+        degraded: (@Sendable () async -> Void)? = nil,
+        remoteDeletes: (@Sendable (SyncApplyDelta) async -> Void)? = nil
     ) {
         onSnapshot = snapshot
         onFallback = fallback
@@ -68,6 +71,7 @@ actor SyncEngine {
         onRefused = refused
         onPullFailed = pullFailed
         onDegraded = degraded
+        onRemoteDeletes = remoteDeletes
     }
 
     /// The status listens here. Leaving it unset (the tests, a caller that does not care) changes nothing.
@@ -144,6 +148,7 @@ actor SyncEngine {
             await signal(.refused(pending: pending))
         }
         for op in drained.settled { await onAcknowledged?(op, drained.receipts[op.opID] ?? .done) }
+        if !drained.remoteDeletes.isEmpty { await onRemoteDeletes?(drained.remoteDeletes) }
         await publish()
         schedule(drained.wake)
         do {
@@ -155,11 +160,17 @@ actor SyncEngine {
                 await signal(.passEnded(pending: await pendingCount()))
                 return
             }
+            let beforeReset = (await store.hasReadyMarker()) ? (try? await store.snapshot()) : nil
             await signal(.repull)
             try? await store.resetCursor()
             await publish()
             do {
-                try await pull(token: token)
+                try await pull(token: token, emitDeletes: false)
+                if token == generation, let beforeReset,
+                   let afterReset = try? await store.snapshot(), afterReset.caughtUp {
+                    let delta = Self.diffSnapshots(before: beforeReset, after: afterReset)
+                    if !delta.isEmpty { await onRemoteDeletes?(delta) }
+                }
             } catch SyncError.notDeployed {
                 await fallBack()
             } catch SyncError.cursorTooOld {
@@ -265,14 +276,15 @@ actor SyncEngine {
         (try? await store.pendingOps().count) ?? 0
     }
 
-    private func pull(token: Int) async throws {
+    private func pull(token: Int, emitDeletes: Bool = true) async throws {
         var since = await store.cursor()
         var pages = 0
         while pages < 1_000 {
             if token != generation { return }
             let page = try await transport.pull(since: since, limit: SyncContract.pageLimit)
             if token != generation { return }
-            try await store.apply(page)
+            let delta = try await store.apply(page)
+            if emitDeletes, !delta.isEmpty { await onRemoteDeletes?(delta) }
             await publish()
             pages += 1
             if !page.more || page.seq <= since { break }
@@ -280,6 +292,25 @@ actor SyncEngine {
         }
         pullFailures = 0
         await signal(.pulled)
+    }
+
+    /// Computes posts and files that vanished between a pre-410 snapshot and a caught-up repull snapshot.
+    /// Compares across visible + hidden together so posts that moved between visible and hidden are never treated as deleted.
+    private static func diffSnapshots(before: SyncLibrarySnapshot, after: SyncLibrarySnapshot) -> SyncApplyDelta {
+        let oldPosts = before.visible + before.hidden
+        let newByID = Dictionary((after.visible + after.hidden).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var delta = SyncApplyDelta()
+        for old in oldPosts {
+            guard let current = newByID[old.id] else {
+                delta.removedPosts.append(old)
+                continue
+            }
+            let currentFileIDs = Set(current.files.map(\.id))
+            for file in old.files where !currentFileIDs.contains(file.id) {
+                delta.removedFiles.append(.init(post: old, file: file))
+            }
+        }
+        return delta
     }
 
     private func publish() async {
@@ -318,6 +349,8 @@ struct OutboxDrain: Sendable {
     var receipts: [String: SyncReceipt] = [:]
     /// Why each refused op was refused, by op id (an error code where the server gave one).
     var reasons: [String: String] = [:]
+    /// Held `gone` deletes applied when the last op for a target settled or rolled back.
+    var remoteDeletes = SyncApplyDelta()
 }
 
 /// The life of one outbox row: send it, and only a refusal puts the post back.
@@ -340,7 +373,9 @@ enum OutboxDrainer {
             // Given up after a week. The server never took it, so the post goes back to what it was
             // and the owner is told, exactly as for a refusal: left alone, the device would keep
             // showing an edit (or a delete) that exists nowhere else.
-            _ = try? await store.rollback(expired)
+            if let rolled = try? await store.rollbackWithDelta(expired) {
+                result.remoteDeletes.merge(rolled.removed)
+            }
             result.refused.append(expired)
             result.reasons[expired.opID] = expiredReason
             Telemetry.log(.info, .sync, "outbox dropped", data: ["op": .string(expired.opID), "kind": .string(expired.kind.rawValue)])
@@ -360,7 +395,8 @@ enum OutboxDrainer {
             do {
                 let receipt = try await sender.send(op)
                 guard await isCurrent() else { break }
-                try await store.settle(op, post: receipt.post)
+                let settledDelta = try await store.settle(op, post: receipt.post)
+                result.remoteDeletes.merge(settledDelta)
                 result.acknowledged.append(op.opID)
                 result.settled.append(op)
                 if receipt != .done { result.receipts[op.opID] = receipt }
@@ -369,11 +405,15 @@ enum OutboxDrainer {
                 let outcome = MutationRetry.attempt(error, kind: op.kind)
                 switch outcome {
                 case .succeeded:
-                    try? await store.removeOp(op.opID)
+                    if let removedDelta = try? await store.removeOp(op.opID) {
+                        result.remoteDeletes.merge(removedDelta)
+                    }
                     result.acknowledged.append(op.opID)
                     result.settled.append(op)
                 case .refused:
-                    _ = try? await store.rollback(op)
+                    if let rolled = try? await store.rollbackWithDelta(op) {
+                        result.remoteDeletes.merge(rolled.removed)
+                    }
                     result.refused.append(op)
                     let reason = (error as? SyncError).flatMap { if case .refused(let why) = $0 { return why } else { return nil } } ?? String(describing: error)
                     result.reasons[op.opID] = reason
