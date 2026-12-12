@@ -66,6 +66,7 @@ struct TwitchStreamPage: View {
     @State private var inspectedEmote: TwitchInspectedEmote?
     @State private var pendingComposerEmote: TwitchEmoteInsertToken?
     @State private var emotePickerOpen = false
+    @State private var isFullscreen = false
     @State private var containerSize: CGSize = .zero
 
     private var store: TwitchStore { model.twitch }
@@ -117,11 +118,26 @@ struct TwitchStreamPage: View {
         #endif
     }
 
+    private var showsFullscreenButtons: Bool {
+        TwitchWatchLayout.shouldShowFullscreenButtons(
+            isFullscreen: isFullscreen,
+            buttonsVisible: model.settings.twitchFullscreenShowButtons
+        )
+    }
+
+    private var hidesSystemOverlays: Bool {
+        TwitchWatchLayout.shouldHideSystemOverlays(
+            isFullscreen: isFullscreen,
+            buttonsVisible: model.settings.twitchFullscreenShowButtons
+        )
+    }
+
     /// True on iOS in Half-Closed Tabletop posture (horizontal crease, video above / chat below) when watch
     /// action controls relocate off the top navigation bar into a centered bottom Liquid Glass pill below
     /// the chat composer, keeping the angled upper video half clean and controls within desk-resting reach.
     private var usesTabletopBottomDeck: Bool {
         #if os(iOS)
+        guard !isFullscreen else { return false }
         return TwitchWatchLayout.usesTabletopBottomControlDeck(
             ownsGlassHUD: ownsGlassHUD,
             isVerticalFold: activeFoldAxis == .vertical
@@ -197,14 +213,24 @@ struct TwitchStreamPage: View {
         }
         .preference(key: PaneMoreKey.self, value: moreActions)
         .preference(key: PaneFloatingHeaderKey.self, value: false)
-        .preference(key: PaneHidesChromeHeaderKey.self, value: ownsGlassHUD)
-        .preference(key: PaneShowsSystemToolbarKey.self, value: ownsGlassHUD)
+        .preference(
+            key: PaneHidesChromeHeaderKey.self,
+            value: TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: ownsGlassHUD, isFullscreen: isFullscreen)
+        )
+        .preference(
+            key: PaneShowsSystemToolbarKey.self,
+            value: TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: ownsGlassHUD, isFullscreen: isFullscreen)
+        )
         .toolbar {
-            if ownsGlassHUD {
+            if ownsGlassHUD && !isFullscreen {
                 watchToolbar
             }
         }
         .duoToolbarCompression(.prefersToolbarItems)
+        #if os(iOS)
+        .statusBarHidden(hidesSystemOverlays)
+        .persistentSystemOverlays(hidesSystemOverlays ? .hidden : .automatic)
+        #endif
         .onChange(of: title, initial: true) { pane.reportTitle(title, for: paneItem) }
         .onAppear {
             syncWatchSession()
@@ -219,10 +245,19 @@ struct TwitchStreamPage: View {
                 host.setMinimizedBarMode(false)
             }
         }
-        .onChange(of: shape) { _, _ in
+        .onChange(of: shape) { _, next in
+            if next == .bar && isFullscreen {
+                isFullscreen = false
+            }
             syncVisibilityAndBarMode()
         }
-        .onChange(of: pane.state) { _, _ in
+        .onChange(of: pane.state) { _, next in
+            if (next == .hidden || next == .bar) && isFullscreen {
+                isFullscreen = false
+            }
+            syncVisibilityAndBarMode()
+        }
+        .onChange(of: isFullscreen) { _, _ in
             syncVisibilityAndBarMode()
         }
         .onChange(of: sessionKey) { _, _ in
@@ -337,7 +372,37 @@ struct TwitchStreamPage: View {
     }
 
     private var isChatVisible: Bool {
-        shape != .bar && pane.state != .hidden
+        TwitchWatchLayout.shouldShowChat(
+            isBar: shape == .bar,
+            isPaneHidden: pane.state == .hidden,
+            isFullscreen: isFullscreen
+        )
+    }
+
+    private func enterFullscreen() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+            isFullscreen = true
+        }
+    }
+
+    private func exitFullscreen() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            isFullscreen = false
+        }
+    }
+
+    private func toggleFullscreen() {
+        if isFullscreen {
+            exitFullscreen()
+        } else {
+            enterFullscreen()
+        }
+    }
+
+    private func toggleFullscreenButtons() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+            model.settings.twitchFullscreenShowButtons.toggle()
+        }
     }
 
     private func syncVisibilityAndBarMode() {
@@ -467,6 +532,17 @@ struct TwitchStreamPage: View {
                 .duoVisibilityPriority(.automatic)
             }
 
+            ToolbarItem(placement: .primaryAction) {
+                DuoToolbarButton(
+                    title: Copy.Twitch.fullscreenEnter,
+                    systemImage: Symbol.Twitch.fullscreenEnter
+                ) {
+                    enterFullscreen()
+                }
+                .accessibilityIdentifier("twitch.toolbar.fullscreen")
+            }
+            .duoVisibilityPriority(.high)
+
             if host.canTogglePiP {
                 ToolbarItem(placement: .automatic) {
                     DuoToolbarButton(
@@ -545,6 +621,19 @@ struct TwitchStreamPage: View {
 
     @ViewBuilder
     private func watchOverflowMenuContent(includeDrafts: Bool) -> some View {
+        Button(
+            isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
+            systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
+        ) {
+            toggleFullscreen()
+        }
+        Button(
+            model.settings.twitchFullscreenShowButtons ? Copy.Twitch.hideButtons : Copy.Twitch.showButtons,
+            systemImage: model.settings.twitchFullscreenShowButtons ? Symbol.Twitch.hideButtons : Symbol.Twitch.showButtons
+        ) {
+            toggleFullscreenButtons()
+        }
+        Divider()
         if includeDrafts {
             let draftsTitle = clipStore.drafts.isEmpty
                 ? Copy.Twitch.drafts
@@ -849,6 +938,14 @@ struct TwitchStreamPage: View {
                         }
                     }
 
+                    tabletopDeckIconButton(
+                        title: Copy.Twitch.fullscreenEnter,
+                        systemImage: Symbol.Twitch.fullscreenEnter,
+                        accessibilityID: "twitch.tabletop.fullscreen"
+                    ) {
+                        enterFullscreen()
+                    }
+
                     Menu {
                         watchOverflowMenuContent(includeDrafts: true)
                     } label: {
@@ -1008,7 +1105,9 @@ struct TwitchStreamPage: View {
     /// - Folded / Tall: stacked video + chat, condensing stage cleanly when keyboard opens.
     private var adaptiveWatch: some View {
         Group {
-            if activeFoldAxis == .vertical {
+            if isFullscreen {
+                fullscreenWatchStage
+            } else if activeFoldAxis == .vertical {
                 // Half-Closed Tabletop: video stage above the crease, chat + full-width composer + dedicated bottom
                 // Liquid Glass watch control pill (Option A) strictly below the crease.
                 DuoSplit(ratio: keyboardOpen ? 0.42 : 0.5, axes: .vertical) {
@@ -1048,7 +1147,430 @@ struct TwitchStreamPage: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: keyboardOpen)
         .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: typingTrayOpen)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isFullscreen)
         .task(id: store.clipState) { await clearClipStateSoon() }
+    }
+
+    // MARK: - Fullscreen Watch Stage (Optional Floating Liquid Glass Buttons)
+
+    /// Full-bleed stream fullscreen stage for 1...4 streams with optional Clear Liquid Glass controls.
+    /// Tapping the live video surface (or toggling `Hide / Show Buttons`) smoothly shows or hides all controls
+    /// and remembers the preference across streams.
+    private var fullscreenWatchStage: some View {
+        let isSingleEmbed = !isDualStream && host.activeMode == .embed
+        return ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            videoStage(compactControls: true, maxHeight: nil, inFullscreen: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+
+            if showsFullscreenButtons {
+                VStack(spacing: 0) {
+                    MediaEdgeVignette(edge: .top, height: 92, intensity: 0.50)
+                    Spacer(minLength: 0)
+                    MediaEdgeVignette(edge: .bottom, height: 112, intensity: 0.56)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
+
+                VStack(spacing: 0) {
+                    fullscreenTopBar
+                    Spacer(minLength: 0)
+                    if let toast = clipStore.toast {
+                        clipSaveToast(toast)
+                            .padding(.bottom, 8)
+                    }
+                    fullscreenBottomControlDeck
+                }
+                .transition(.opacity)
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        if host.clipCapture.isRecording {
+                            recordingLiveBadge
+                                .allowsHitTesting(false)
+                        }
+                        if isSingleEmbed {
+                            Button(action: toggleFullscreenButtons) {
+                                Image(systemName: Symbol.Twitch.showButtons)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .mediaGlassCircle()
+                                    .frame(width: Metrics.hit, height: Metrics.hit)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(0.45)
+                            .accessibilityLabel(Copy.Twitch.showButtons)
+                            .accessibilityIdentifier("twitch.fullscreen.revealEmbedButtons")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+
+                    Spacer(minLength: 0)
+
+                    if let toast = clipStore.toast {
+                        clipSaveToast(toast)
+                            .padding(.bottom, 12)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            Button("") { exitFullscreen() }
+                .keyboardShortcut(.escape, modifiers: [])
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: showsFullscreenButtons)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("twitch.fullscreen.stage")
+    }
+
+    private var fullscreenTopBar: some View {
+        MediaGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: exitFullscreen) {
+                    Image(systemName: Symbol.Twitch.fullscreenExit)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .mediaGlassCircle()
+                        .frame(width: Metrics.hit, height: Metrics.hit)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Copy.Twitch.fullscreenExit)
+                .accessibilityLabel(Copy.Twitch.fullscreenExit)
+                .accessibilityIdentifier("twitch.fullscreen.exit")
+
+                if isDualStream, secondaryLogin != nil {
+                    fullscreenDualFocusCapsule
+                } else {
+                    HStack(spacing: 6) {
+                        if isLive {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: .red.opacity(0.75), radius: 3)
+                        }
+                        Text(title)
+                            .font(Font.cobalt(13, .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if holdsChannel, let stream = store.stream {
+                            Text("·")
+                                .font(Font.cobalt(11, .medium))
+                                .foregroundStyle(.white.opacity(0.55))
+                            Text(Copy.Twitch.viewers(stream.viewers))
+                                .font(Font.cobalt(11.5, .semibold, relativeTo: .caption).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.88))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .mediaGlassCapsule(interactive: false)
+                }
+
+                Spacer(minLength: 4)
+
+                if host.clipCapture.isRecording {
+                    recordingLiveBadge
+                        .allowsHitTesting(false)
+                }
+
+                if !isDualStream {
+                    TwitchModeMenu(host: host) {}
+                    TwitchDelayBadge(host: host) {}
+                }
+
+                Button(action: toggleFullscreenButtons) {
+                    Image(systemName: Symbol.Twitch.hideButtons)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .mediaGlassCircle()
+                        .frame(width: Metrics.hit, height: Metrics.hit)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Copy.Twitch.hideButtons)
+                .accessibilityLabel(Copy.Twitch.hideButtons)
+                .accessibilityIdentifier("twitch.fullscreen.toggleButtons")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+    }
+
+    private var fullscreenDualFocusCapsule: some View {
+        HStack(spacing: 4) {
+            fullscreenDualFocusChip(
+                slot: .primary,
+                name: primaryDisplayName,
+                accent: Color(dualRGB: TwitchChannelAccent.primaryDarkRGB),
+                accessibilityID: "twitch.fullscreen.focusPrimary"
+            )
+            fullscreenDualFocusChip(
+                slot: .secondary,
+                name: secondaryDisplayName,
+                accent: Color(dualRGB: TwitchChannelAccent.secondaryDarkRGB),
+                accessibilityID: "twitch.fullscreen.focusSecondary"
+            )
+        }
+        .padding(3)
+        .fixedSize(horizontal: true, vertical: false)
+        .mediaGlassCapsule(interactive: true)
+    }
+
+    private func fullscreenDualFocusChip(
+        slot: TwitchDualSlot,
+        name: String,
+        accent: Color,
+        accessibilityID: String
+    ) -> some View {
+        let isFocused = host.dualMixer.focusedSlot == slot
+        let isLouder = host.dualMixer.louderSlot == slot && !host.isMuted
+        return Button {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                host.setDualFocus(slot)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7, height: 7)
+                Text(name)
+                    .font(Font.cobalt(12.5, isFocused ? .semibold : .medium, relativeTo: .caption))
+                    .foregroundStyle(isFocused ? .white : .white.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 96)
+                if isLouder {
+                    Image(systemName: Symbol.Twitch.unmuted)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background {
+                if isFocused {
+                    Capsule()
+                        .fill(accent.opacity(0.24))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(accent.opacity(0.55), lineWidth: 0.75)
+                        }
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isFocused ? "\(name), \(Copy.Twitch.watchingNow)" : "\(name), \(Copy.Twitch.tapToFocus)")
+        .accessibilityIdentifier(accessibilityID)
+    }
+
+    private var fullscreenBottomControlDeck: some View {
+        MediaGlassGroup(spacing: 8) {
+            HStack(spacing: 2) {
+                if isDualStream {
+                    fullscreenDeckIconButton(
+                        title: Copy.Twitch.swapFocus,
+                        systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus,
+                        accessibilityID: "twitch.fullscreen.swapFocus"
+                    ) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                            if isMultiStream {
+                                host.cycleSpotlight(forward: true)
+                            } else {
+                                host.swapDualFocus()
+                            }
+                        }
+                    }
+
+                    let nextIsSplit = isMultiStream ? (host.multiStageMode == .spotlight) : (host.dualStageMode == .focusInset)
+                    fullscreenDeckIconButton(
+                        title: isMultiStream
+                            ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
+                            : (nextIsSplit ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset),
+                        systemImage: nextIsSplit ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout,
+                        accessibilityID: "twitch.fullscreen.layout"
+                    ) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                            if isMultiStream {
+                                host.toggleMultiStageMode()
+                            } else {
+                                host.toggleDualStageMode()
+                            }
+                        }
+                    }
+                } else {
+                    if host.canCaptureLocally {
+                        let clipDisabled = host.clipCapture.bufferedSeconds < 1 || host.clipCapture.isSaving
+                        fullscreenDeckIconButton(
+                            title: Copy.Twitch.clipLast(clipStore.selectedClipDuration),
+                            systemImage: Symbol.Twitch.clip,
+                            disabled: clipDisabled,
+                            accessibilityID: "twitch.fullscreen.localClip"
+                        ) {
+                            saveLocalClip()
+                        }
+
+                        fullscreenDeckRecordButton
+                    } else if store.canClip {
+                        fullscreenDeckIconButton(
+                            title: Copy.Twitch.clip,
+                            systemImage: Symbol.Twitch.clip,
+                            disabled: offline || store.clipState == .making,
+                            accessibilityID: "twitch.fullscreen.clip"
+                        ) {
+                            makeClip()
+                        }
+                    }
+                }
+
+                fullscreenDeckIconButton(
+                    title: host.isMuted ? Copy.Twitch.unmute : Copy.Twitch.mute,
+                    systemImage: host.isMuted ? Symbol.Twitch.muted : Symbol.Twitch.unmuted,
+                    accessibilityID: "twitch.fullscreen.mute"
+                ) {
+                    host.toggleMute()
+                }
+
+                fullscreenDeckIconButton(
+                    title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                    systemImage: showsPauseGlyph ? "pause.fill" : "play.fill",
+                    accessibilityID: "twitch.fullscreen.playpause"
+                ) {
+                    host.setPaused(showsPauseGlyph)
+                }
+
+                if host.canTogglePiP {
+                    fullscreenDeckIconButton(
+                        title: host.isPiPActive
+                            ? Copy.Twitch.pipExit
+                            : (isMultiStream ? Copy.Twitch.spotlightPiP : (isDualStream ? Copy.Twitch.dualPiP : Copy.Twitch.pipEnter)),
+                        systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter,
+                        accessibilityID: "twitch.fullscreen.pip"
+                    ) {
+                        host.togglePiP()
+                    }
+                }
+
+                if canAddMoreStreams {
+                    fullscreenDeckIconButton(
+                        title: isDualStream
+                            ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
+                            : Copy.Twitch.addSecondStream,
+                        systemImage: Symbol.Twitch.addStream,
+                        accessibilityID: "twitch.fullscreen.addStream"
+                    ) {
+                        streamPickerMode = .add
+                    }
+                }
+
+                Menu {
+                    watchOverflowMenuContent(includeDrafts: true)
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                        if clipStore.unreadCount > 0 {
+                            Circle()
+                                .fill(TwitchClipPalette.chatPurple)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 5, y: -4)
+                        }
+                    }
+                    .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Copy.Media.more)
+                .accessibilityIdentifier("twitch.fullscreen.more")
+            }
+            .padding(.horizontal, 6)
+            .mediaGlassCapsule(interactive: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("twitch.fullscreen.deck")
+    }
+
+    private func fullscreenDeckIconButton(
+        title: String,
+        systemImage: String,
+        tint: Color? = nil,
+        disabled: Bool = false,
+        accessibilityID: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(disabled ? Color.white.opacity(0.35) : (tint ?? Color.white))
+                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(accessibilityID)
+    }
+
+    private var fullscreenDeckRecordButton: some View {
+        let isRecording = host.clipCapture.isRecording
+        let disabled = !host.canCaptureLocally || host.clipCapture.isSaving
+        return Button(action: toggleLocalRecording) {
+            HStack(spacing: 5) {
+                Image(systemName: isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record)
+                    .font(.system(size: 16, weight: .semibold))
+                if isRecording {
+                    Text(TwitchClipDraftsSheet.clock(host.clipCapture.recordingSeconds))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(
+                disabled
+                    ? Color.white.opacity(0.35)
+                    : (isRecording ? TwitchClipPalette.recRed : Color.white)
+            )
+            .padding(.horizontal, isRecording ? 10 : 0)
+            .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+            .background {
+                if isRecording {
+                    Capsule()
+                        .fill(TwitchClipPalette.recRed.opacity(0.22))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(TwitchClipPalette.recRed.opacity(0.6), lineWidth: 0.75)
+                        }
+                        .padding(.vertical, 6)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat)
+        .accessibilityLabel(isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat)
+        .accessibilityIdentifier("twitch.fullscreen.record")
     }
 
     @ViewBuilder
@@ -1157,6 +1679,7 @@ struct TwitchStreamPage: View {
             onOpenDrafts: { showingDrafts = true },
             onClip: makeClip,
             onTVTap: { choosingTV = true },
+            onFullscreen: enterFullscreen,
             onStop: stop)
     }
 
@@ -1174,7 +1697,7 @@ struct TwitchStreamPage: View {
 
     /// Video / TV stage (single-stream `TwitchPlayer` or multi-stream `TwitchDualStage`).
     @ViewBuilder
-    private func videoStage(compactControls: Bool, maxHeight: CGFloat?) -> some View {
+    private func videoStage(compactControls: Bool, maxHeight: CGFloat?, inFullscreen: Bool = false) -> some View {
         if isDualStream {
             let namesMap = Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
             let stageHasVerticalCrease = activeFoldAxis == nil
@@ -1185,6 +1708,8 @@ struct TwitchStreamPage: View {
                 showsTopChrome: false,
                 compactChrome: compactControls,
                 hasVerticalCrease: stageHasVerticalCrease,
+                suppressOverlayHUD: inFullscreen,
+                onSurfaceTap: inFullscreen ? { toggleFullscreenButtons() } : nil,
                 onMinimize: { pane.close() },
                 onStop: stop,
                 onAddStream: { streamPickerMode = .add },
@@ -1196,60 +1721,62 @@ struct TwitchStreamPage: View {
             .frame(maxWidth: .infinity)
             .frame(maxHeight: maxHeight ?? .infinity)
         } else {
-            let showFloatingButtons = compactControls && !toolbarOwnsWatchControls
+            let showFloatingButtons = !inFullscreen && compactControls && !toolbarOwnsWatchControls
             ZStack {
                 if onTV {
                     CobaltColor.bg
-                    playerOrTV(compact: maxHeight != nil || compactControls)
+                    playerOrTV(compact: maxHeight != nil || compactControls, inFullscreen: inFullscreen)
                 } else {
                     Color.black
-                    player
+                    player(inFullscreen: inFullscreen)
                 }
 
-                if ownsGlassHUD {
-                    VStack(spacing: 0) {
-                        MediaEdgeVignette(edge: .top, height: compactControls ? 54 : 70, intensity: 0.36)
-                        Spacer(minLength: 0)
-                        if showFloatingButtons {
-                            MediaEdgeVignette(edge: .bottom, height: 64, intensity: 0.48)
-                        }
-                    }
-                    .allowsHitTesting(false)
-
-                    VStack(spacing: 0) {
-                        singleStreamChannelPill(compact: compactControls)
-                        Spacer(minLength: 0)
-                        if let toast = clipStore.toast {
-                            clipSaveToast(toast)
-                                .padding(.bottom, compactControls ? 4 : 10)
-                        }
-                        if showFloatingButtons {
-                            floatingCompactControls
-                        }
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        if host.clipCapture.isRecording {
-                            HStack {
-                                Spacer()
-                                recordingLiveBadge
+                if !inFullscreen {
+                    if ownsGlassHUD {
+                        VStack(spacing: 0) {
+                            MediaEdgeVignette(edge: .top, height: compactControls ? 54 : 70, intensity: 0.36)
+                            Spacer(minLength: 0)
+                            if showFloatingButtons {
+                                MediaEdgeVignette(edge: .bottom, height: 64, intensity: 0.48)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.top, 8)
                         }
-                        Spacer(minLength: 0)
-                        if let toast = clipStore.toast {
-                            clipSaveToast(toast)
-                                .padding(.bottom, compactControls ? 4 : 10)
+                        .allowsHitTesting(false)
+
+                        VStack(spacing: 0) {
+                            singleStreamChannelPill(compact: compactControls)
+                            Spacer(minLength: 0)
+                            if let toast = clipStore.toast {
+                                clipSaveToast(toast)
+                                    .padding(.bottom, compactControls ? 4 : 10)
+                            }
+                            if showFloatingButtons {
+                                floatingCompactControls
+                            }
                         }
-                        if showFloatingButtons {
-                            floatingCompactControls
+                    } else {
+                        VStack(spacing: 0) {
+                            if host.clipCapture.isRecording {
+                                HStack {
+                                    Spacer()
+                                    recordingLiveBadge
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                            }
+                            Spacer(minLength: 0)
+                            if let toast = clipStore.toast {
+                                clipSaveToast(toast)
+                                    .padding(.bottom, compactControls ? 4 : 10)
+                            }
+                            if showFloatingButtons {
+                                floatingCompactControls
+                            }
                         }
                     }
                 }
 
                 // Subtle 60s rolling buffer indicator along the bottom edge of the stream video
-                if host.canCaptureLocally && (host.clipCapture.bufferedSeconds > 0 || host.clipCapture.isRecording) {
+                if (!inFullscreen || showsFullscreenButtons) && host.canCaptureLocally && (host.clipCapture.bufferedSeconds > 0 || host.clipCapture.isRecording) {
                     VStack {
                         Spacer(minLength: 0)
                         rollingBufferStrip
@@ -1513,6 +2040,17 @@ struct TwitchStreamPage: View {
                     .accessibilityLabel(Copy.Twitch.watchOnTV)
                     .accessibilityIdentifier("twitch.tv")
                     #endif
+
+                    Button(action: enterFullscreen) {
+                        Image(systemName: Symbol.Twitch.fullscreenEnter)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: Metrics.hit, height: Metrics.hit)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Copy.Twitch.fullscreenEnter)
+                    .accessibilityIdentifier("twitch.compact.fullscreen")
                 }
                 .padding(.horizontal, 4)
                 .mediaGlassCapsule(interactive: false)
@@ -1685,7 +2223,14 @@ struct TwitchStreamPage: View {
 
     /// Secondary actions handed to `PaneChrome`'s header `⋯` menu (macOS / iPad split-column).
     private var moreActions: [PaneAction] {
-        var out: [PaneAction] = []
+        var out: [PaneAction] = [
+            PaneAction(
+                isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
+                systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
+            ) {
+                toggleFullscreen()
+            }
+        ]
         if isDualStream {
             if canAddMoreStreams {
                 out.append(PaneAction(
@@ -1857,22 +2402,26 @@ struct TwitchStreamPage: View {
     }
 
     /// The player, or while it plays on the TV, the card standing in for it.
-    @ViewBuilder private func playerOrTV(compact: Bool) -> some View {
+    @ViewBuilder private func playerOrTV(compact: Bool, inFullscreen: Bool = false) -> some View {
         #if os(iOS)
         if onTV {
             TwitchTVCard(model: model, compact: compact)
         } else {
-            player
+            player(inFullscreen: inFullscreen)
         }
         #else
-        player
+        player(inFullscreen: inFullscreen)
         #endif
     }
 
-    private var player: some View {
-        TwitchPlayer(channel: login)
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .frame(maxWidth: .infinity)
+    private func player(inFullscreen: Bool = false) -> some View {
+        TwitchPlayer(
+            channel: login,
+            showsDelay: !inFullscreen,
+            onSurfaceTap: inFullscreen ? { toggleFullscreenButtons() } : nil
+        )
+        .aspectRatio(16 / 9, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: inFullscreen ? .infinity : nil)
     }
 
     /// The bar's thumb: live focused/spotlighted stream in a 40 pt window (never demotes multi-stream to single!).
@@ -2255,6 +2804,7 @@ private struct TwitchStreamBar: View {
     let onOpenDrafts: () -> Void
     let onClip: () -> Void
     let onTVTap: () -> Void
+    let onFullscreen: () -> Void
     let onStop: () -> Void
 
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -2499,6 +3049,13 @@ private struct TwitchStreamBar: View {
                 .buttonStyle(.cobaltIcon(.small, tint: onTV ? TwitchTVPalette.tv : nil))
                 .accessibilityIdentifier("twitch.tv")
                 #endif
+
+                Button(action: onFullscreen) {
+                    Label(Copy.Twitch.fullscreenEnter, systemImage: Symbol.Twitch.fullscreenEnter)
+                }
+                .buttonStyle(.cobaltIcon(.small))
+                .help(Copy.Twitch.fullscreenEnter)
+                .accessibilityIdentifier("twitch.fullscreen")
 
                 if spreadStop {
                     Spacer(minLength: 4)

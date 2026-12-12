@@ -43,6 +43,10 @@ extension Symbol {
         static let audioOnly = "waveform"
         static let pipEnter = "pip.enter"
         static let pipExit = "pip.exit"
+        static let fullscreenEnter = "arrow.up.left.and.arrow.down.right"
+        static let fullscreenExit = "arrow.down.right.and.arrow.up.left"
+        static let showButtons = "eye"
+        static let hideButtons = "eye.slash"
         // dual stream
         static let addStream = "plus.rectangle.on.rectangle"
         static let watchAlongside = "rectangle.split.2x1"

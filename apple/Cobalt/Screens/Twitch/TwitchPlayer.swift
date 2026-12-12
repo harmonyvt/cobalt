@@ -4859,6 +4859,9 @@ private struct TwitchPopupWeb: NSViewRepresentable {
 struct TwitchPlayer: View {
     let channel: String
     var showsDelay = true
+    /// Optional override for tapping the live native video surface (used by fullscreen mode so a single
+    /// tap toggles the fullscreen buttons HUD cleanly without activating the embedded mini control bar).
+    var onSurfaceTap: (() -> Void)? = nil
 
     @Environment(Pane.self) private var pane: Pane?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4901,7 +4904,11 @@ struct TwitchPlayer: View {
 
             // Native-only interactive tap layer & state overlays. Never present in embed mode so Twitch's iframe receives all input.
             if isHolder, isNative {
-                if showsDelay {
+                if let onSurfaceTap {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { onSurfaceTap() }
+                } else if showsDelay {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture { toggleNativeControls() }

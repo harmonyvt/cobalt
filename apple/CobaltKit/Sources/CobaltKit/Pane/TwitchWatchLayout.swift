@@ -129,4 +129,31 @@ public enum TwitchWatchLayout: Equatable, Sendable {
     ) -> Bool {
         usesDeck && !keyboardOpen && !emotePickerOpen
     }
+
+    /// Whether `PaneChrome` should suppress its header bar (single-focus Glass HUD or stream fullscreen).
+    public static func shouldHideChromeHeader(ownsGlassHUD: Bool, isFullscreen: Bool) -> Bool {
+        ownsGlassHUD || isFullscreen
+    }
+
+    /// Whether `PaneChrome` should show the native system navigation toolbar.
+    /// Fullscreen hides the system toolbar so the video stage owns the entire viewport.
+    public static func shouldShowSystemToolbar(ownsGlassHUD: Bool, isFullscreen: Bool) -> Bool {
+        ownsGlassHUD && !isFullscreen
+    }
+
+    /// Whether live chat should stay subscribed/visible in the current watch state.
+    /// Fullscreen hides chat so the stream fills the screen without background chat rendering churn.
+    public static func shouldShowChat(isBar: Bool, isPaneHidden: Bool, isFullscreen: Bool) -> Bool {
+        !isBar && !isPaneHidden && !isFullscreen
+    }
+
+    /// Whether the optional floating Liquid Glass controls overlay should be shown in fullscreen.
+    public static func shouldShowFullscreenButtons(isFullscreen: Bool, buttonsVisible: Bool) -> Bool {
+        isFullscreen && buttonsVisible
+    }
+
+    /// Whether system chrome (status bar, home indicator) should be hidden for pure edge-to-edge fullscreen video.
+    public static func shouldHideSystemOverlays(isFullscreen: Bool, buttonsVisible: Bool) -> Bool {
+        isFullscreen && !buttonsVisible
+    }
 }

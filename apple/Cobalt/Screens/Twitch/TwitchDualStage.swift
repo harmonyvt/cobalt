@@ -19,6 +19,11 @@ struct TwitchDualStage: View {
     let showsTopChrome: Bool
     let compactChrome: Bool
     var hasVerticalCrease: Bool = false
+    /// When `true` (e.g. stream fullscreen with buttons hidden or owned by the fullscreen overlay),
+    /// hides `TwitchDualStage`'s own overlay HUD so the parent fullscreen shell controls visibility cleanly.
+    var suppressOverlayHUD: Bool = false
+    /// Optional tap override for hero/grid/split tiles (used by stream fullscreen to toggle fullscreen buttons).
+    var onSurfaceTap: (() -> Void)? = nil
     let onMinimize: () -> Void
     let onStop: () -> Void
     let onAddStream: () -> Void
@@ -209,6 +214,10 @@ struct TwitchDualStage: View {
         let hudVisible: Bool
     }
 
+    private var effectiveHUDVisible: Bool {
+        !suppressOverlayHUD && hudVisible
+    }
+
     private var stageLayoutAnimationKey: StageLayoutAnimationKey {
         StageLayoutAnimationKey(
             count: streamCount,
@@ -217,7 +226,7 @@ struct TwitchDualStage: View {
             dualFocused: mixer.focusedSlot,
             spotlight: multiMixer.spotlightSlot,
             hasVerticalCrease: hasVerticalCrease,
-            hudVisible: hudVisible
+            hudVisible: effectiveHUDVisible
         )
     }
 
@@ -238,7 +247,7 @@ struct TwitchDualStage: View {
             dualFocused: mixer.focusedSlot,
             spotlight: multiMixer.spotlightSlot,
             hasVerticalCrease: hasVerticalCrease,
-            hudVisible: hudVisible,
+            hudVisible: effectiveHUDVisible,
             compactChrome: compactChrome
         )
 
@@ -250,7 +259,7 @@ struct TwitchDualStage: View {
             dualFocused: mixer.focusedSlot,
             spotlight: multiMixer.spotlightSlot,
             hasVerticalCrease: hasVerticalCrease,
-            hudVisible: hudVisible,
+            hudVisible: effectiveHUDVisible,
             compactChrome: compactChrome
         ) {
             ForEach(activeSlots) { slot in
@@ -366,33 +375,35 @@ struct TwitchDualStage: View {
             }
 
             // Corner identity badge: speaker glyph ONLY on audible stream(s); tappable in Split & Grid modes.
-            VStack {
-                if heroAtBottomLeading { Spacer(minLength: 0) }
-                HStack(spacing: 4) {
-                    persistentIdentityBadge(
-                        slot: slot,
-                        compact: compact,
-                        isAudible: isAudible,
-                        isFocused: isFocused,
-                        tappable: geometry.tappableBadge
-                    )
-                    Spacer(minLength: 0)
+            if !suppressOverlayHUD {
+                VStack {
+                    if heroAtBottomLeading { Spacer(minLength: 0) }
+                    HStack(spacing: 4) {
+                        persistentIdentityBadge(
+                            slot: slot,
+                            compact: compact,
+                            isAudible: isAudible,
+                            isFocused: isFocused,
+                            tappable: geometry.tappableBadge
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    if !heroAtBottomLeading { Spacer(minLength: 0) }
                 }
-                if !heroAtBottomLeading { Spacer(minLength: 0) }
+                .padding(.horizontal, compact ? 6 : 10)
+                .padding(
+                    .top,
+                    heroAtBottomLeading
+                        ? 0
+                        : (compact ? 6 : (showsTopChrome && (geometry.role == .hero || isSplit) ? 56 : 8))
+                )
+                .padding(.bottom, heroAtBottomLeading ? (effectiveHUDVisible ? (compactChrome ? 62 : 74) : 14) : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: effectiveHUDVisible)
+                .allowsHitTesting(geometry.tappableBadge)
             }
-            .padding(.horizontal, compact ? 6 : 10)
-            .padding(
-                .top,
-                heroAtBottomLeading
-                    ? 0
-                    : (compact ? 6 : (showsTopChrome && (geometry.role == .hero || isSplit) ? 56 : 8))
-            )
-            .padding(.bottom, heroAtBottomLeading ? (hudVisible ? (compactChrome ? 62 : 74) : 14) : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: hudVisible)
-            .allowsHitTesting(geometry.tappableBadge)
 
             // Inset top-trailing swap glyph when HUD is visible
-            if isInset && hudVisible {
+            if isInset && effectiveHUDVisible {
                 VStack {
                     HStack {
                         Spacer(minLength: 0)
@@ -539,8 +550,11 @@ struct TwitchDualStage: View {
 
     @ViewBuilder
     private func overlayHUD(isSeparated: Bool) -> some View {
-        let showControls = isSeparated || hudVisible || host.isPiPActive || showingAudioMixerPopover
-        ZStack {
+        if suppressOverlayHUD {
+            EmptyView()
+        } else {
+            let showControls = isSeparated || hudVisible || host.isPiPActive || showingAudioMixerPopover
+            ZStack {
             if !isSeparated && showControls {
                 VStack(spacing: 0) {
                     MediaEdgeVignette(edge: .top, height: compactChrome ? 60 : 80, intensity: showsTopChrome ? 0.48 : 0.36)
@@ -568,6 +582,7 @@ struct TwitchDualStage: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showControls)
+        }
     }
 
     /// Lightweight Clear Liquid Glass `A · B` status pill shown in single-focus dual-stream mode when the system
@@ -1032,6 +1047,10 @@ struct TwitchDualStage: View {
     // MARK: - HUD Auto-Hide
 
     private func toggleHUD() {
+        if let onSurfaceTap {
+            onSurfaceTap()
+            return
+        }
         hudVisible.toggle()
         if hudVisible {
             scheduleHUDHide()

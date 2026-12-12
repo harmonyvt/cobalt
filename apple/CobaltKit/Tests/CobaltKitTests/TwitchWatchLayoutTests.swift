@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import CobaltKit
 
@@ -226,5 +227,54 @@ struct TwitchWatchLayoutTests {
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: true, emotePickerOpen: false))
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: false, emotePickerOpen: true))
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: false, keyboardOpen: false, emotePickerOpen: false))
+    }
+
+    @Test("fullscreen hides pane chrome, system toolbar, and chat while optionally showing floating buttons")
+    func fullscreenLayoutAndOverlayRules() {
+        // Chrome header: hidden whenever single-focus glass HUD owns the screen OR stream is fullscreen.
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: false, isFullscreen: true))
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: true, isFullscreen: true))
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: true, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: false, isFullscreen: false))
+
+        // System toolbar: visible for glass HUD only when NOT in fullscreen.
+        #expect(TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: true, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: true, isFullscreen: true))
+        #expect(!TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: false, isFullscreen: false))
+
+        // Chat visibility pauses while fullscreen, minimized to bar, or hidden.
+        #expect(TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: true))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: true, isPaneHidden: false, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: true, isFullscreen: false))
+
+        // Optional fullscreen buttons + system overlay hiding (status bar / home indicator).
+        #expect(TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: true, buttonsVisible: true))
+        #expect(!TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: true, buttonsVisible: false))
+        #expect(!TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: false, buttonsVisible: true))
+
+        #expect(TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: true, buttonsVisible: false))
+        #expect(!TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: true, buttonsVisible: true))
+        #expect(!TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: false, buttonsVisible: false))
+    }
+
+    @MainActor
+    @Test("twitchFullscreenShowButtons defaults to true and persists across toggles")
+    func fullscreenShowButtonsSettingPersists() {
+        let suiteName = "TwitchWatchLayoutTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults, keychain: .memory())
+        #expect(settings.twitchFullscreenShowButtons == true)
+
+        settings.twitchFullscreenShowButtons = false
+        #expect(settings.twitchFullscreenShowButtons == false)
+
+        let reloaded = Settings(defaults: defaults, keychain: .memory())
+        #expect(reloaded.twitchFullscreenShowButtons == false)
+
+        reloaded.twitchFullscreenShowButtons = true
+        #expect(reloaded.twitchFullscreenShowButtons == true)
     }
 }

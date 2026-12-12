@@ -756,6 +756,23 @@ public final class Settings {
 
     nonisolated static let localModelAllowCellularKey = "localModels.allowCellular"
 
+    /// Whether floating watch controls stay visible while watching a stream in fullscreen.
+    /// Defaults to `true` so controls (and the hide-buttons toggle) are discoverable on first entry;
+    /// tapping the video or toggling Show/Hide Buttons updates and remembers the user's choice.
+    public var twitchFullscreenShowButtons: Bool {
+        get {
+            access(keyPath: \.twitchFullscreenShowButtons)
+            return defaults.object(forKey: Settings.twitchFullscreenShowButtonsKey) as? Bool ?? true
+        }
+        set {
+            withMutation(keyPath: \.twitchFullscreenShowButtons) {
+                defaults.set(newValue, forKey: Settings.twitchFullscreenShowButtonsKey)
+            }
+        }
+    }
+
+    nonisolated static let twitchFullscreenShowButtonsKey = "twitch.fullscreenShowButtons"
+
     /// Current MLX inference policy assembled from persisted settings.
     public var localModelInferenceOptions: LocalModelInferenceOptions {
         LocalModelInferenceOptions(
