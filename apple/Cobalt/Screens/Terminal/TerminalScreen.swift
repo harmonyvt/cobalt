@@ -3,23 +3,35 @@ import SwiftUI
 
 /// Interactive on-device Linux workspace powered by Unkernel (rich `fx acp` chat + live xterm.js shell).
 ///
-/// - `.compact` width: single-pane `.principal` switcher (`chat` | `shell` | `activity` | `files`),
-///   hides TabView bar on iOS to reclaim ~83 pt, and floats `TerminalKeyBar` via `.safeAreaInset(edge: .bottom)`.
-/// - `.regular` width (iPhone Duo / iPad / Mac): fold-aware `DuoSplit(ratio: 0.62)` with `chat | shell`
-///   leading pane and collapsible `activity | files | runtime` trailing inspector.
+/// Option A ("Unified Twitch Glass HUD"):
+/// - Collapses stacked status + context pill bars into one native Liquid Glass toolbar pill on `.regular`
+///   widths (`● model · 512m ▾`) and a single slim glass HUD strip on `.compact` widths.
+/// - Fold- and keyboard-aware on iPhone Duo:
+///   - Unfolded Portrait: 56/44 split when reading; auto-stows the trailing inspector when the keyboard opens
+///     in Chat so the transcript + composer span full width.
+///   - Tabletop (horizontal crease): splits output/transcript above the crease and composer/keybar below.
+///   - Compact: single-pane `.principal` switcher (`chat | shell | activity | files`) with sheet Runtime Inspector.
 struct TerminalScreen: View {
     let model: AppModel
 
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.lifecycle) private var lifecycle
     @Environment(\.shell) private var shell
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ctrlSticky = false
     @State private var showRuntimePopover = false
+    @State private var showModelSwitcher = false
+    @State private var showModelPicker = false
     @State private var confirmRestart = false
     @State private var controller = TerminalWebController()
+    @State private var containerSize: CGSize = .zero
+    @State private var hostSize: CGSize = .zero
+    @State private var inspectorWidth: CGFloat = 0
+    @State private var reservedRegions: DuoReservedRegions = .empty
 
     private var store: UnkernelStore { model.unkernel }
     private var snap: UnkernelSnapshot { store.snapshot }
+    private var llmStatus: UnkernelLLMServerStatus { store.llmStatus }
 
     private var primaryPaneBinding: Binding<TerminalPrimaryPane> {
         Binding(
@@ -74,6 +86,53 @@ struct TerminalScreen: View {
         #endif
     }
 
+    /// Pure-SwiftUI keyboard detection matching `TwitchStreamPage` (zero NotificationCenter observers).
+    private var keyboardOpen: Bool {
+        #if os(iOS)
+        return hostSize.height > 0 && containerSize.height > 0 && (hostSize.height - containerSize.height) >= 120
+        #else
+        return false
+        #endif
+    }
+
+    private var activeFoldAxis: Axis? {
+        guard let div = reservedRegions.activeDivision else { return nil }
+        return div.width > div.height ? .vertical : .horizontal
+    }
+
+    private var isTabletopFold: Bool {
+        activeFoldAxis == .vertical
+    }
+
+    /// True when the unified model + VM HUD pill fits cleanly inside the native `.principal` toolbar
+    /// without needing a secondary strip below the navigation bar.
+    private var showsInlineToolbarHUD: Bool {
+        #if os(macOS)
+        return true
+        #else
+        let resolvedWidth = containerSize.width > 0 ? containerSize.width : hostSize.width
+        return isRegularLayout && resolvedWidth >= 500
+        #endif
+    }
+
+    /// On Duo portrait unfolded (`< 820 pt`), auto-stow the right inspector while the keyboard is open in Chat
+    /// so the user gets full-width reading and typing room without losing the 1-tap sidebar toggle.
+    private var autoStowsInspectorForKeyboard: Bool {
+        #if os(iOS)
+        return keyboardOpen
+            && containerSize.width > 0
+            && containerSize.width < 820
+            && store.terminalPrimaryPane == .chat
+            && !isTabletopFold
+        #else
+        return false
+        #endif
+    }
+
+    private var showsInspectorColumn: Bool {
+        store.showTerminalInspector && !autoStowsInspectorForKeyboard && !isTabletopFold
+    }
+
     private var isScreenAwakeActive: Bool {
         store.shouldKeepScreenAwake && model.settings.unkernelKeepScreenAwake
     }
@@ -86,9 +145,10 @@ struct TerminalScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            statusStrip
-
-            Divider().overlay(CobaltColor.hairline)
+            if !showsInlineToolbarHUD {
+                compactUnifiedHUDStrip
+                Divider().overlay(CobaltColor.hairline)
+            }
 
             if isRegularLayout {
                 regularWorkspace
@@ -97,6 +157,33 @@ struct TerminalScreen: View {
             }
         }
         .background(CobaltColor.bg)
+        .background {
+            // Keyboard-ignored full host size probe (matches TwitchStreamPage pure-SwiftUI keyboard detection).
+            Color.clear
+                .ignoresSafeArea(.keyboard)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                    if abs(size.width - hostSize.width) > 1 || abs(size.height - hostSize.height) > 1 {
+                        hostSize = size
+                    }
+                }
+        }
+        .background {
+            GeometryReader { proxy in
+                let regions = DuoReservedRegions.readCompat(from: proxy)
+                Color.clear
+                    .onChange(of: regions, initial: true) { _, next in
+                        if next != reservedRegions {
+                            reservedRegions = next
+                        }
+                    }
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            if abs(size.width - containerSize.width) > 1 || abs(size.height - containerSize.height) > 1 {
+                containerSize = size
+            }
+        }
+        .animation(reduceMotion ? nil : Motion.card, value: autoStowsInspectorForKeyboard)
         .navigationTitle("terminal")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -106,14 +193,40 @@ struct TerminalScreen: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 if isRegularLayout {
-                    Picker("workspace", selection: primaryPaneBinding) {
-                        Text("chat").tag(TerminalPrimaryPane.chat)
-                        Text("shell").tag(TerminalPrimaryPane.shell)
+                    HStack(spacing: 8) {
+                        Picker("workspace", selection: primaryPaneBinding) {
+                            Text("chat").tag(TerminalPrimaryPane.chat)
+                            Text("shell").tag(TerminalPrimaryPane.shell)
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(maxWidth: 148)
+                        .accessibilityIdentifier("terminal.mode.primary")
+
+                        if showsInlineToolbarHUD {
+                            unifiedToolbarHUDPill
+                            if let thermalPill = statusThermalPill {
+                                Button {
+                                    openRuntimeInspector()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: thermalPill.symbol)
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(thermalPill.color)
+                                        Text(thermalPill.label)
+                                            .font(CobaltType.badge)
+                                            .foregroundStyle(CobaltColor.text)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 26)
+                                    .glassEffect(.regular.tint(thermalPill.color.opacity(0.18)).interactive(), in: .capsule)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("terminal.hud.thermal")
+                            }
+                        }
                     }
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(maxWidth: 164)
-                    .accessibilityIdentifier("terminal.mode.primary")
                 } else {
                     Picker("mode", selection: compactPaneBinding) {
                         Text("chat").tag(TerminalCompactPane.chat)
@@ -144,6 +257,43 @@ struct TerminalScreen: View {
             }
 
             DuoOverflowToolbarMenu("more") {
+                if store.terminalPrimaryPane == .chat || (!isRegularLayout && store.terminalCompactPane == .chat) {
+                    Button("new fx chat", systemImage: Symbol.reset) {
+                        Task { await resetFxConversation() }
+                    }
+                    .disabled(store.acp.snapshot.isActive || (store.acp.snapshot.messages.isEmpty && store.acp.snapshot.state == .idle))
+
+                    Button("switch local model", systemImage: "sparkles") {
+                        showModelSwitcher = true
+                    }
+
+                    Divider()
+                }
+
+                Button(
+                    snap.mcpPaused ? "resume mcp tools" : "pause mcp tools",
+                    systemImage: snap.mcpPaused ? "play.fill" : "pause.fill"
+                ) {
+                    let nextPaused = !snap.mcpPaused
+                    Breadcrumbs.add("terminal.mcp_pause", ["paused": .bool(nextPaused)])
+                    Task { await store.setMCPPaused(nextPaused) }
+                }
+
+                if llmStatus.mlxStatus.loadedInMemory {
+                    Button("unload local weights", systemImage: "eject.fill") {
+                        Task {
+                            await model.localModels.evictLoadedWeights()
+                            await store.refreshLLMStatus()
+                        }
+                    }
+                }
+
+                Button("runtime inspector", systemImage: "cpu") {
+                    openRuntimeInspector()
+                }
+
+                Divider()
+
                 Button("smaller text (\(max(10, store.terminalFontSize - 1))pt)", systemImage: "textformat.size.smaller") {
                     store.terminalFontSize = max(10, store.terminalFontSize - 1)
                 }
@@ -153,12 +303,6 @@ struct TerminalScreen: View {
                     store.terminalFontSize = min(18, store.terminalFontSize + 1)
                 }
                 .disabled(store.terminalFontSize >= 18)
-
-                Divider()
-
-                Button("runtime inspector", systemImage: "cpu") {
-                    openRuntimeInspector()
-                }
 
                 Button("clear terminal", systemImage: "eraser") {
                     controller.clear()
@@ -180,6 +324,9 @@ struct TerminalScreen: View {
             #if os(iOS)
             .presentationDetents([.medium, .large])
             #endif
+        }
+        .sheet(isPresented: $showModelPicker) {
+            LocalModelPickerView(model: model)
         }
         .confirmationDialog(
             "restart linux vm?",
@@ -236,108 +383,167 @@ struct TerminalScreen: View {
         }
     }
 
-    // MARK: - Slim 34 pt Status Strip
+    // MARK: - Option A Unified Liquid Glass HUD Pill (Toolbar)
 
-    private var statusStrip: some View {
-        MediaGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
-                // VM state pill -> opens Runtime Inspector (or focuses runtime tab when inspector is open)
-                Button {
-                    openRuntimeInspector()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(vmStateColor)
-                            .frame(width: 6, height: 6)
-                        Text(vmStateLabel)
-                            .font(CobaltType.badge)
-                            .monospacedDigit()
-                            .foregroundStyle(CobaltColor.text)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .mediaGlassCapsule(
-                        interactive: true,
-                        tint: snap.state == .imageMissing ? CobaltColor.collection.opacity(0.24) : nil
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("terminal.hud.vmState")
+    private var unifiedToolbarHUDPill: some View {
+        let preset = model.settings.unkernelLLMPreset
+        let modelTitle = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        let liveBadge = TerminalLLMStatusFormatter.livePhaseBadge(status: llmStatus)
+        let dotColor = hudIndicatorColor(preset: preset)
 
-                // Single MCP status pill -> one-tap pause/resume kill switch
-                Button {
-                    let nextPaused = !snap.mcpPaused
-                    Breadcrumbs.add("terminal.mcp_pause", ["paused": .bool(nextPaused)])
-                    Task { await store.setMCPPaused(nextPaused) }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: snap.mcpPaused ? "pause.fill" : "bolt.horizontal.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(mcpPillColor)
-                        Text(mcpPillLabel)
-                            .font(CobaltType.badge)
-                            .foregroundStyle(CobaltColor.text)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .mediaGlassCapsule(
-                        interactive: true,
-                        tint: snap.mcpPaused ? CobaltColor.collection.opacity(0.28) : nil
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("terminal.hud.mcpStatus")
+        return Button(action: {
+            showModelSwitcher = true
+        }) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
 
-                Spacer(minLength: 4)
+                Text(modelTitle)
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 132, alignment: .leading)
 
-                if let thermalPill = statusThermalPill {
-                    Button {
-                        openRuntimeInspector()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: thermalPill.symbol)
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(thermalPill.color)
-                            Text(thermalPill.label)
-                                .font(CobaltType.badge)
-                                .foregroundStyle(CobaltColor.text)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .mediaGlassCapsule(
-                            interactive: true,
-                            tint: thermalPill.color.opacity(0.22)
+                Text("·")
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.caption.opacity(0.6))
+
+                if let liveBadge {
+                    Text(liveBadge)
+                        .font(CobaltType.badge)
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            TerminalLLMStatusFormatter.hasError(status: llmStatus)
+                                ? CobaltColor.errorText
+                                : CobaltColor.collection
                         )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("terminal.hud.thermal")
+                        .lineLimit(1)
+                } else {
+                    Text(vmCompactMetric)
+                        .font(CobaltType.badge)
+                        .monospacedDigit()
+                        .foregroundStyle(CobaltColor.caption)
+                        .lineLimit(1)
                 }
 
                 if isScreenAwakeActive {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sun.max.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(CobaltColor.collection)
-                        Text("awake")
-                            .font(CobaltType.badge)
-                            .foregroundStyle(CobaltColor.text)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .mediaGlassCapsule(
-                        interactive: false,
-                        tint: CobaltColor.collection.opacity(0.18)
-                    )
-                    .accessibilityIdentifier("terminal.hud.awake")
+                    Image(systemName: "sun.max.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(CobaltColor.collection)
+                        .accessibilityLabel("screen awake")
                 }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(CobaltColor.caption)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showModelSwitcher) {
+            LocalModelQuickSwitcherPopover(
+                model: model,
+                onManageModels: { showModelPicker = true },
+                onOpenRuntime: { openRuntimeInspector() },
+                onDismiss: { showModelSwitcher = false }
+            )
+            .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityIdentifier("terminal.fx.llmBadge")
+    }
+
+    // MARK: - Single Slim HUD Strip (Compact iPhone / Narrow Windows Only)
+
+    private var compactUnifiedHUDStrip: some View {
+        let preset = model.settings.unkernelLLMPreset
+        let modelTitle = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        let dotColor = hudIndicatorColor(preset: preset)
+
+        return HStack(spacing: 6) {
+            // Model + live status switcher pill (native regular Liquid Glass — crisp in Light & Dark)
+            Button {
+                showModelSwitcher = true
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                    Text(modelTitle)
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(CobaltColor.caption)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showModelSwitcher) {
+                LocalModelQuickSwitcherPopover(
+                    model: model,
+                    onManageModels: { showModelPicker = true },
+                    onOpenRuntime: { openRuntimeInspector() },
+                    onDismiss: { showModelSwitcher = false }
+                )
+                .presentationCompactAdaptation(.popover)
+            }
+            .accessibilityIdentifier("terminal.fx.llmBadge")
+
+            Spacer(minLength: 4)
+
+            // Compact VM pill -> Runtime Inspector
+            Button {
+                openRuntimeInspector()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(vmStateColor)
+                        .frame(width: 6, height: 6)
+                    Text(vmCompactMetric)
+                        .font(CobaltType.badge)
+                        .monospacedDigit()
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("terminal.hud.vmState")
+
+            // Compact MCP kill-switch pill
+            Button {
+                let nextPaused = !snap.mcpPaused
+                Breadcrumbs.add("terminal.mcp_pause", ["paused": .bool(nextPaused)])
+                Task { await store.setMCPPaused(nextPaused) }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: snap.mcpPaused ? "pause.fill" : "bolt.horizontal.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(mcpPillColor)
+                    Text(mcpCompactLabel)
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("terminal.hud.mcpStatus")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
         .background(CobaltColor.bg)
     }
 
@@ -345,8 +551,9 @@ struct TerminalScreen: View {
 
     @ViewBuilder
     private var regularWorkspace: some View {
-        if store.showTerminalInspector {
-            DuoSplit(ratio: 0.57, axes: [.horizontal, .vertical], spacing: 0) {
+        if showsInspectorColumn {
+            let splitRatio: CGFloat = (containerSize.width > 0 && containerSize.width < 820) ? 0.56 : 0.62
+            DuoSplit(ratio: splitRatio, axes: [.horizontal, .vertical], spacing: 0) {
                 primaryPaneContent
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             } secondary: {
@@ -370,11 +577,13 @@ struct TerminalScreen: View {
     }
 
     private var trailingInspectorPane: some View {
-        VStack(spacing: 0) {
+        let useShortTabs = inspectorWidth > 0 && inspectorWidth < 310
+
+        return VStack(spacing: 0) {
             Picker("inspector", selection: inspectorPaneBinding) {
-                Text("activity").tag(TerminalInspectorPane.activity)
+                Text(useShortTabs ? "log" : "activity").tag(TerminalInspectorPane.activity)
                 Text("files").tag(TerminalInspectorPane.files)
-                Text("runtime").tag(TerminalInspectorPane.runtime)
+                Text(useShortTabs ? "vm" : "runtime").tag(TerminalInspectorPane.runtime)
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
@@ -399,6 +608,11 @@ struct TerminalScreen: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(CobaltColor.bg)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if abs(width - inspectorWidth) > 1 {
+                inspectorWidth = width
+            }
+        }
     }
 
     @ViewBuilder
@@ -422,58 +636,89 @@ struct TerminalScreen: View {
     private var fxChatPane: some View {
         TerminalFxChatView(
             model: model,
+            isTabletopFold: isTabletopFold,
             onOpenInShell: {
                 switchToSection(.shell)
             },
             onOpenInFiles: {
                 switchToSection(.files)
+            },
+            onOpenRuntime: {
+                openRuntimeInspector()
+            },
+            onSwitchModel: {
+                showModelSwitcher = true
             }
         )
     }
 
+    @ViewBuilder
     private var shellPane: some View {
-        TerminalXtermPane(
-            model: model,
-            selectedSessionId: selectedSessionIdBinding,
-            fontSize: fontSizeBinding,
-            ctrlSticky: $ctrlSticky,
-            controller: controller
-        )
-        #if os(iOS)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.selectedPTYSessionId != nil {
-                TerminalKeyBar(
+        if isTabletopFold {
+            // Half-Closed Tabletop: live xterm above the crease, touch key bar + quick controls below the crease.
+            DuoSplit(ratio: 0.56, axes: .vertical, spacing: 0) {
+                TerminalXtermPane(
+                    model: model,
+                    selectedSessionId: selectedSessionIdBinding,
+                    fontSize: fontSizeBinding,
                     ctrlSticky: $ctrlSticky,
-                    onSendText: { text in
-                        sendTextToActiveSession(text)
-                    },
-                    onSendControl: { sig in
-                        sendControlToActiveSession(sig)
-                    },
-                    onClear: {
-                        controller.clear()
-                    },
-                    onPaste: {
-                        Task {
-                            let items = await Pasteboard.contentsOffMain()
-                            let pasted = items.compactMap { item -> String? in
-                                if case let .text(str) = item { return str }
-                                if case let .link(url) = item { return url.absoluteString }
-                                return nil
-                            }.joined(separator: "\n")
-                            if !pasted.isEmpty {
-                                sendTextToActiveSession(pasted)
-                            }
-                        }
-                    },
-                    onDismissKeyboard: {
-                        ctrlSticky = false
-                        controller.blur()
-                    }
+                    controller: controller
                 )
+            } secondary: {
+                VStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    #if os(iOS)
+                    if store.selectedPTYSessionId != nil {
+                        TerminalKeyBar(
+                            ctrlSticky: $ctrlSticky,
+                            onSendText: { sendTextToActiveSession($0) },
+                            onSendControl: { sendControlToActiveSession($0) },
+                            onClear: { controller.clear() },
+                            onPaste: pasteIntoActiveSession,
+                            onDismissKeyboard: {
+                                ctrlSticky = false
+                                controller.blur()
+                            }
+                        )
+                    }
+                    #endif
+                }
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CobaltColor.surface)
             }
+        } else {
+            TerminalXtermPane(
+                model: model,
+                selectedSessionId: selectedSessionIdBinding,
+                fontSize: fontSizeBinding,
+                ctrlSticky: $ctrlSticky,
+                controller: controller
+            )
+            #if os(iOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if store.selectedPTYSessionId != nil {
+                    TerminalKeyBar(
+                        ctrlSticky: $ctrlSticky,
+                        onSendText: { text in
+                            sendTextToActiveSession(text)
+                        },
+                        onSendControl: { sig in
+                            sendControlToActiveSession(sig)
+                        },
+                        onClear: {
+                            controller.clear()
+                        },
+                        onPaste: pasteIntoActiveSession,
+                        onDismissKeyboard: {
+                            ctrlSticky = false
+                            controller.blur()
+                        }
+                    )
+                }
+            }
+            #endif
         }
-        #endif
     }
 
     // MARK: - Helpers
@@ -499,9 +744,8 @@ struct TerminalScreen: View {
             store.terminalInspectorPane = .files
             if isRegularLayout && !store.showTerminalInspector { store.showTerminalInspector = true }
         case .runtime:
-            if isRegularLayout {
+            if isRegularLayout && showsInspectorColumn {
                 store.terminalInspectorPane = .runtime
-                if !store.showTerminalInspector { store.showTerminalInspector = true }
             } else {
                 showRuntimePopover = true
             }
@@ -530,11 +774,20 @@ struct TerminalScreen: View {
     }
 
     private func openRuntimeInspector() {
-        if isRegularLayout && store.showTerminalInspector {
+        if isRegularLayout && showsInspectorColumn {
             store.terminalInspectorPane = .runtime
         } else {
             showRuntimePopover = true
         }
+    }
+
+    private func resetFxConversation() async {
+        if store.acp.snapshot.state == .idle || store.acp.snapshot.state == .closed || store.acp.snapshot.state == .errored {
+            await store.acp.disconnect()
+        } else {
+            _ = try? await store.acp.resetSession()
+        }
+        await store.clearLLMError()
     }
 
     private func requestRestart() {
@@ -579,6 +832,20 @@ struct TerminalScreen: View {
         return queued
     }
 
+    private func pasteIntoActiveSession() {
+        Task {
+            let items = await Pasteboard.contentsOffMain()
+            let pasted = items.compactMap { item -> String? in
+                if case let .text(str) = item { return str }
+                if case let .link(url) = item { return url.absoluteString }
+                return nil
+            }.joined(separator: "\n")
+            if !pasted.isEmpty {
+                sendTextToActiveSession(pasted)
+            }
+        }
+    }
+
     private func sendTextToActiveSession(_ text: String) {
         if controller.webView != nil {
             controller.sendText(text)
@@ -604,24 +871,35 @@ struct TerminalScreen: View {
         }
     }
 
-    private var vmStateLabel: String {
+    private func hudIndicatorColor(preset: UnkernelLLMProviderPreset) -> Color {
+        if TerminalLLMStatusFormatter.hasError(status: llmStatus) || snap.state == .crashed || snap.state == .throttled {
+            return CobaltColor.errorText
+        }
+        if llmStatus.turnTelemetry.phase.isInFlight || snap.state == .booting || snap.state == .imageMissing {
+            return CobaltColor.collection
+        }
+        let llmReady = TerminalLLMStatusFormatter.isReady(preset: preset, status: llmStatus)
+        return (llmReady && snap.state.isReady) ? CobaltColor.success : CobaltColor.collection
+    }
+
+    private var vmCompactMetric: String {
         switch snap.state {
         case .running, .warm:
-            return snap.ramMB > 0 ? "warm · \(snap.ramMB)m" : "warm"
+            return snap.ramMB > 0 ? "\(snap.ramMB)m" : "warm"
         case .imageMissing:
-            return "setup needed"
+            return "setup"
         case .booting:
-            return "booting"
+            return "boot…"
         case .cold:
             return "cold"
         case .suspended:
-            return "sleeping"
+            return "sleep"
         case .throttled:
             return "throttled"
         case .crashed:
             return "crashed"
         case .unsupported:
-            return "unsupported"
+            return "n/a"
         }
     }
 
@@ -634,15 +912,15 @@ struct TerminalScreen: View {
         }
     }
 
-    private var mcpPillLabel: String {
-        if snap.mcpPaused { return "mcp paused" }
+    private var mcpCompactLabel: String {
+        if snap.mcpPaused { return "paused" }
         let localOn = store.localMcpStatus.running
         let relayOn = store.relaySnapshot.state == .connected
         switch (localOn, relayOn) {
-        case (true, true): return "mcp · both"
-        case (true, false): return "mcp · local"
-        case (false, true): return "mcp · relay"
-        case (false, false): return "mcp · off"
+        case (true, true): return "mcp+"
+        case (true, false): return "mcp"
+        case (false, true): return "relay"
+        case (false, false): return "mcp off"
         }
     }
 

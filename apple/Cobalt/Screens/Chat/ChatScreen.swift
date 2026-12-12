@@ -32,6 +32,12 @@ struct ChatScreen: View {
         model.selectedTab = .terminal
     }
 
+    private func openLocalShell() {
+        Breadcrumbs.add("unkernel.entry", ["from": .string("chat_shell")])
+        model.unkernel.desiredTerminalSection = "shell"
+        model.selectedTab = .terminal
+    }
+
     private enum Phase { case loading, failed(ChatStore.ChatFailure), empty, list }
 
     private var phase: Phase {
@@ -185,9 +191,16 @@ struct ChatScreen: View {
         List {
             if canOpenLocalFx {
                 LocalFxChatRow(
+                    modelBadge: TerminalLLMStatusFormatter.toolbarBadge(
+                        preset: model.settings.unkernelLLMPreset,
+                        status: model.unkernel.llmStatus
+                    ),
+                    livePhase: TerminalLLMStatusFormatter.livePhaseBadge(status: model.unkernel.llmStatus),
+                    hasError: TerminalLLMStatusFormatter.hasError(status: model.unkernel.llmStatus),
                     statusLine: UnkernelNavStatus.statusLine(for: model.unkernel),
                     isActive: model.unkernel.acp.snapshot.isActive,
-                    action: openLocalFxChat
+                    onOpenChat: openLocalFxChat,
+                    onOpenShell: openLocalShell
                 )
             }
             if case .failed = store.state {
@@ -270,54 +283,83 @@ struct ChatThreadRow: View {
     }
 }
 
-/// Pinned entry row at the top of the Chat list to jump straight into on-device `fx acp` Linux chat.
+/// Pinned entry row at the top of the Chat list to jump straight into on-device `fx acp` Linux chat or live shell,
+/// echoing the live model/phase transparency of `TerminalScreen`.
 private struct LocalFxChatRow: View {
+    let modelBadge: String
+    let livePhase: String?
+    let hasError: Bool
     let statusLine: String
     let isActive: Bool
-    let action: () -> Void
+    let onOpenChat: () -> Void
+    let onOpenShell: () -> Void
+
+    private var indicatorColor: Color {
+        if hasError { return CobaltColor.errorText }
+        if isActive || livePhase != nil { return CobaltColor.collection }
+        return CobaltColor.success
+    }
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: Symbol.PhoneNav.terminal)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isActive ? CobaltColor.success : CobaltColor.text)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        (isActive ? CobaltColor.success : CobaltColor.text).opacity(0.10),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    )
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("local fx")
-                            .font(CobaltType.bodySemibold)
-                            .foregroundStyle(CobaltColor.text)
-                        Text("on-device linux")
-                            .font(CobaltType.badge)
-                            .foregroundStyle(isActive ? CobaltColor.success : CobaltColor.caption)
+        HStack(spacing: 10) {
+            Button(action: onOpenChat) {
+                HStack(spacing: 12) {
+                    Image(systemName: Symbol.PhoneNav.terminal)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(hasError ? CobaltColor.errorText : (isActive ? CobaltColor.success : CobaltColor.text))
+                        .frame(width: 34, height: 34)
+                        .background(
+                            (hasError ? CobaltColor.errorText : (isActive ? CobaltColor.success : CobaltColor.text)).opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("local fx")
+                                .font(CobaltType.bodySemibold)
+                                .foregroundStyle(CobaltColor.text)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(indicatorColor)
+                                    .frame(width: 5, height: 5)
+                                Text(livePhase ?? modelBadge)
+                                    .font(CobaltType.badge)
+                                    .foregroundStyle(hasError ? CobaltColor.errorText : CobaltColor.caption)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(CobaltColor.surface, in: Capsule())
+                        }
+                        Text(statusLine)
+                            .font(CobaltType.captionSmall)
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(1)
                     }
-                    Text(statusLine)
-                        .font(CobaltType.captionSmall)
-                        .foregroundStyle(CobaltColor.caption)
-                        .lineLimit(1)
+                    Spacer(minLength: 4)
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(CobaltColor.caption.opacity(0.75))
-                    .accessibilityHidden(true)
+                .padding(.vertical, 6)
+                .frame(minHeight: Metrics.hit)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 6)
-            .frame(minHeight: Metrics.hit)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            Button(action: onOpenShell) {
+                Text("shell")
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.text)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("open linux shell")
+            .accessibilityIdentifier("chat.localFx.shell")
         }
-        .buttonStyle(.plain)
         .listRowBackground(Color.clear)
         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("local fx, on-device linux, \(statusLine)")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.localFx.row")
     }
 }

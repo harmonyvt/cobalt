@@ -96,8 +96,26 @@ struct TerminalMediaPlayerView: View {
 
 // MARK: - Local LLM Status Formatting
 
-/// Shared formatting for `UnkernelLLMServerStatus` across `TerminalFxChatView` and `TerminalRuntimePopover`.
+/// Shared formatting for `UnkernelLLMServerStatus` across `TerminalFxChatView`, `TerminalScreen`, and `TerminalRuntimePopover`.
 enum TerminalLLMStatusFormatter {
+    /// Concise model name tailored for the unified toolbar HUD pill (no redundant `ternary` prefix or context suffix).
+    static func toolbarBadge(preset: UnkernelLLMProviderPreset, status: UnkernelLLMServerStatus) -> String {
+        switch preset {
+        case .appleLocal:
+            return status.appleStatus.available ? "apple local" : "apple · off"
+        case .onDeviceMLX:
+            if status.mlxStatus.ready, let name = status.mlxStatus.displayName {
+                return compactDisplayName(name)
+            }
+            return "mlx · unset"
+        case .macLan:
+            let shortModel = shortModelName(status.lanModelName)
+            return status.lanBaseURL != nil ? "lan · \(shortModel)" : "lan · unset"
+        case .cloud:
+            return "cloud"
+        }
+    }
+
     static func shortBadge(preset: UnkernelLLMProviderPreset, status: UnkernelLLMServerStatus) -> String {
         switch preset {
         case .appleLocal:
@@ -118,6 +136,34 @@ enum TerminalLLMStatusFormatter {
         case .cloud:
             return "cloud"
         }
+    }
+
+    /// Compact live turn status badge (e.g., `"loading weights"`, `"24.8 tok/s"`, `"error"`), or `nil` when idle.
+    static func livePhaseBadge(status: UnkernelLLMServerStatus) -> String? {
+        switch status.turnTelemetry.phase {
+        case .idle:
+            return nil
+        case let .loadingWeights(_, progress):
+            if let progress {
+                return "loading \(Int((progress * 100).rounded()))%"
+            }
+            return "loading weights"
+        case .prefilling:
+            return "thinking"
+        case let .streaming(_, tps):
+            if let tps, tps > 0 {
+                return String(format: "%.1f tok/s", tps)
+            }
+            return "streaming"
+        case .failed:
+            return "llm error"
+        }
+    }
+
+    static func hasError(status: UnkernelLLMServerStatus) -> Bool {
+        if case .failed = status.turnTelemetry.phase { return true }
+        if let err = status.lastError, !err.isEmpty { return true }
+        return false
     }
 
     static func detailedLabel(preset: UnkernelLLMProviderPreset, status: UnkernelLLMServerStatus) -> String {
@@ -158,6 +204,19 @@ enum TerminalLLMStatusFormatter {
         case .cloud:
             return true
         }
+    }
+
+    private static func compactDisplayName(_ name: String) -> String {
+        var lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("ternary ") {
+            lower = String(lower.dropFirst("ternary ".count))
+        }
+        lower = lower
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return lower.isEmpty ? "local mlx" : lower
     }
 
     private static func shortModelName(_ name: String) -> String {

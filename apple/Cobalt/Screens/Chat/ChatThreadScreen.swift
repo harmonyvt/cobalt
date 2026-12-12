@@ -61,6 +61,13 @@ struct ChatThreadScreen: View {
     private var readOnly: Bool { helperOf != nil || content?.isAgentThread == true }
     /// "make video" (APP-API-CONTRACT 45): the server makes chat videos and the thread has something to show.
     private var canMakeVideo: Bool { model.canMakeChatVideos && !readOnly && content?.messages.isEmpty == false }
+    private var canOpenLocalFx: Bool { !readOnly && (model.unkernel.snapshot.isSupported || model.isPreview) }
+
+    private func openLocalTerminal(section: String) {
+        Breadcrumbs.add("unkernel.entry", ["from": .string("chat_thread_\(section)")])
+        model.unkernel.desiredTerminalSection = section
+        model.selectedTab = .terminal
+    }
 
     var body: some View {
         Group {
@@ -77,11 +84,23 @@ struct ChatThreadScreen: View {
         // on iPhone a thread gets the whole screen, like Messages: the composer sits where the tab bar was
         .toolbar(tier == .compact ? .hidden : .automatic, for: .tabBar)
         #endif
+        .duoToolbarCompression(.prefersToolbarItems)
         .toolbar {
             #if os(iOS)
             QueueToolbarItem(model: model)
             #endif
+            if canOpenLocalFx {
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
+                        openLocalTerminal(section: "chat")
+                    }
+                    .help("switch to local fx chat in terminal")
+                    .accessibilityIdentifier("chat.thread.localFx")
+                }
+                .duoVisibilityPriority(.low)
+            }
             ToolbarItem(placement: .primaryAction) { menu }
+                .duoVisibilityPriority(.high)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let content, readOnly {
@@ -309,6 +328,15 @@ struct ChatThreadScreen: View {
                 }
                 Button(Copy.ChatSharing.menu, systemImage: Symbol.chatShare) { sharing = true }
                     .disabled(content?.messages.isEmpty ?? true)
+                if canOpenLocalFx {
+                    Divider()
+                    Button("open local fx chat", systemImage: "sparkles") {
+                        openLocalTerminal(section: "chat")
+                    }
+                    Button("open linux shell", systemImage: Symbol.PhoneNav.terminal) {
+                        openLocalTerminal(section: "shell")
+                    }
+                }
                 Divider()
                 Button(Copy.Chat.delete, systemImage: Symbol.chatDelete, role: .destructive) { controller.deleting = thread }
             } label: {

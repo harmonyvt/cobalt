@@ -649,4 +649,84 @@ struct UnkernelLLMServerTests {
         let status = await server.currentStatus()
         #expect(status.lastError == nil)
     }
+
+    @Test func turnTelemetryTracksLoadingPrefillStreamingFailureAndClearError() async throws {
+        let backend = MockAppleBackend(
+            status: UnkernelAppleModelStatus(
+                available: true,
+                reason: nil,
+                variantName: "AFM 3 Core Advanced",
+                contextSize: 8192,
+                supportsToolCalling: true,
+                supportsVision: true
+            ),
+            script: [
+                .loadingWeights(progress: 0.5),
+                .prefilling,
+                .contentDelta("hello "),
+                .contentDelta("world"),
+                .usage(OpenAIUsage(promptTokens: 10, completionTokens: 2, totalTokens: 12)),
+                .finish(reason: "stop"),
+            ]
+        )
+        let server = UnkernelLLMServer(appleBackend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let stream = await server.statusStream()
+        let collector = Task { () -> [UnkernelLLMTurnPhase] in
+            var seen: [UnkernelLLMTurnPhase] = []
+            for await next in stream {
+                if seen.last != next.turnTelemetry.phase {
+                    seen.append(next.turnTelemetry.phase)
+                }
+                if seen.count >= 6 { break }
+            }
+            return seen
+        }
+
+        let url = try #require(URL(string: "http://127.0.0.1:\(port)/apple/v1/chat/completions"))
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(
+                model: "apple-on-device-advanced",
+                messages: [.user("hi")],
+                stream: true
+            )
+        )
+        let (_, response) = try await URLSession.shared.data(for: req)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+
+        let afterSuccess = await server.currentStatus()
+        #expect(afterSuccess.turnTelemetry.phase == .idle)
+        #expect(afterSuccess.turnTelemetry.errorSequence == 0)
+
+        // Now trigger a backend error and verify errorSequence increments and clearLastError resets phase.
+        await backend.setScript([], error: UnkernelLLMError.upstreamError(status: 500, message: "jinja.templateexception error 1"))
+        let (_, errResponse) = try await URLSession.shared.data(for: req)
+        #expect((errResponse as? HTTPURLResponse)?.statusCode == 500)
+
+        let afterError = await server.currentStatus()
+        #expect(afterError.turnTelemetry.errorSequence == 1)
+        #expect(afterError.turnTelemetry.lastErrorStatusCode == 500)
+        #expect(afterError.turnTelemetry.lastErrorMessage?.contains("jinja.templateexception") == true)
+        if case let .failed(_, message, statusCode) = afterError.turnTelemetry.phase {
+            #expect(message.contains("jinja.templateexception"))
+            #expect(statusCode == 500)
+        } else {
+            Issue.record("Expected .failed turnTelemetry phase, got \(afterError.turnTelemetry.phase)")
+        }
+
+        await server.clearLastError()
+        let afterClear = await server.currentStatus()
+        #expect(afterClear.lastError == nil)
+        #expect(afterClear.turnTelemetry.phase == .idle)
+        #expect(afterClear.turnTelemetry.errorSequence == 1)
+
+        collector.cancel()
+        let phases = await collector.value
+        #expect(phases.contains { if case .loadingWeights = $0 { return true }; return false })
+    }
 }

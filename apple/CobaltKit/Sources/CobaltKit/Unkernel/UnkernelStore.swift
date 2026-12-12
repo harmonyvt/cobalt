@@ -560,6 +560,7 @@ public final class UnkernelStore {
         mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
     ) async {
         await acp.client.setLLMPreset(preset)
+        await llmServer.clearLastError()
         await llmServer.configureLAN(baseURL: lanBaseURL, modelName: lanModelName, apiKey: lanAPIKey)
         await llmServer.configureMLX(descriptor: mlxDescriptor, directory: mlxDirectory, options: mlxOptions)
         var status = await llmServer.currentStatus()
@@ -588,6 +589,23 @@ public final class UnkernelStore {
             mlxStatus: status.mlxStatus,
             lanModelName: status.lanModelName
         )
+    }
+
+    /// Clears the last recorded local LLM error and updates `llmStatus`.
+    public func clearLLMError() async {
+        await llmServer.clearLastError()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus {
+            llmStatus = next
+        }
+    }
+
+    /// Refreshes `llmStatus` from `UnkernelLLMServer` (for example after unloading MLX weights).
+    public func refreshLLMStatus() async {
+        let next = await llmServer.currentStatus()
+        if next != llmStatus {
+            llmStatus = next
+        }
     }
 
     public func localMcpSnippets() async throws -> UnkernelMcpClientSnippets {

@@ -54,6 +54,52 @@ public struct UnkernelAppleModelStatus: Sendable, Equatable, Codable {
     }
 }
 
+/// Live execution phase of an active or most-recent local LLM inference request.
+public enum UnkernelLLMTurnPhase: Sendable, Equatable {
+    case idle
+    case loadingWeights(modelName: String, progress: Double?)
+    case prefilling(modelName: String)
+    case streaming(modelName: String, tokensPerSecond: Double?)
+    case failed(modelName: String?, message: String, statusCode: Int?)
+
+    public var isInFlight: Bool {
+        switch self {
+        case .loadingWeights, .prefilling, .streaming:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+}
+
+/// Equality-gated live inference telemetry published on `UnkernelLLMServerStatus` so Terminal UI can show
+/// real-time weight loading, prompt prefill, live tok/s streaming, and immediate LLM failure root causes.
+public struct UnkernelLLMTurnTelemetry: Sendable, Equatable {
+    public var phase: UnkernelLLMTurnPhase
+    public var lastTokensPerSecond: Double?
+    public var lastErrorStatusCode: Int?
+    public var lastErrorMessage: String?
+    /// Monotonically incremented each time an LLM request records a failure, allowing active turns to
+    /// distinguish fresh failures from earlier ones without relying on wall-clock timestamps.
+    public var errorSequence: Int
+
+    public init(
+        phase: UnkernelLLMTurnPhase = .idle,
+        lastTokensPerSecond: Double? = nil,
+        lastErrorStatusCode: Int? = nil,
+        lastErrorMessage: String? = nil,
+        errorSequence: Int = 0
+    ) {
+        self.phase = phase
+        self.lastTokensPerSecond = lastTokensPerSecond
+        self.lastErrorStatusCode = lastErrorStatusCode
+        self.lastErrorMessage = lastErrorMessage
+        self.errorSequence = errorSequence
+    }
+
+    public static let idle = UnkernelLLMTurnTelemetry()
+}
+
 /// Equality-gated live status snapshot of `UnkernelLLMServer` (Rule 2).
 public struct UnkernelLLMServerStatus: Sendable, Equatable {
     public let running: Bool
@@ -64,6 +110,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
     public let lanModelName: String
     public let requestsServed: Int
     public let lastError: String?
+    public let turnTelemetry: UnkernelLLMTurnTelemetry
 
     public init(
         running: Bool,
@@ -73,7 +120,8 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         lanBaseURL: URL?,
         lanModelName: String,
         requestsServed: Int,
-        lastError: String?
+        lastError: String?,
+        turnTelemetry: UnkernelLLMTurnTelemetry = .idle
     ) {
         self.running = running
         self.port = port
@@ -83,6 +131,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         self.lanModelName = lanModelName
         self.requestsServed = requestsServed
         self.lastError = lastError
+        self.turnTelemetry = turnTelemetry
     }
 
     public static let stopped = UnkernelLLMServerStatus(
@@ -93,7 +142,8 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         lanBaseURL: nil,
         lanModelName: "qwen3-coder:30b",
         requestsServed: 0,
-        lastError: nil
+        lastError: nil,
+        turnTelemetry: .idle
     )
 }
 
@@ -778,6 +828,8 @@ public struct OpenAIErrorBody: Sendable, Equatable, Codable {
 
 /// Incremental events emitted by an `UnkernelAppleModelBackend` or `LocalModelRuntimeBackend`.
 public enum OpenAIStreamEvent: Sendable, Equatable {
+    case loadingWeights(progress: Double?)
+    case prefilling
     case contentDelta(String)
     case reasoningDelta(String)
     case toolCallDelta(index: Int, id: String?, name: String?, argumentsDelta: String)

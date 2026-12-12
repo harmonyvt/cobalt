@@ -288,11 +288,13 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             || activeContainer == nil
         if needsLoad {
             continuation.yield(.statusPhase(.loadingWeights))
+            continuation.yield(.loadingWeights(progress: nil))
         }
         try await loadModel(descriptor: descriptor, directory: directory, options: options)
         guard let container = activeContainer else {
             throw UnkernelLLMError.localModelError("Failed to initialize MLX container for \(descriptor.displayName).")
         }
+        continuation.yield(.prefilling)
 
         continuation.yield(.statusPhase(.preparingPrompt))
 
