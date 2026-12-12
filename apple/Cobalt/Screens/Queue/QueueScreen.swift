@@ -60,15 +60,25 @@ struct QueueScreen: View {
         }
         .navigationTitle(Copy.Queue.title)
         .toolbar {
+            #if os(iOS)
             if model.capabilities.queue {
                 ToolbarItem(placement: .primaryAction) {
                     Button(Copy.Queue.refresh, systemImage: Symbol.retry) { Task { _ = await unified.refresh() } }
-                        #if os(macOS)
-                        .help(Copy.Queue.refresh)
-                        #endif
                 }
             }
+            #endif
         }
+        #if os(macOS)
+        .background {
+            if model.capabilities.queue {
+                Button(Copy.Queue.refresh) { Task { _ = await unified.refresh() } }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
+        #endif
         .haptic(.impact(weight: .light), trigger: actionTicks)
         .haptic(.error, rising: unified.summary.failed)
         .onAppear { unified.setVisible(true) }

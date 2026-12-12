@@ -26,8 +26,9 @@ extension AppModel {
     /// moment later. That second one must not check and reload again, so an activation only starts a new run when the
     /// app left the front (or was about to come back) since the last run began (`activationNeedsForeground`); otherwise
     /// it waits for the run in flight, if any. On iOS "left" is resign, background or will-enter-foreground, as
-    /// scenePhase leaving `.active` was. On the Mac it is being hidden: scenePhase never changed for Cmd-Tab, and a
-    /// root that went away while cobalt was behind is `MacFolder.observeActivation`'s.
+    /// scenePhase leaving `.active` was. On the Mac it is being hidden OR resigning active for at least
+    /// `macResignRefreshDelay` (so Cmd-Tabbing back from another app auto-refreshes like iOS without thrashing on
+    /// brief focus blips like Spotlight or popovers).
     func activated() {
         let fresh = activationNeedsForeground
         Task { @MainActor [weak self] in
@@ -57,6 +58,13 @@ final class AppModelLifecycle: LifecycleAware, Purgeable {
         guard let model else { return }
         switch event {
         case .becameActive:
+            #if os(macOS)
+            if let resignedAt = model.resignedAt,
+               model.ctx.clock.now().timeIntervalSince(resignedAt) >= AppModel.macResignRefreshDelay {
+                model.activationNeedsForeground = true
+            }
+            model.resignedAt = nil
+            #endif
             model.localModels.setExecutionAllowed(true)
             model.activated()
         case .willEnterForeground:
@@ -71,6 +79,11 @@ final class AppModelLifecycle: LifecycleAware, Purgeable {
         #if os(macOS)
         case .hidden:
             model.activationNeedsForeground = true
+            model.resignedAt = nil
+        case .willResignActive:
+            if model.resignedAt == nil {
+                model.resignedAt = model.ctx.clock.now()
+            }
         #else
         case .willResignActive:
             model.activationNeedsForeground = true

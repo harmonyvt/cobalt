@@ -29,16 +29,19 @@ struct SwarmsScreen: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            #if os(macOS)
-            ToolbarItem(placement: .primaryAction) {
-                Button(Copy.Swarms.refresh, systemImage: Symbol.retry) { Task { await store.loadList() } }
-                    .disabled(store.state == .loading)
-                    .keyboardShortcut("r", modifiers: .command)
-                    .help(Copy.Swarms.refresh)
-            }
-            #endif
+        #if os(macOS)
+        .background {
+            Button(Copy.Swarms.refresh) { Task { await store.loadList() } }
+                .disabled(store.state == .loading)
+                .keyboardShortcut("r", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
         }
+        .onChange(of: model.selectedTab) { _, tab in
+            if tab == .swarms { Task { await store.loadList() } }
+        }
+        #endif
         .task {
             await store.loadList()
             takeRoute()

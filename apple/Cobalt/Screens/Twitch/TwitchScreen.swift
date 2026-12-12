@@ -56,12 +56,23 @@ struct TwitchScreen: View {
                 }
                 if model.sevenTv.status == nil { await model.sevenTv.load() }
             }
-            // back from studio (a reconnect) or from the background: a session that could not chat is asked again
+            // back from studio (a reconnect) or from the background/another app: keep live status and chat session fresh
             .onChange(of: lifecycle.phase) { old, phase in
+                #if os(macOS)
+                if phase == .active, old != .active, model.selectedTab == .twitch {
+                    Task { await store.load() }
+                }
+                #else
                 if old == .background && phase == .active {
                     Task { await store.load() }
                 }
+                #endif
             }
+            #if os(macOS)
+            .onChange(of: model.selectedTab) { _, tab in
+                if tab == .twitch { Task { await store.load() } }
+            }
+            #endif
     }
 }
 

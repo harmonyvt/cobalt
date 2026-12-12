@@ -12,6 +12,7 @@ struct ChatScreen: View {
     let tier: Tier
 
     @Environment(\.shell) private var shell
+    @Environment(\.lifecycle) private var lifecycle
     #if os(iOS)
     @Environment(\.phoneHeaderOwnsActivity) private var phoneHeaderOwnsActivity
     #endif
@@ -118,15 +119,34 @@ struct ChatScreen: View {
                         .keyboardShortcut("n", modifiers: .command)
                         .help(Copy.Chat.newChat)
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button(Copy.Chat.refresh, systemImage: Symbol.retry) { Task { await store.refresh() } }
-                        .labelStyle(.iconOnly)
-                        .disabled(store.state == .loading)
-                        .keyboardShortcut("r", modifiers: .command)
-                        .help(Copy.Chat.refresh)
-                }
                 #endif
             }
+            #if os(macOS)
+            .background {
+                Button(Copy.Chat.refresh) { Task { await store.refresh() } }
+                    .disabled(store.state == .loading)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+            .onChange(of: model.selectedTab) { _, tab in
+                if tab == .chat { Task { await store.refresh() } }
+            }
+            .onChange(of: lifecycle.phase) { old, phase in
+                if phase == .active, old != .active, model.selectedTab == .chat {
+                    Task { await store.refresh() }
+                }
+            }
+            .task(id: model.selectedTab == .chat && lifecycle.isForeground && !model.isPreview) {
+                guard model.selectedTab == .chat, lifecycle.isForeground, !model.isPreview else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.refresh()
+                }
+            }
+            #endif
             .task { await store.refresh() }
             // a thread is pushed on the tab's own stack, whatever the width; the pane stays free for what the AI made
             .navigationDestination(item: openedThread) { route in
