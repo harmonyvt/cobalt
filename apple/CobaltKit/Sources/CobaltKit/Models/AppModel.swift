@@ -385,6 +385,9 @@ public final class AppModel {
         context.postFrameAfterSave = { [weak self] itemID, link in self?.postFrameAfterSave(itemID: itemID, link: link) }
         // The Mac's pull reads this model (settings, capabilities, the library, the runs); previews have none to wire.
         self.savePull.wire(pullEnvironment())
+        self.library.onRemoteDeletes = { [weak self] delta in
+            await self?.handleRemoteDeletes(delta)
+        }
     }
 
     /// The real app: app-group stores, the keychain, the configured server.

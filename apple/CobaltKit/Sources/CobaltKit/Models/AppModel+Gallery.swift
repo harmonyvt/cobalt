@@ -239,16 +239,16 @@ extension AppModel {
         let targets = live.filter { wanted.contains($0.itemIndex ?? -1) }
         guard !targets.isEmpty else { return }
         if live.count - targets.count < 1 { throw PipelineFailure.server(code: "error.library.last_item") }
-        for rendition in targets { try await deleteOne(rendition) }
+        for rendition in targets { try await deleteOne(rendition, of: item) }
     }
 
     /// Deletes one made file (a slideshow, a gallery image, a crop) for everyone; the items stay.
     public func deleteMade(_ rendition: Rendition, of item: MediaItem) async throws {
         guard rendition.isMade else { throw PipelineFailure.unsupported }
-        try await deleteOne(rendition)
+        try await deleteOne(rendition, of: item)
     }
 
-    private func deleteOne(_ rendition: Rendition) async throws {
+    private func deleteOne(_ rendition: Rendition, of item: MediaItem) async throws {
         if let file = rendition.file {
             do {
                 try await ctx.client.deleteItem(file.id)
@@ -263,7 +263,14 @@ extension AppModel {
             }
             library.drop(files: [file.id])
         }
-        if let local = rendition.local { await store.remove(local.id) }
+        cancelDownloads(for: item, renditions: [rendition])
+        savePull.noteDeleted(fileIDs: rendition.serverFileIDs)
+        await store.boot()
+        let matched = store.recordIDs(matchingRendition: rendition, in: item)
+        releaseSettledPipelinePins(for: matched.records)
+        if !matched.records.isEmpty || !matched.media.isEmpty {
+            await store.removeDeleted(ids: matched.records, pruneMediaIDs: matched.media)
+        }
     }
 
     // MARK: - Public or private, for the whole post

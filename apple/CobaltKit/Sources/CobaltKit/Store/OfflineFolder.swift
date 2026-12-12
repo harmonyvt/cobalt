@@ -284,6 +284,13 @@ struct SystemFileOps: OfflineFileOps {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         } catch let error as CocoaError where error.code == .featureUnsupported {
             throw OfflineTrashUnavailable()                           // a volume with no Trash: the file stays, and the owner is told
+        } catch {
+            let ns = error as NSError
+            if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOTSUP) {
+                throw OfflineTrashUnavailable()
+            }
+            throw error
         }
         #endif
     }
@@ -498,7 +505,10 @@ enum OfflineFolder {
     /// off so the file is the owner's from then on (a tagged file with no record would be adopted again by the
     /// next scan), except when the volume has no Trash: then nothing happened and the file stays the record's.
     static func deleteFile(_ url: URL, ops: any OfflineFileOps) -> DeleteResult {
-        guard FileManager.default.fileExists(atPath: url.path) else { return .deleted }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            removeEmptyGalleryFolder(url.deletingLastPathComponent())
+            return .deleted
+        }
         do {
             try ops.removeVisible(url)
             removeEmptyGalleryFolder(url.deletingLastPathComponent())
@@ -506,6 +516,10 @@ enum OfflineFolder {
         } catch is OfflineTrashUnavailable {
             return .noTrash
         } catch {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                removeEmptyGalleryFolder(url.deletingLastPathComponent())
+                return .deleted
+            }
             XAttr.remove(OfflineTag.attribute, at: url)
             return FileManager.default.fileExists(atPath: url.path) ? .failed : .deleted
         }
@@ -518,6 +532,22 @@ enum OfflineFolder {
               let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
               names.allSatisfy({ $0 == ".DS_Store" }) else { return }
         try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// Removes any empty cobalt-tagged gallery folder under `visibleRoot` belonging to one of `mediaIDs` (covers the
+    /// case where all files of a gallery had already been moved or removed before the media was deleted).
+    static func pruneEmptyGalleryFolders(in visibleRoot: URL, mediaIDs: Set<String>) {
+        guard !mediaIDs.isEmpty, let names = try? FileManager.default.contentsOfDirectory(atPath: visibleRoot.path) else { return }
+        let fm = FileManager.default
+        for name in names {
+            let url = visibleRoot.appendingPathComponent(name, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                  let data = XAttr.get(folderAttribute, at: url),
+                  mediaIDs.contains(String(decoding: data, as: UTF8.self))
+            else { continue }
+            removeEmptyGalleryFolder(url)
+        }
     }
 
     /// The same file (device and inode), not just the same name: a case-insensitive volume answers one file for
@@ -663,7 +693,11 @@ enum OfflineFolder {
                 return prefix + name
             } catch let error as POSIXError where error.code == .EEXIST {
                 if request.folder == nil { taken.insert(name.lowercased()) }              // someone took it meanwhile
+                if request.folder != nil { removeEmptyGalleryFolder(directory) }
                 lastError = error
+            } catch {
+                if request.folder != nil { removeEmptyGalleryFolder(directory) }
+                throw error
             }
         }
         throw lastError ?? POSIXError(.EEXIST)
@@ -807,6 +841,92 @@ enum OfflineFolder {
         var report: OfflineScanReport
         var rebuilt: [String]
         var wrote: Bool
+        var noTrash = false
+    }
+
+    struct DrainResult: Sendable {
+        var purged = 0
+        var noTrash = false
+    }
+
+    /// Drains deletions queued while the visible root was unreachable (e.g. disconnected external drive).
+    /// Matches files strictly by their `OfflineTag.id` (falling back to a full root scan if renamed/moved while
+    /// disconnected), moves them to the Trash on macOS, prunes empty cobalt gallery folders, and ensures tombstones.
+    static func drainPendingPurges(
+        hiddenRoot: URL, visibleRoot: URL, ops: any OfflineFileOps, now: Date
+    ) -> DrainResult {
+        let pending = OfflinePendingPurges.all(root: hiddenRoot)
+        guard !pending.isEmpty else { return DrainResult() }
+        var result = DrainResult()
+        var done: Set<String> = []
+        var pruneMedia: Set<String> = []
+        var enumerated: [VisibleEntry]?
+        var didEnumerate = false
+        var rootUnreadable = false
+        let fm = FileManager.default
+
+        for entry in pending {
+            try? fm.removeItem(at: visibleRoot.appendingPathComponent(partName(for: entry.id)))
+            var handled = false
+            if let path = entry.visiblePath {
+                let url = visibleRoot.appendingPathComponent(path)
+                if fm.fileExists(atPath: url.path) {
+                    switch OfflineTag.probe(at: url) {
+                    case .tag(let tag) where tag.id == entry.id:
+                        switch deleteFile(url, ops: ops) {
+                        case .deleted:
+                            OfflineTombstones.add([entry.id], root: hiddenRoot, now: now)
+                            done.insert(entry.id)
+                            result.purged += 1
+                            if let mediaID = entry.mediaID { pruneMedia.insert(mediaID) }
+                        case .noTrash:
+                            result.noTrash = true
+                        case .failed:
+                            break
+                        }
+                        handled = true
+                    case .unreadable:
+                        // Do not drop pending entry when the tag cannot be read right now.
+                        handled = true
+                    default:
+                        break
+                    }
+                }
+            }
+            if handled { continue }
+            if !didEnumerate {
+                didEnumerate = true
+                enumerated = enumerate(root: visibleRoot, excluding: hiddenRoot)
+                if enumerated == nil { rootUnreadable = true }
+            }
+            if rootUnreadable { break }
+            let matches = (enumerated ?? []).filter { $0.tag?.id == entry.id }
+            var allDeleted = true
+            for match in matches {
+                let url = visibleRoot.appendingPathComponent(match.path)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(partName(for: entry.id)))
+                switch deleteFile(url, ops: ops) {
+                case .deleted:
+                    result.purged += 1
+                case .noTrash:
+                    result.noTrash = true
+                    allDeleted = false
+                case .failed:
+                    allDeleted = false
+                }
+            }
+            if allDeleted {
+                OfflineTombstones.add([entry.id], root: hiddenRoot, now: now)
+                done.insert(entry.id)
+                if let mediaID = entry.mediaID { pruneMedia.insert(mediaID) }
+                if let path = entry.visiblePath {
+                    removeEmptyGalleryFolder(visibleRoot.appendingPathComponent(path).deletingLastPathComponent())
+                }
+            }
+        }
+        if !pruneMedia.isEmpty { pruneEmptyGalleryFolders(in: visibleRoot, mediaIDs: pruneMedia) }
+        OfflinePendingPurges.remove(done, root: hiddenRoot)
+        return result
     }
 
     /// One whole pass: enumerate the root, apply the table in one coordinated index write, delete the cache copies
@@ -821,10 +941,11 @@ enum OfflineFolder {
         do { before = try OfflineStore.readRecordsChecked(root: hiddenRoot) } catch {
             return ScanResult(records: [], report: OfflineScanReport(indexUnreadable: true), rebuilt: [], wrote: false)
         }
+        let drained = drainPendingPurges(hiddenRoot: hiddenRoot, visibleRoot: visibleRoot, ops: ops, now: now)
         purgeStaleParts(root: visibleRoot, now: now)
         guard let entries = enumerate(root: visibleRoot, excluding: hiddenRoot) else {
             // never "every file deleted": nothing changes
-            return ScanResult(records: before, report: OfflineScanReport(rootMissing: true), rebuilt: [], wrote: false)
+            return ScanResult(records: before, report: OfflineScanReport(rootMissing: true), rebuilt: [], wrote: false, noTrash: drained.noTrash)
         }
         let tombstones = OfflineTombstones.ids(root: hiddenRoot)
         var probe = before
@@ -848,7 +969,7 @@ enum OfflineFolder {
         }
         for name in reconciled.dropCache where wrote { try? ops.remove(hiddenRoot.appendingPathComponent("files/\(name)")) }
         for path in reconciled.exclude { excludeFromBackup(visibleRoot.appendingPathComponent(path)) }
-        return ScanResult(records: records, report: reconciled.report, rebuilt: reconciled.rebuilt, wrote: wrote)
+        return ScanResult(records: records, report: reconciled.report, rebuilt: reconciled.rebuilt, wrote: wrote, noTrash: drained.noTrash)
     }
 
     // MARK: off the main actor (the store calls these behind the gate)
@@ -874,11 +995,20 @@ enum OfflineFolder {
     static func removeVisibleChecked(
         hiddenRoot: URL, visibleRoot: URL, id: String, ops: any OfflineFileOps, now: Date, excludesBackup: Bool = true
     ) async -> RemoveResult {
+        try? FileManager.default.removeItem(at: visibleRoot.appendingPathComponent(partName(for: id)))
+        var lastPath: String?
         for attempt in 0..<2 {
             let index: [OfflineStore.Record]
             do { index = try OfflineStore.readRecordsChecked(root: hiddenRoot) } catch { return .refused }
-            guard let path = index.first(where: { $0.id == id })?.visiblePath else { return .absent }
+            guard let path = index.first(where: { $0.id == id })?.visiblePath else {
+                if let lastPath {
+                    removeEmptyGalleryFolder(visibleRoot.appendingPathComponent(lastPath).deletingLastPathComponent())
+                }
+                return .absent
+            }
+            lastPath = path
             let url = visibleRoot.appendingPathComponent(path)
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(partName(for: id)))
             let exists = FileManager.default.fileExists(atPath: url.path)
             if exists {
                 switch OfflineTag.probe(at: url) {
@@ -896,7 +1026,10 @@ enum OfflineFolder {
                     break                                          // the owner's file, or another media's
                 }
             }
-            if attempt == 1 { return exists ? .refused : .absent }
+            if attempt == 1 {
+                if !exists { removeEmptyGalleryFolder(url.deletingLastPathComponent()) }
+                return exists ? .refused : .absent
+            }
             let settled = await scan(hiddenRoot: hiddenRoot, visibleRoot: visibleRoot, now: now, ops: ops, excludesBackup: excludesBackup)
             if settled.report.rootMissing || settled.report.indexUnreadable { return .refused }
         }
@@ -924,6 +1057,131 @@ enum OfflineFolder {
                 out.refused.insert(id)
                 out.noTrash = true
             }
+        }
+        return out
+    }
+
+    struct RemoveRecordsOutcome: Sendable {
+        var records: [OfflineStore.Record]?
+        var removed: [OfflineStore.Record] = []
+        var refused: Set<String> = []
+        var noTrash = false
+        var blocked = false
+    }
+
+    /// Removes records and their visible files atomically inside `OfflineFolderGate`, eliminating any race with a
+    /// concurrent `promote()` or `scan()`.
+    ///
+    /// - `atomicMedia`: when set (`removeMedia`), all records of that media are removed together or none at all
+    ///   (returns `blocked = true` if any member is in `pinned`, or leaves the media intact if any visible file is refused).
+    /// - `deferWhenUnreachable`: when true (authoritative server/remote deletes), a record whose visible file sits on a
+    ///   currently unreachable root (`hasConfiguredRoot && visibleRoot == nil`) is queued in `OfflinePendingPurges` and
+    ///   tombstoned so the file is moved to the Trash as soon as the folder reconnects, while the record leaves the index now.
+    @concurrent
+    static func removeRecords(
+        ids: Set<String>, mediaIDs: Set<String>, pruneMediaIDs: Set<String> = [], pinned: Set<String>, atomicMedia: String?,
+        allUnpinned: Bool = false, hasConfiguredRoot: Bool, deferWhenUnreachable: Bool,
+        hiddenRoot: URL, visibleRoot: URL?, ops: any OfflineFileOps, now: Date, excludesBackup: Bool = true
+    ) async -> RemoveRecordsOutcome {
+        var out = RemoveRecordsOutcome()
+        let index: [OfflineStore.Record]
+        do { index = try OfflineStore.readRecordsChecked(root: hiddenRoot) } catch {
+            out.refused = ids
+            return out
+        }
+        let targets: [OfflineStore.Record]
+        if let atomicMedia {
+            let members = index.filter { $0.media == atomicMedia }
+            if members.contains(where: { pinned.contains($0.id) }) {
+                out.blocked = true
+                return out
+            }
+            targets = members
+        } else if allUnpinned {
+            targets = index.filter { !pinned.contains($0.id) }
+        } else {
+            targets = index.filter { (ids.contains($0.id) || mediaIDs.contains($0.media)) && !pinned.contains($0.id) }
+        }
+        let affectedMedia = mediaIDs.union(pruneMediaIDs).union(targets.map(\.media)).union(atomicMedia.map { [$0] } ?? [])
+        guard !targets.isEmpty else {
+            if let visibleRoot, !affectedMedia.isEmpty {
+                pruneEmptyGalleryFolders(in: visibleRoot, mediaIDs: affectedMedia)
+            }
+            return out
+        }
+
+        let targetIDs = Set(targets.map(\.id))
+        var pendingPurges: [OfflinePendingPurges.Entry] = []
+        if let visibleRoot {
+            for r in targets {
+                try? FileManager.default.removeItem(at: visibleRoot.appendingPathComponent(partName(for: r.id)))
+            }
+            let visibleTargets = targets.filter { $0.visiblePath != nil }.map(\.id)
+            if !visibleTargets.isEmpty {
+                let purged = await purge(
+                    ids: visibleTargets, hiddenRoot: hiddenRoot, visibleRoot: visibleRoot, ops: ops, now: now,
+                    excludesBackup: excludesBackup)
+                out.refused = purged.refused
+                out.noTrash = purged.noTrash
+            }
+        } else if hasConfiguredRoot {
+            let visibleTargets = targets.filter { $0.visiblePath != nil }
+            if deferWhenUnreachable {
+                for r in visibleTargets {
+                    pendingPurges.append(OfflinePendingPurges.Entry(
+                        id: r.id, mediaID: r.media, visiblePath: r.visiblePath, at: now.timeIntervalSince1970))
+                }
+            } else {
+                out.refused = Set(visibleTargets.map(\.id))
+            }
+        }
+
+        if atomicMedia != nil, !out.refused.isEmpty {
+            // Re-read the index in case `removeVisibleChecked`'s scan moved paths.
+            out.records = try? OfflineStore.readRecordsChecked(root: hiddenRoot)
+            return out
+        }
+
+        let toRemove = targetIDs.subtracting(out.refused)
+        guard !toRemove.isEmpty else {
+            out.records = try? OfflineStore.readRecordsChecked(root: hiddenRoot)
+            return out
+        }
+
+        if !pendingPurges.isEmpty {
+            OfflinePendingPurges.add(pendingPurges, root: hiddenRoot)
+        }
+        if hasConfiguredRoot {
+            // Always tombstone removed record ids so a Files/Finder duplicate or a crash-leftover tagged file never resurrects them.
+            OfflineTombstones.add(Array(toRemove), root: hiddenRoot, now: now)
+        }
+
+        var removed: [OfflineStore.Record] = []
+        let written = try? OfflineStore.mutate(root: hiddenRoot) { records in
+            if let atomicMedia {
+                let members = records.filter { $0.media == atomicMedia }
+                if members.contains(where: { pinned.contains($0.id) }) {
+                    out.blocked = true
+                    return
+                }
+            }
+            removed = records.filter { toRemove.contains($0.id) }
+            records.removeAll { toRemove.contains($0.id) }
+        }
+        if let written {
+            out.records = written
+            out.removed = removed
+            if !removed.isEmpty {
+                OfflineStore.delete(
+                    OfflineStore.Eviction(
+                        files: removed.compactMap(\.fileName),
+                        posters: removed.compactMap(\.posterName),
+                        previews: removed.flatMap { $0.previewNames ?? [] }),
+                    root: hiddenRoot)
+            }
+        }
+        if let visibleRoot, !affectedMedia.isEmpty {
+            pruneEmptyGalleryFolders(in: visibleRoot, mediaIDs: affectedMedia)
         }
         return out
     }
@@ -1005,7 +1263,9 @@ enum OfflineFolder {
             return outcome
         }
         // keeping these again is the owner's new wish: a copy left from an earlier removal counts as theirs no more
-        OfflineTombstones.remove(Set(requests.map(\.id)), root: hiddenRoot)
+        let requestIDs = Set(requests.map(\.id))
+        OfflineTombstones.remove(requestIDs, root: hiddenRoot)
+        OfflinePendingPurges.remove(requestIDs, root: hiddenRoot)
         let sources = Dictionary(requests.map { ($0.id, $0.source.lastPathComponent) }, uniquingKeysWith: { first, _ in first })
         var start = 0
         while start < requests.count {
@@ -1043,7 +1303,10 @@ enum OfflineFolder {
                 }
             }
             for stray in strays {                                              // only a file that is provably the record's
-                if case .tag(let tag) = OfflineTag.probe(at: stray.url), tag.id == stray.id { try? ops.remove(stray.url) }
+                if case .tag(let tag) = OfflineTag.probe(at: stray.url), tag.id == stray.id {
+                    try? ops.remove(stray.url)
+                    removeEmptyGalleryFolder(stray.url.deletingLastPathComponent())
+                }
             }
             if let written { outcome.records = written }
             for result in results {

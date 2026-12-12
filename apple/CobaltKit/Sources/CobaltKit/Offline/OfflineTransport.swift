@@ -244,7 +244,10 @@ final class OfflineEventSink: OfflineDownloadEvents, Sendable {
             deliver(.failed(key: label, task: task, domain: ns.domain, code: ns.code, hadResume: false))
             return
         }
-        queue.update(label, now: now()) { $0.state = .arrived(file: dest) }
+        guard queue.update(label, now: now(), { $0.state = .arrived(file: dest) }) != nil else {
+            try? FileManager.default.removeItem(at: dest)
+            return
+        }
         deliver(.arrived(key: label))
     }
 

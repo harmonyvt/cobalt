@@ -63,6 +63,31 @@ struct SyncGone: Sendable, Equatable {
     var id: String
 }
 
+/// What a sync pull, repull, or held-gone settlement removed from the server library.
+/// Used by `AppModel` to clean up matching local/Finder files without touching purely local saves,
+/// hidden posts, or in-flight sessions.
+struct SyncApplyDelta: Sendable, Equatable {
+    struct RemovedFile: Sendable, Equatable {
+        var post: LibraryPost
+        var file: LibraryFile
+    }
+
+    /// Posts that existed in the local library cache and were removed by the server.
+    var removedPosts: [LibraryPost] = []
+    /// Post IDs from `SyncPage.gone` (`entity == "post"`) that had no cached row locally.
+    var gonePostIDs: [String] = []
+    /// Individual files removed from a post that still exists on the server.
+    var removedFiles: [RemovedFile] = []
+
+    var isEmpty: Bool { removedPosts.isEmpty && gonePostIDs.isEmpty && removedFiles.isEmpty }
+
+    mutating func merge(_ other: SyncApplyDelta) {
+        removedPosts.append(contentsOf: other.removedPosts)
+        gonePostIDs.append(contentsOf: other.gonePostIDs)
+        removedFiles.append(contentsOf: other.removedFiles)
+    }
+}
+
 /// A non-post row kept so a later slice can read it. The library screens do not.
 struct SyncEntity: Sendable, Equatable {
     var id: String

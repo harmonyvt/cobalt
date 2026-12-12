@@ -13,6 +13,7 @@ private final class SyncInbox: @unchecked Sendable {
         case refused(SyncOp, String)
         case pullFailed(any Error)
         case activity(SyncActivity)
+        case remoteDeletes(SyncApplyDelta)
     }
 
     private let items = Mutex<[Item]>([])
@@ -84,6 +85,8 @@ final class LibrarySync {
     /// A delete queued by an earlier launch was taken by the server. The closure that removes the
     /// device's files died with that launch, so the post it deleted is handed over instead.
     var onDeleteConfirmed: (@MainActor (LibraryPost) async -> Void)?
+    /// Posts or individual files removed by the server during a pull, repull, or held-gone settlement.
+    var onRemoteDeletes: (@MainActor (SyncApplyDelta) async -> Void)?
 
     /// How the server answered an op while its caller was still waiting.
     private enum Answer {
@@ -287,6 +290,9 @@ final class LibrarySync {
             },
             degraded: { [inbox] in
                 inbox.add(.degraded)
+            },
+            remoteDeletes: { [inbox] delta in
+                inbox.add(.remoteDeletes(delta))
             })
         await engine.setActivity { [inbox] signal in
             inbox.add(.activity(signal))
@@ -329,6 +335,8 @@ final class LibrarySync {
                 onPullFailure?(error)
             case .activity(let signal):
                 await receive(signal)
+            case .remoteDeletes(let delta):
+                await onRemoteDeletes?(delta)
             }
         }
     }

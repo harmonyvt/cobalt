@@ -97,6 +97,9 @@ public final class SavePull {
     @ObservationIgnored private var hasChecked = false
     @ObservationIgnored private var lastPaused: Paused?
     @ObservationIgnored private var pulledKeys: Set<String> = []
+    /// Posts and file IDs deleted while a walk is in flight: dropped before `settle` can enqueue them.
+    @ObservationIgnored private var deletedPosts: Set<String> = []
+    @ObservationIgnored private var deletedFiles: Set<String> = []
     /// The first page the calibration read, which the walk then uses as its own first request.
     @ObservationIgnored private var firstPage: LibraryPage?
     var previewStatus: Status?
@@ -206,6 +209,18 @@ public final class SavePull {
         ledger?.noteOwn(ids, now: clock.now())
     }
 
+    /// Marks a post or file IDs as deleted so an in-flight walk will not enqueue them and future checks treat them as decided.
+    func noteDeleted(postID: String? = nil, fileIDs: [String] = []) {
+        guard previewStatus == nil, store?.rootMode == .macFolder else { return }
+        if isChecking {
+            if let postID, !postID.isEmpty { deletedPosts.insert(postID) }
+            deletedFiles.formUnion(fileIDs)
+        }
+        if !fileIDs.isEmpty {
+            ledger?.record(fileIDs, at: clock.now(), state: .skipped, why: "deleted")
+        }
+    }
+
     /// The server answered (or the key changed): a check that was waiting on it runs.
     func capabilitiesChanged() {
         guard previewStatus == nil, store?.rootMode == .macFolder, let env else { return }
@@ -271,7 +286,13 @@ public final class SavePull {
         guard previewStatus == nil, let store, store.rootMode == .macFolder, let ledger, let downloads, let env else { return }
         guard !isChecking else { return }
         isChecking = true
-        defer { isChecking = false }
+        deletedPosts.removeAll()
+        deletedFiles.removeAll()
+        defer {
+            isChecking = false
+            deletedPosts.removeAll()
+            deletedFiles.removeAll()
+        }
         hasChecked = true
 
         let now = clock.now()
@@ -468,12 +489,13 @@ public final class SavePull {
     /// owner has not answered, held back. The owner's answer: "download them" fetches everything found; "skip" writes what was
     /// held (up to the newest file it held) as skipped and treats anything newer as a check of its own.
     private func settle(_ found: [Candidate], ledger: PullLedger, downloads: OfflineDownloads, brake answered: PullBrake?) -> Settled {
-        var fetch = found
+        let live = found.filter { !deletedPosts.contains($0.post) && deletedFiles.isDisjoint(with: $0.ids) }
+        var fetch = live
         var skipped = 0
         if answered?.choice == .skip, let upTo = answered?.upTo {
-            for c in found where c.at <= upTo { ledger.record(c.ids, at: c.at, state: .skipped, why: "owner") }
-            skipped = found.filter { $0.at <= upTo }.count
-            fetch = found.filter { $0.at > upTo }
+            for c in live where c.at <= upTo { ledger.record(c.ids, at: c.at, state: .skipped, why: "owner") }
+            skipped = live.filter { $0.at <= upTo }.count
+            fetch = live.filter { $0.at > upTo }
         }
         if answered?.choice != .download {
             let saves = Set(fetch.map(\.post)).count
@@ -549,7 +571,7 @@ public final class SavePull {
     private func evaluate(_ post: LibraryPost, _ w: Walk, stopLine: Date) -> PostResult {
         let env = w.env, store = w.store, ledger = w.ledger, enabledAt = w.enabledAt
         var result = PostResult()
-        guard !post.hidden else { return result }                 // a hidden post is never pulled (APP-API-CONTRACT 37.2)
+        guard !post.hidden, !deletedPosts.contains(post.id) else { return result }                 // a hidden or deleted post is never pulled (APP-API-CONTRACT 37.2)
         let known = ledger.read()
         let local = store.media(joining: post)
         guard let item = MediaItem.merge(local: local, post: post) else { return result }
@@ -560,6 +582,7 @@ public final class SavePull {
         for r in item.renditions {
             guard let primary = r.file ?? r.hosted else { continue }             // only what the library lists
             let ids = r.serverFileIDs
+            guard deletedFiles.isDisjoint(with: ids) else { continue }
             guard primary.createdAt > enabledAt, primary.createdAt > stopLine else { continue }      // from now on, and not seen before
             if ids.contains(where: { known.done[$0] != nil || w.found.ids.contains($0) }) { continue }       // decided, forever
             if r.local != nil {                                                  // 13.8: a record means seen here

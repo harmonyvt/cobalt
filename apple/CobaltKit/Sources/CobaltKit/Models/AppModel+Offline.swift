@@ -100,13 +100,21 @@ extension AppModel {
     /// there was none, or it is in use (a run is reading it).
     @discardableResult
     public func removeOfflineCopy(_ item: MediaItem, rendition: Rendition? = nil) async -> Bool {
-        let targets = rendition.map { [$0] } ?? item.renditions
-        offlineDownloads.cancel(keys: targets.flatMap { OfflineKey.aliases(of: $0) })
+        cancelDownloads(for: item, renditions: rendition.map { [$0] })
         // the owner may have renamed or deleted it in Files since the last foreground
         await store.scanVisibleRoot()
+        let candidateIDs: Set<String>
+        if let rendition {
+            candidateIDs = store.recordIDs(matchingRendition: rendition, in: item).records
+        } else if let post = item.post {
+            candidateIDs = store.recordIDs(matchingPost: post, localMediaID: item.local?.id).records
+        } else {
+            candidateIDs = Set(item.renditions.compactMap { $0.local?.id })
+        }
+        releaseSettledPipelinePins(for: candidateIDs)
         var removed = false
-        for r in targets {
-            guard let id = r.local?.id, store.videos.first(where: { $0.id == id })?.place != nil else { continue }
+        for id in candidateIDs {
+            guard store.videos.first(where: { $0.id == id })?.place != nil else { continue }
             if await store.removeOfflineCopy(id) { removed = true }
         }
         return removed
