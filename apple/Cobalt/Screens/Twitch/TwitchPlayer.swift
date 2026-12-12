@@ -4862,6 +4862,8 @@ struct TwitchPlayer: View {
     /// Optional override for tapping the live native video surface (used by fullscreen mode so a single
     /// tap toggles the fullscreen buttons HUD cleanly without activating the embedded mini control bar).
     var onSurfaceTap: (() -> Void)? = nil
+    /// Optional fullscreen trigger shown on the trailing edge of the native video overlay control bar.
+    var onFullscreen: (() -> Void)? = nil
 
     @Environment(Pane.self) private var pane: Pane?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4958,7 +4960,7 @@ struct TwitchPlayer: View {
                         Spacer(minLength: 0)
 
                         if showsNativeHUD {
-                            TwitchNativeControlBar(host: host) {
+                            TwitchNativeControlBar(host: host, onFullscreen: onFullscreen) {
                                 scheduleHideControls()
                             }
                             .padding(8)
@@ -5238,6 +5240,7 @@ struct TwitchModeMenu: View {
 /// Clear Liquid Glass bottom HUD strip shown on tap in low-latency native mode.
 private struct TwitchNativeControlBar: View {
     let host: TwitchPlayerHost
+    var onFullscreen: (() -> Void)? = nil
     let onInteract: () -> Void
 
     private var showsPauseGlyph: Bool {
@@ -5402,6 +5405,23 @@ private struct TwitchNativeControlBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Copy.Twitch.quality)
+                }
+
+                if let onFullscreen {
+                    Button {
+                        onFullscreen()
+                        onInteract()
+                    } label: {
+                        Label(Copy.Twitch.fullscreenEnter, systemImage: Symbol.Twitch.fullscreenEnter)
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: Metrics.hit, height: Metrics.hit)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(Copy.Twitch.fullscreenEnter)
+                    .accessibilityLabel(Copy.Twitch.fullscreenEnter)
+                    .accessibilityIdentifier("twitch.native.fullscreen")
                 }
             }
             .foregroundStyle(.white)

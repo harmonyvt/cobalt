@@ -532,17 +532,6 @@ struct TwitchStreamPage: View {
                 .duoVisibilityPriority(.automatic)
             }
 
-            ToolbarItem(placement: .primaryAction) {
-                DuoToolbarButton(
-                    title: Copy.Twitch.fullscreenEnter,
-                    systemImage: Symbol.Twitch.fullscreenEnter
-                ) {
-                    enterFullscreen()
-                }
-                .accessibilityIdentifier("twitch.toolbar.fullscreen")
-            }
-            .duoVisibilityPriority(.high)
-
             if host.canTogglePiP {
                 ToolbarItem(placement: .automatic) {
                     DuoToolbarButton(
@@ -572,6 +561,17 @@ struct TwitchStreamPage: View {
                 }
                 .duoVisibilityPriority(isDualStream ? .low : .automatic)
             }
+
+            ToolbarItem(placement: .automatic) {
+                DuoToolbarButton(
+                    title: Copy.Twitch.fullscreenEnter,
+                    systemImage: Symbol.Twitch.fullscreenEnter
+                ) {
+                    enterFullscreen()
+                }
+                .accessibilityIdentifier("twitch.toolbar.fullscreen")
+            }
+            .duoVisibilityPriority(.low)
 
             if !isDualStream {
                 ToolbarItem(placement: .automatic) {
@@ -2418,7 +2418,8 @@ struct TwitchStreamPage: View {
         TwitchPlayer(
             channel: login,
             showsDelay: !inFullscreen,
-            onSurfaceTap: inFullscreen ? { toggleFullscreenButtons() } : nil
+            onSurfaceTap: inFullscreen ? { toggleFullscreenButtons() } : nil,
+            onFullscreen: inFullscreen ? nil : { enterFullscreen() }
         )
         .aspectRatio(16 / 9, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: inFullscreen ? .infinity : nil)
