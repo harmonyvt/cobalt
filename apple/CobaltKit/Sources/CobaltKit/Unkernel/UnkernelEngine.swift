@@ -1492,17 +1492,19 @@ public actor UnkernelEngine {
         }
     }
 
-    /// Writes/merges `/mnt/io/.fx/settings.json` strictly off-main, preserving existing cloud API keys and providers.
+    /// Writes/merges `/mnt/io/.fx/settings.json` strictly off-main, preserving existing manual cloud API keys and providers.
     public func syncFxSettings(
         preset: UnkernelLLMProviderPreset,
         appleStatus: UnkernelAppleModelStatus,
         mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
+        cloudStatus: UnkernelCloudStatus = .unconfigured,
         lanModelName: String
     ) async throws {
         MainThreadGuard.assertOffMain()
         let config = FxSettingsWriter.Configuration(
             appleStatus: appleStatus,
             mlxStatus: mlxStatus,
+            cloudStatus: cloudStatus,
             lanModelName: lanModelName,
             activePreset: preset
         )

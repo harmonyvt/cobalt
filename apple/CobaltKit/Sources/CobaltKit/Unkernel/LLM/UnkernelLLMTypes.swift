@@ -106,6 +106,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
     public let port: UInt16
     public let appleStatus: UnkernelAppleModelStatus
     public let mlxStatus: UnkernelLocalMLXStatus
+    public let cloudStatus: UnkernelCloudStatus
     public let lanBaseURL: URL?
     public let lanModelName: String
     public let requestsServed: Int
@@ -117,6 +118,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         port: UInt16,
         appleStatus: UnkernelAppleModelStatus,
         mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
+        cloudStatus: UnkernelCloudStatus = .unconfigured,
         lanBaseURL: URL?,
         lanModelName: String,
         requestsServed: Int,
@@ -127,6 +129,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         self.port = port
         self.appleStatus = appleStatus
         self.mlxStatus = mlxStatus
+        self.cloudStatus = cloudStatus
         self.lanBaseURL = lanBaseURL
         self.lanModelName = lanModelName
         self.requestsServed = requestsServed
@@ -139,6 +142,7 @@ public struct UnkernelLLMServerStatus: Sendable, Equatable {
         port: 0,
         appleStatus: .unavailable(reason: "Checking Apple on-device model availability…"),
         mlxStatus: .unconfigured,
+        cloudStatus: .unconfigured,
         lanBaseURL: nil,
         lanModelName: "qwen3-coder:30b",
         requestsServed: 0,
@@ -853,12 +857,13 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
     case rateLimited(String)
     case timeout(String)
     case lanUnconfigured
+    case cloudUnconfigured(String)
     case upstreamError(status: Int, message: String)
     case internalError(String)
 
     public var httpStatus: Int {
         switch self {
-        case .modelUnavailable, .lanUnconfigured:
+        case .modelUnavailable, .lanUnconfigured, .cloudUnconfigured:
             return 503
         case .contextLengthExceeded, .invalidRequest, .guardrailViolation:
             return 400
@@ -945,6 +950,15 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
                 message: "Local LAN model server is not configured. Set a local model server URL in Cobalt Settings.",
                 type: "service_unavailable_error",
                 code: "lan_unconfigured"
+            )
+        case let .cloudUnconfigured(message):
+            let detail = message.isEmpty
+                ? "Cloud LLM provider is not configured. Add a cloud provider API key in Cobalt Settings."
+                : message
+            return OpenAIErrorEnvelope(
+                message: detail,
+                type: "service_unavailable_error",
+                code: "cloud_unconfigured"
             )
         case let .upstreamError(_, message):
             return OpenAIErrorEnvelope(

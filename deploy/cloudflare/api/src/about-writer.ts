@@ -22,6 +22,7 @@ import {
     type LeadRow,
 } from "./about-store";
 import type { ModelFetch } from "./model-fetch";
+import { anthropicBaseUrlFrom } from "./llm-provider";
 import { stripEmoji } from "./roast";
 import { heardTranscript, hearOne, linesOf, segmentsOf, segmentsOfAssembly, transcriptModel, type Line } from "./transcripts";
 
@@ -114,12 +115,12 @@ export function readAboutText(text: string): AboutText {
 }
 
 export function describerFrom(
-    env: { ANTHROPIC_API_KEY?: string; ROAST_BASE_URL?: string; ABOUT_MODEL?: string },
+    env: { ANTHROPIC_API_KEY?: string; AI_GATEWAY_BASE_URL?: string; ROAST_BASE_URL?: string; ABOUT_MODEL?: string },
     modelFetch?: ModelFetch,
 ): Describer | null {
     const apiKey = env.ANTHROPIC_API_KEY?.trim();
     if (!apiKey) return null;
-    const baseURL = env.ROAST_BASE_URL?.trim() || undefined;
+    const baseURL = anthropicBaseUrlFrom(env);
     const model = env.ABOUT_MODEL?.trim() || ABOUT_MODEL_DEFAULT;
     const client = new Anthropic({ apiKey, baseURL, maxRetries: 1, timeout: 45_000, ...(modelFetch ? { fetch: modelFetch } : {}) });
     return {

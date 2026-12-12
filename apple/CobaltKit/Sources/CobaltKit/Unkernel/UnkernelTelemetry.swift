@@ -212,6 +212,8 @@ public enum UnkernelTelemetry {
                 return "llm_timeout"
             case .lanUnconfigured:
                 return "llm_lan_unconfigured"
+            case .cloudUnconfigured:
+                return "llm_cloud_unconfigured"
             case let .upstreamError(status, _):
                 return "llm_upstream_\(status)"
             case .internalError:

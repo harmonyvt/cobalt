@@ -78,6 +78,14 @@ struct ChatThreadScreen: View {
             }
         }
         .background(CobaltColor.bg)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !readOnly {
+                CloudChatIdentityBanner(chatInfo: model.capabilities.chatInfo)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                    .background(CobaltColor.bg)
+            }
+        }
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

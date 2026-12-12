@@ -662,6 +662,127 @@ public final class Settings {
 
     nonisolated static let unkernelLANLLMModelKey = "unkernel.llm.lanModel"
 
+    /// Active cloud provider served via `/cloud/v1/*` when `unkernelLLMPreset == .cloud`. Defaults to `.openrouter`.
+    public var unkernelCloudProvider: UnkernelCloudProvider {
+        get {
+            access(keyPath: \.unkernelCloudProvider)
+            return defaults.string(forKey: Settings.unkernelCloudProviderKey)
+                .flatMap(UnkernelCloudProvider.init(rawValue:)) ?? .openrouter
+        }
+        set {
+            withMutation(keyPath: \.unkernelCloudProvider) {
+                defaults.set(newValue.rawValue, forKey: Settings.unkernelCloudProviderKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelCloudProviderKey = "unkernel.llm.cloudProvider"
+
+    /// Custom OpenAI-compatible HTTPS base URL used when `unkernelCloudProvider == .custom`. Defaults to `""`.
+    public var unkernelCloudCustomURL: String {
+        get {
+            access(keyPath: \.unkernelCloudCustomURL)
+            return defaults.string(forKey: Settings.unkernelCloudCustomURLKey) ?? ""
+        }
+        set {
+            withMutation(keyPath: \.unkernelCloudCustomURL) {
+                defaults.set(newValue, forKey: Settings.unkernelCloudCustomURLKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelCloudCustomURLKey = "unkernel.llm.cloudCustomURL"
+
+    /// Observable revision bumped whenever any cloud provider API key is stored or cleared in Keychain.
+    public private(set) var unkernelCloudKeyRevision: Int = 0
+
+    /// Active model ID for the currently selected `unkernelCloudProvider` (persisted independently per provider).
+    public var unkernelCloudModel: String {
+        get {
+            access(keyPath: \.unkernelCloudModel)
+            return unkernelCloudModel(for: unkernelCloudProvider)
+        }
+        set {
+            setUnkernelCloudModel(newValue, for: unkernelCloudProvider)
+        }
+    }
+
+    /// Reads the remembered model ID for a specific cloud provider (falling back to that provider's default model).
+    public func unkernelCloudModel(for provider: UnkernelCloudProvider) -> String {
+        access(keyPath: \.unkernelCloudModel)
+        let stored = defaults.string(forKey: provider.modelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let stored, !stored.isEmpty {
+            return stored
+        }
+        return provider.defaultModelID
+    }
+
+    /// Persists the selected model ID for a specific cloud provider.
+    public func setUnkernelCloudModel(_ modelID: String, for provider: UnkernelCloudProvider) {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        withMutation(keyPath: \.unkernelCloudModel) {
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: provider.modelDefaultsKey)
+            } else {
+                defaults.set(trimmed, forKey: provider.modelDefaultsKey)
+            }
+        }
+    }
+
+    /// Reads the Keychain-stored API key for a specific cloud provider (isolated per provider).
+    public func unkernelCloudAPIKey(for provider: UnkernelCloudProvider) -> String? {
+        Settings.unkernelCloudAPIKey(in: keychain, for: provider)
+    }
+
+    /// Nonisolated Keychain reader for cloud provider API keys (for off-main callers and tests).
+    nonisolated public static func unkernelCloudAPIKey(in keychain: Keychain, for provider: UnkernelCloudProvider) -> String? {
+        let raw = keychain.string(for: provider.keychainAccount)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Whether a non-empty API key is stored in Apple Keychain for `provider`.
+    public func hasUnkernelCloudAPIKey(for provider: UnkernelCloudProvider) -> Bool {
+        _ = unkernelCloudKeyRevision
+        return unkernelCloudAPIKey(for: provider) != nil
+    }
+
+    /// Saves or deletes a cloud provider API key in Apple Keychain (never written to UserDefaults or `.fx/settings.json`).
+    public func setUnkernelCloudAPIKey(_ key: String?, for provider: UnkernelCloudProvider) throws {
+        let trimmed = key?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valueToStore = (trimmed?.isEmpty == false) ? trimmed : nil
+        try keychain.set(valueToStore, for: provider.keychainAccount)
+        unkernelCloudKeyRevision &+= 1
+    }
+
+    /// Removes the stored API key for `provider` from Apple Keychain.
+    public func clearUnkernelCloudAPIKey(for provider: UnkernelCloudProvider) {
+        try? keychain.set(nil, for: provider.keychainAccount)
+        unkernelCloudKeyRevision &+= 1
+    }
+
+    /// Assembles the in-memory `UnkernelCloudConfiguration` for the active (or specified) cloud provider.
+    public func unkernelCloudConfiguration(
+        for provider: UnkernelCloudProvider? = nil,
+        apiKeyOverride: String? = nil
+    ) -> UnkernelCloudConfiguration {
+        let resolvedProvider = provider ?? unkernelCloudProvider
+        let baseURL: URL?
+        if resolvedProvider == .custom {
+            let trimmed = unkernelCloudCustomURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            baseURL = trimmed.isEmpty ? nil : URL(string: trimmed)
+        } else {
+            baseURL = resolvedProvider.defaultBaseURL
+        }
+        let modelID = unkernelCloudModel(for: resolvedProvider)
+        let key = apiKeyOverride ?? unkernelCloudAPIKey(for: resolvedProvider)
+        return UnkernelCloudConfiguration(
+            provider: resolvedProvider,
+            baseURL: baseURL,
+            modelID: modelID,
+            apiKey: key
+        )
+    }
+
     /// Selected downloadable on-device MLX model identifier (e.g. `"ternary-bonsai-2-4b"`). Defaults to `""` (Apple built-in).
     public var localModelSelectedID: String {
         get {

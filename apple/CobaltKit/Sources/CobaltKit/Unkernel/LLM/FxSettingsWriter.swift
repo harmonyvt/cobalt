@@ -1,13 +1,14 @@
 import Foundation
 
 /// Off-main helper that safely creates or merges `/mnt/io/.fx/settings.json` inside the Unkernel
-/// workspace with `apple-local` and `mac-lan` provider definitions while preserving all existing
-/// user cloud API keys, custom providers, and unrelated settings.
+/// workspace with `apple-local`, `on-device-mlx`, `mac-lan`, and `cloud-proxy` provider definitions
+/// while preserving all existing manual user cloud API keys, custom providers, and unrelated settings.
 public enum FxSettingsWriter: Sendable {
     public static let defaultProxyBaseURL = "http://127.0.0.1:11435"
     public static let appleLocalProviderKey = "apple-local"
     public static let onDeviceMLXProviderKey = "on-device-mlx"
     public static let macLanProviderKey = "mac-lan"
+    public static let cloudProxyProviderKey = "cloud-proxy"
 
     public struct Configuration: Sendable, Equatable {
         /// Guest-side loopback URL forwarded via Wisp to `UnkernelLLMServer` (default: `http://127.0.0.1:11435`).
@@ -16,6 +17,8 @@ public enum FxSettingsWriter: Sendable {
         public var appleStatus: UnkernelAppleModelStatus
         /// Live downloaded on-device MLX model capability snapshot.
         public var mlxStatus: UnkernelLocalMLXStatus
+        /// Live host-proxied cloud provider capability snapshot (never contains raw API keys).
+        public var cloudStatus: UnkernelCloudStatus
         /// Active model identifier for the Mac / LAN server (e.g. `qwen3-coder:30b`).
         public var lanModelName: String
         /// Context window advertised in `fx` metadata for `mac-lan`.
@@ -32,6 +35,7 @@ public enum FxSettingsWriter: Sendable {
             proxyBaseURL: String = FxSettingsWriter.defaultProxyBaseURL,
             appleStatus: UnkernelAppleModelStatus,
             mlxStatus: UnkernelLocalMLXStatus = .unconfigured,
+            cloudStatus: UnkernelCloudStatus = .unconfigured,
             lanModelName: String = "qwen3-coder:30b",
             lanContextWindow: Int = 32768,
             lanSupportsToolUse: Bool = true,
@@ -41,6 +45,7 @@ public enum FxSettingsWriter: Sendable {
             self.proxyBaseURL = proxyBaseURL
             self.appleStatus = appleStatus
             self.mlxStatus = mlxStatus
+            self.cloudStatus = cloudStatus
             self.lanModelName = lanModelName
             self.lanContextWindow = lanContextWindow
             self.lanSupportsToolUse = lanSupportsToolUse
@@ -188,6 +193,22 @@ public enum FxSettingsWriter: Sendable {
             "model_metadata": .object(mlxMetadataDict),
         ])
 
+        let trimmedCloudModel = configuration.cloudStatus.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if configuration.cloudStatus.configured, !trimmedCloudModel.isEmpty {
+            var cloudMetadataDict = providers[cloudProxyProviderKey]?.objectValue?["model_metadata"]?.objectValue ?? [:]
+            cloudMetadataDict[trimmedCloudModel] = .object([
+                "context_window": .int(max(16_384, configuration.cloudStatus.contextWindow)),
+                "supports_tool_use": .bool(configuration.cloudStatus.supportsToolUse),
+                "supports_vision": .bool(configuration.cloudStatus.supportsVision),
+            ])
+            providers[cloudProxyProviderKey] = .object([
+                "protocol": .string("openai-chat-completions"),
+                "base_url": .string("\(normalizedBase)/cloud/v1"),
+                "auth": .object(["type": .string("none")]),
+                "model_metadata": .object(cloudMetadataDict),
+            ])
+        }
+
         root["providers"] = .object(providers)
 
         if let preset = configuration.activePreset {
@@ -209,16 +230,28 @@ public enum FxSettingsWriter: Sendable {
                 root["models"] = .object(models)
 
             case .cloud:
-                // Only switch away if currently pointing at a local preset; never clobber an active cloud provider.
-                let current = root["provider"]?.stringValue
-                if current == appleLocalProviderKey || current == onDeviceMLXProviderKey || current == macLanProviderKey {
-                    let cloudCandidates = providers.keys
-                        .filter { $0 != appleLocalProviderKey && $0 != onDeviceMLXProviderKey && $0 != macLanProviderKey }
-                        .sorted()
-                    if let restored = cloudCandidates.first {
-                        root["provider"] = .string(restored)
-                    } else {
-                        root.removeValue(forKey: "provider")
+                if configuration.cloudStatus.configured, !trimmedCloudModel.isEmpty {
+                    root["provider"] = .string(cloudProxyProviderKey)
+                    models[cloudProxyProviderKey] = .string(trimmedCloudModel)
+                    root["models"] = .object(models)
+                } else {
+                    // Fallback to any manual user cloud provider in .fx/settings.json without clobbering it.
+                    let managedKeys: Set<String> = [
+                        appleLocalProviderKey,
+                        onDeviceMLXProviderKey,
+                        macLanProviderKey,
+                        cloudProxyProviderKey,
+                    ]
+                    let current = root["provider"]?.stringValue
+                    if let current, managedKeys.contains(current) {
+                        let cloudCandidates = providers.keys
+                            .filter { !managedKeys.contains($0) }
+                            .sorted()
+                        if let restored = cloudCandidates.first {
+                            root["provider"] = .string(restored)
+                        } else {
+                            root.removeValue(forKey: "provider")
+                        }
                     }
                 }
             }

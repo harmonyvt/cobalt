@@ -5,6 +5,7 @@ import * as z from "zod";
 import { capabilities } from "../../app-routes";
 import { livePushConfigured } from "../../apns";
 import { chatModelFrom } from "../../chat";
+import { cloudChatCapabilitiesMeta } from "../../llm-provider";
 import { embedFrom } from "../../deps";
 import { editTablesPresent } from "../../edits";
 import { MEDIA_NAME_REGEX, parseAuthorization, TUNNEL_PARAMS, WEBP_ID_REGEX } from "../../gate";
@@ -40,8 +41,9 @@ export async function helperHas(container: ContainerStub): Promise<[boolean, boo
 }
 
 // Chat is on with a model (the Anthropic key) and a code runner (the LOADER binding, index.ts).
-const chatOn = (ctx: OpContext): boolean =>
-    (ctx.edge.chatModel === undefined ? chatModelFrom(ctx.env, ctx.edge.modelFetch) : ctx.edge.chatModel) !== null && !!ctx.edge.codeRunner;
+const resolvedChatModel = (ctx: OpContext) =>
+    ctx.edge.chatModel === undefined ? chatModelFrom(ctx.env, ctx.edge.modelFetch) : ctx.edge.chatModel;
+const chatOn = (ctx: OpContext): boolean => resolvedChatModel(ctx) !== null && !!ctx.edge.codeRunner;
 
 // What a /capabilities request carried: the service, no header, a bad header or a well-formed key (D1 decides later
 // whether it is registered). Never a refusal.
@@ -77,6 +79,8 @@ export const capabilitiesOp = defineOp({
         const { auth, key } = capabilitiesAuth(ctx.caller === "service", ctx.request!.headers.get("Authorization"));
         const env = ctx.env;
         const helper = await helperHas(ctx.container);
+        const chatModel = resolvedChatModel(ctx);
+        const isChatEnabled = chatModel !== null && !!ctx.edge.codeRunner;
         const r = await capabilities(
             ctx.app(),
             auth,
@@ -87,7 +91,7 @@ export const capabilitiesOp = defineOp({
             helper[2],
             helper[3],
             embedFrom(env) !== null,
-            chatOn(ctx),
+            isChatEnabled,
             stageBaseFrom(env) !== null,
             twitchConfigFrom(env) !== null,
             // the editor is on exactly while the renderer binding is there and migration 0021 is applied (section 31.13)
@@ -101,10 +105,20 @@ export const capabilitiesOp = defineOp({
             // section 49: the yt-dlp box
             !!env.YTDLP,
         );
-        // section 58: the PostHog project for the apps' SDK, to keyed callers only (a client key D1 accepted)
-        const ph = postHogConfig(env);
-        if (ph && auth === "key" && r.status === 200 && (r.body as { key?: unknown } | null)?.key === "valid") {
-            return { status: r.status, body: { ...(r.body as Record<string, unknown>), posthog: { token: ph.token, host: ph.host } } };
+        if (r.status === 200 && r.body && typeof r.body === "object") {
+            const extra: Record<string, unknown> = {};
+            const validKey = auth === "key" && (r.body as { key?: unknown } | null)?.key === "valid";
+            if (isChatEnabled && (validKey || auth === "service")) {
+                extra.chat = cloudChatCapabilitiesMeta(env, chatModel?.model);
+            }
+            // section 58: the PostHog project for the apps' SDK, to keyed callers only (a client key D1 accepted)
+            const ph = postHogConfig(env);
+            if (ph && validKey) {
+                extra.posthog = { token: ph.token, host: ph.host };
+            }
+            if (Object.keys(extra).length > 0) {
+                return { status: r.status, body: { ...(r.body as Record<string, unknown>), ...extra } };
+            }
         }
         return { status: r.status, body: r.body };
     },

@@ -8,6 +8,7 @@ struct LocalModelQuickSwitcherPopover: View {
     let model: AppModel
     let onManageModels: () -> Void
     var onOpenRuntime: (() -> Void)? = nil
+    var onConfigureCloud: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     private var store: UnkernelStore { model.unkernel }
@@ -124,26 +125,44 @@ struct LocalModelQuickSwitcherPopover: View {
             .buttonStyle(.plain)
 
             // Cloud preset
+            let cloudStatus = model.unkernel.llmStatus.cloudStatus
+            let cloudConfigured = cloudStatus.configured
+            let cloudTitle = cloudConfigured
+                ? "\(cloudStatus.provider.shortName) · \(TerminalLLMStatusFormatter.shortCloudModelName(cloudStatus.modelID))"
+                : "cloud api · \(cloudStatus.provider.shortName)"
+            let cloudSubtitle = cloudConfigured
+                ? "keychain proxy · \(TerminalLLMStatusFormatter.formatCloudContext(cloudStatus.contextWindow)) ctx"
+                : (cloudStatus.reason?.lowercased() ?? "add api key in settings")
+
             Button {
                 model.settings.unkernelLLMPreset = .cloud
                 Task {
                     await model.syncUnkernelLLMSettings()
                     onDismiss()
+                    if !cloudConfigured {
+                        onConfigureCloud?()
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("cloud api")
+                        Text(cloudTitle)
                             .font(CobaltType.caption)
                             .foregroundStyle(CobaltColor.text)
-                        Text("api key in /mnt/io/.fx/settings.json")
+                            .lineLimit(1)
+                        Text(cloudSubtitle)
                             .font(CobaltType.badge)
-                            .foregroundStyle(CobaltColor.caption)
+                            .foregroundStyle(cloudConfigured ? CobaltColor.caption : CobaltColor.linkBlue)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 6)
-                    if model.settings.unkernelLLMPreset == .cloud {
+                    if model.settings.unkernelLLMPreset == .cloud, cloudConfigured {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(CobaltColor.linkBlue)
+                    } else if !cloudConfigured {
+                        Text("setup")
+                            .font(CobaltType.badge)
                             .foregroundStyle(CobaltColor.linkBlue)
                     }
                 }
@@ -155,6 +174,7 @@ struct LocalModelQuickSwitcherPopover: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("terminal.fx.switchCloud")
 
             Divider().overlay(CobaltColor.hairline)
 

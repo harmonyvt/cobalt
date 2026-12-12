@@ -12,7 +12,7 @@ import SwiftUI
 /// Twitch and 7tv have no settings of their own: they connect from their screens (the Live tab), so there is nothing to
 /// move for them here.
 enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
-    case account, downloads, media, live
+    case account, downloads, media, ai, live
 
     var id: String { rawValue }
 
@@ -21,6 +21,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .account: Copy.SettingsHub.account
         case .downloads: Copy.SettingsHub.downloads
         case .media: Copy.SettingsHub.media
+        case .ai: Copy.SettingsHub.ai
         case .live: Copy.SettingsHub.live
         }
     }
@@ -30,6 +31,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .account: Copy.SettingsHub.accountDetail
         case .downloads: Copy.SettingsHub.downloadsDetail
         case .media: Copy.SettingsHub.mediaDetail
+        case .ai: Copy.SettingsHub.aiDetail
         case .live: Copy.SettingsHub.liveDetail
         }
     }
@@ -39,6 +41,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .account: "person.crop.circle"
         case .downloads: "arrow.down.circle"
         case .media: "photo.on.rectangle"
+        case .ai: "sparkles"
         case .live: "dot.radiowaves.left.and.right"
         }
     }
@@ -77,15 +80,17 @@ struct SettingsGroupPage: View {
                 PrivateLinksSettingsSection(model: model).id(hasKey)
                 // hidden posts and auto-hide rules (APP-API-CONTRACT 37.7)
                 HiddenSettingsSection(model: model).id(hasKey)
-            case .live:
-                SettingsPowerSection(model: model)
-                SettingsLiveActivitySection(model: model)
+            case .ai:
+                CloudChatProvidersSection(model: model)
                 UnkernelSettingsSection(model: model)
                 if model.unkernel.snapshot.isSupported || model.isPreview {
                     UnkernelMcpBridgeSection(model: model)
                 }
                 // made again when a key is pasted or reset, so it asks the server with the new key
                 McpSettingsSection(model: model).id(hasKey)
+            case .live:
+                SettingsPowerSection(model: model)
+                SettingsLiveActivitySection(model: model)
                 SettingsMenuBarSection(model: model)
                 #if os(macOS)
                 // the "paste from anywhere" keys and the right-click service

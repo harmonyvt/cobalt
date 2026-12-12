@@ -130,6 +130,7 @@ enum PreviewData {
         }
         if scenario.hasChat && caps.kind == .fork {
             caps.chat = true
+            caps.chatInfo = CloudChatInfo(provider: "cloudflare-ai-gateway", model: "claude-haiku-5-5", gateway: true)
         }
         if scenario.hasStage && caps.kind == .fork {
             caps.stage = true

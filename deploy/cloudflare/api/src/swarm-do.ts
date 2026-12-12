@@ -6,7 +6,8 @@
 // the code in the Worker Loader sandbox. Imported only by the Worker entry (index.ts).
 import { getContainer } from "@cloudflare/containers";
 import { DurableObject } from "cloudflare:workers";
-import { chatModelFrom, CHAT_MODEL_DEFAULT } from "./chat";
+import { chatModelFrom } from "./chat";
+import { swarmModelIdFrom } from "./llm-provider";
 import { loaderRunner } from "./chat-loader";
 import { relayFetch } from "./model-fetch";
 import { opBase } from "./registry/context";
@@ -34,8 +35,8 @@ export class Swarm extends DurableObject<Env> {
             },
             tick: (id) => {
                 const base = this.base();
-                // always Haiku 5.5, whatever CHAT_MODEL says
-                const model = chatModelFrom({ ...this.env, CHAT_MODEL: CHAT_MODEL_DEFAULT }, base.edge.modelFetch);
+                // Defaults to Haiku 5.5 independently of CHAT_MODEL; configurable via SWARM_MODEL.
+                const model = chatModelFrom({ ...this.env, CHAT_MODEL: swarmModelIdFrom(this.env) }, base.edge.modelFetch);
                 return swarmTick(swarmRunDeps(base, model, sleep), id);
             },
         });

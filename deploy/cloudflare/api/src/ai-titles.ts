@@ -14,6 +14,7 @@ import { hiddenRows } from "./hidden-store";
 import { POST_KEY_SQL } from "./post-key";
 import { MAX_TITLE_CODE_POINTS, cleanTitle } from "./studio";
 import { effectiveVisibility } from "./visibility";
+import { openRouterChatUrlFrom } from "./llm-provider";
 
 export const AI_TITLE_MODEL_DEFAULT = "minimax/minimax-m3.1-flash";
 // Bumped when the prompt changes: every AI title is written again.
@@ -47,7 +48,13 @@ export type TitleAnswer = {
 };
 export type Titler = { model: string; title(input: TitleInput): Promise<TitleAnswer> };
 
-export type TitlerEnv = { OPENROUTER_API_KEY?: string; AI_TITLE_MODEL?: string; AI_TITLES?: string };
+export type TitlerEnv = {
+    OPENROUTER_API_KEY?: string;
+    AI_TITLE_MODEL?: string;
+    AI_TITLES?: string;
+    AI_GATEWAY_BASE_URL?: string;
+    ROAST_BASE_URL?: string;
+};
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
@@ -127,6 +134,7 @@ export function titlerFrom(env: TitlerEnv, fetchFn: typeof fetch = fetch): Title
     const key = (env.OPENROUTER_API_KEY ?? "").trim();
     if (!key || env.AI_TITLES === "0") return null;
     const model = (env.AI_TITLE_MODEL ?? "").trim() || AI_TITLE_MODEL_DEFAULT;
+    const endpoint = openRouterChatUrlFrom(env);
     return {
         model,
         async title(input) {
@@ -140,7 +148,7 @@ export function titlerFrom(env: TitlerEnv, fetchFn: typeof fetch = fetch): Title
             });
             try {
                 const res = await Promise.race([
-                    fetchFn(OPENROUTER_URL, {
+                    fetchFn(endpoint, {
                         method: "POST",
                         headers: {
                             authorization: `Bearer ${key}`,
