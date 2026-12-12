@@ -147,7 +147,7 @@ final class TwitchDualFloatingPanel: NSObject, NSWindowDelegate {
 
     func toggleAspect(host: TwitchPlayerHost) {
         if host.activeChannels.count >= 3 {
-            host.toggleMultiStageMode()
+            host.setMultiStageMode(host.multiStageMode.next)
             return
         }
         aspect = aspect.toggled
@@ -235,7 +235,8 @@ private struct TwitchDualFloatingPanelContent: View {
         let spotlight = host.multiMixer.spotlightSlot
         let dockSlots = activeSlots.filter { $0 != spotlight }
 
-        if host.multiStageMode == .grid {
+        switch host.multiStageMode {
+        case .grid:
             if streamCount == 3 {
                 HStack(spacing: 2) {
                     multiTile(slot: spotlight)
@@ -259,14 +260,30 @@ private struct TwitchDualFloatingPanelContent: View {
                     }
                 }
             }
-        } else {
-            // Spotlight + right dock strip (3:1 ratio fits cleanly in 16:9 floating panel)
+        case .spotlight, .split7030:
+            // Spotlight / 70-30 + right dock strip
             GeometryReader { geo in
-                let heroWidth = geo.size.width * 0.72
+                let fraction: CGFloat = host.multiStageMode == .split7030 ? 0.68 : 0.72
+                let heroWidth = geo.size.width * fraction
                 HStack(spacing: 2) {
                     multiTile(slot: spotlight)
                         .frame(width: heroWidth, height: geo.size.height)
                     VStack(spacing: 2) {
+                        ForEach(dockSlots) { slot in
+                            multiTile(slot: slot)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        case .stacked, .theaterStrip:
+            GeometryReader { geo in
+                let fraction: CGFloat = host.multiStageMode == .stacked ? 0.58 : 0.74
+                let heroHeight = geo.size.height * fraction
+                VStack(spacing: 2) {
+                    multiTile(slot: spotlight)
+                        .frame(width: geo.size.width, height: heroHeight)
+                    HStack(spacing: 2) {
                         ForEach(dockSlots) { slot in
                             multiTile(slot: slot)
                         }
@@ -465,9 +482,7 @@ private struct TwitchDualFloatingPanelContent: View {
 
                     Button(action: onToggleAspect) {
                         let icon: String = if isMulti {
-                            host.multiStageMode == .spotlight
-                                ? (streamCount == 4 ? Symbol.Twitch.quadGrid : Symbol.Twitch.mosaicGrid)
-                                : Symbol.Twitch.spotlightStrip
+                            host.multiStageMode.symbolName(forStreamCount: streamCount)
                         } else {
                             aspect == .focus16x9 ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout
                         }
@@ -479,7 +494,7 @@ private struct TwitchDualFloatingPanelContent: View {
                     .foregroundStyle(.white)
                     .mediaGlassCircle()
                     .help(isMulti
-                          ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
+                          ? host.multiStageMode.label(forStreamCount: streamCount)
                           : (aspect == .focus16x9 ? Copy.Twitch.dualSideBySide32x9 : Copy.Twitch.dualFocus16x9))
                 }
             }

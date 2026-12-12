@@ -419,9 +419,21 @@ struct TwitchStreamPage: View {
     private func makeTVHandoffContext() -> TwitchTVHandoffContext {
         let layout: TVHandoffLayoutMode
         if channels.count >= 3 {
-            layout = host.multiStageMode == .grid ? .grid : .spotlight
+            switch host.multiStageMode {
+            case .spotlight: layout = .spotlight
+            case .grid: layout = .grid
+            case .split7030: layout = .split7030
+            case .stacked: layout = .stacked
+            case .theaterStrip: layout = .theaterStrip
+            }
         } else if channels.count == 2 {
-            layout = host.dualStageMode == .split5050 ? .grid : .spotlight
+            switch host.dualStageMode {
+            case .focusInset: layout = .spotlight
+            case .split5050: layout = .grid
+            case .split7030: layout = .split7030
+            case .stacked: layout = .stacked
+            case .theaterStrip: layout = .theaterStrip
+            }
         } else {
             layout = .spotlight
         }
@@ -431,11 +443,23 @@ struct TwitchStreamPage: View {
             : .all
 
         let audioMixAll: Bool
-        if channels.count >= 3 {
-            if case .multi = host.multiMixer.mode { audioMixAll = true } else { audioMixAll = false }
-        } else if channels.count == 2 {
-            let g = host.dualMixer.gains
-            audioMixAll = !g.primaryMuted && !g.secondaryMuted && g.louderSlot == nil
+        var channelVolumes: [String: Float] = [:]
+        if channels.count >= 2 {
+            if case .multi = host.multiMixer.mode {
+                let slots = TwitchStreamSlot.slots(forCount: channels.count)
+                let weights = slots.map { host.multiMixer.slotWeight(for: $0) }
+                audioMixAll = weights.allSatisfy { $0 >= 0.95 }
+                for (idx, ch) in channels.enumerated() where idx < slots.count {
+                    channelVolumes[ch] = host.multiMixer.slotWeight(for: slots[idx])
+                }
+            } else if channels.count == 2 {
+                let g = host.dualMixer.gains
+                audioMixAll = !g.primaryMuted && !g.secondaryMuted && g.louderSlot == nil
+                channelVolumes[channels[0]] = g.primaryMuted ? 0 : g.primary
+                channelVolumes[channels[1]] = g.secondaryMuted ? 0 : g.secondary
+            } else {
+                audioMixAll = false
+            }
         } else {
             audioMixAll = false
         }
@@ -451,9 +475,11 @@ struct TwitchStreamPage: View {
             chatFilter: chatFilter,
             showChat: true,
             audioMixAll: audioMixAll,
+            channelVolumes: channelVolumes,
             channelDisplayNames: names,
             canUseCloudFallback: signedIn,
             client: model.apiClient,
+            appModel: model,
             onPauseLocal: canPauseLocally ? { host.setPaused(true) } : nil
         )
     }

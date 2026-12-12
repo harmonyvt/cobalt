@@ -244,10 +244,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     var isDualStream: Bool { channel != nil && secondaryChannel != nil }
     /// True when three or four concurrent Twitch streams are active.
     var isMultiStream: Bool { activeChannels.count >= 3 }
-    /// Dual-stream visual layout mode (Focus + Inset default; 1-tap 50/50 toggle) for N = 2.
+    /// Dual-stream visual layout mode (Focus + Inset default, plus 50/50, 70/30, Stacked, Cinema + Strip) for N = 2.
     var dualStageMode: TwitchDualStageMode = .focusInset {
         didSet {
             guard dualStageMode != oldValue else { return }
+            let mapped = dualStageMode.multiStageMode
+            if multiStageMode != mapped {
+                multiStageMode = mapped
+            }
             syncDualPiPLayout()
             applyQualityBudget()
             Breadcrumbs.add("twitch.stage.layout", [
@@ -257,10 +261,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             scheduleSurfaceHealthCheck(reason: "dual_layout")
         }
     }
-    /// Multi-stream visual layout mode (Spotlight vs. Grid/Mosaic/Quad) for N = 3...4.
+    /// Multi-stream visual layout mode (Spotlight, Grid, 70/30, Stacked, Cinema + Strip) for N = 3...4.
     var multiStageMode: TwitchMultiStageMode = .spotlight {
         didSet {
             guard multiStageMode != oldValue else { return }
+            let mapped = multiStageMode.dualStageMode
+            if dualStageMode != mapped {
+                dualStageMode = mapped
+            }
             Breadcrumbs.add("twitch.stage.layout", [
                 "streams": .int(activeChannels.count),
                 "mode": .string(multiStageMode.rawValue),
@@ -272,6 +280,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     let dualMixer = TwitchDualAudioMixer()
     /// Equal-power N-channel audio mixer for N = 2...4.
     let multiMixer = TwitchMultiAudioMixer()
+    /// Guards against recursive sync callbacks between `dualMixer` and `multiMixer` in 2-stream mode.
+    @ObservationIgnored private var isSyncingAudioMixers = false
     /// Observable state for extra slots (`.c` and `.d`).
     private(set) var extraSlotStates: [TwitchStreamSlot: TwitchSlotState] = [:]
     /// Currently visually focused / spotlighted channel login.
@@ -1620,7 +1630,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             return
         }
         if isDualStream {
-            dualMixer.syncToTarget(animated: false)
+            if multiMixer.audibleSlots.isEmpty {
+                multiMixer.syncToTarget(animated: false)
+            } else {
+                dualMixer.syncToTarget(animated: false)
+            }
             return
         }
         if activeMode == .lowLatency {
@@ -1834,7 +1848,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 || extraSlotStates[.c]?.channel != nil || extraSlotStates[.d]?.channel != nil
             if hasExtra {
                 reconcileAllSlotsZeroFlash(to: normalized)
-                multiMixer.configure(slotCount: 2, spotlight: .a, animated: false)
+                withAudioMixerSyncSuppressed {
+                    multiMixer.reset(slotCount: 2, spotlight: .a, animated: false)
+                }
                 dualMixer.reset(focused: .primary, animated: false)
                 #if os(iOS)
                 if !isPiPOwningViews, let source = dualPiPSourceView {
@@ -2198,8 +2214,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         syncSystemResourceBudgets(streamCount: 2)
 
         // Reset mixer to follow-focus on primary (A = 1.0, B = 0.0) without clicking primary audio.
+        withAudioMixerSyncSuppressed {
+            multiMixer.reset(slotCount: 2, spotlight: .a, animated: false)
+        }
         dualMixer.reset(focused: .primary, animated: false)
-        multiMixer.configure(slotCount: 2, spotlight: .a, animated: false)
 
         if !primaryAlreadyLive {
             resolvedMasterURL = nil
@@ -2348,11 +2366,83 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     func toggleDualStageMode() {
-        dualStageMode = dualStageMode == .focusInset ? .split5050 : .focusInset
+        dualStageMode = dualStageMode.toggled
     }
 
     func toggleMultiStageMode() {
-        multiStageMode = multiStageMode == .spotlight ? .grid : .spotlight
+        multiStageMode = multiStageMode.toggled
+    }
+
+    func setDualStageMode(_ mode: TwitchDualStageMode) {
+        dualStageMode = mode
+    }
+
+    func setMultiStageMode(_ mode: TwitchMultiStageMode) {
+        multiStageMode = mode
+    }
+
+    /// Sets the active visual layout preset across 2, 3, or 4 simultaneous streams.
+    func setStageLayoutMode(_ mode: TwitchMultiStageMode) {
+        if activeChannels.count >= 3 {
+            multiStageMode = mode
+        } else {
+            dualStageMode = mode.dualStageMode
+        }
+    }
+
+    private func withAudioMixerSyncSuppressed(_ body: () -> Void) {
+        let wasSyncing = isSyncingAudioMixers
+        isSyncingAudioMixers = true
+        defer { isSyncingAudioMixers = wasSyncing }
+        body()
+    }
+
+    /// Mirrors `dualMixer` state into `multiMixer` when 2 streams are active so opening the
+    /// per-stream granular audio mixer always reflects the live `A · Mix · B` balance and focus.
+    private func syncMultiMixerFromDual(scrubbing: Bool = false) {
+        guard activeChannels.count == 2 else { return }
+        withAudioMixerSyncSuppressed {
+            let focusSlot = dualMixer.focusedSlot.streamSlot
+            if multiMixer.activeSlots != [.a, .b] {
+                multiMixer.configure(slotCount: 2, spotlight: focusSlot, animated: false)
+            } else if multiMixer.spotlightSlot != focusSlot {
+                multiMixer.setSpotlight(focusSlot, animated: false)
+            }
+            if !dualMixer.isPinned {
+                multiMixer.unpin(animated: false)
+            } else if abs(dualMixer.balance - 0.5) < 0.01 {
+                multiMixer.mixAllEqually(animated: false)
+            } else {
+                multiMixer.setDualBalance(dualMixer.balance, scrubbing: scrubbing)
+            }
+        }
+    }
+
+    /// Mirrors `multiMixer` granular slider/preset state into `dualMixer` when 2 streams are active
+    /// so the `A · Mix · B` crossfader thumb, pin badge, and speaker badges stay continuously in sync.
+    private func syncDualMixerFromMulti(gains: [TwitchStreamSlot: Float]) {
+        guard activeChannels.count == 2 else { return }
+        withAudioMixerSyncSuppressed {
+            let focusDual = multiMixer.spotlightSlot.dualSlot ?? .primary
+            switch multiMixer.mode {
+            case .followSpotlight:
+                dualMixer.setFocus(focusDual, animated: false)
+                dualMixer.unpin(animated: false)
+            case .pinned(.a):
+                dualMixer.selectPreset(.primary, animated: false)
+            case .pinned(.b):
+                dualMixer.selectPreset(.secondary, animated: false)
+            case .pinned, .multi:
+                let gA = max(0, gains[.a] ?? 0)
+                let gB = max(0, gains[.b] ?? 0)
+                if gA <= 0.001 && gB <= 0.001 {
+                    dualMixer.scrubBalance(to: 0.5)
+                } else {
+                    let balance = Double(atan2(gB, gA)) / (.pi / 2.0)
+                    dualMixer.scrubBalance(to: balance)
+                }
+            }
+        }
     }
 
     func setSpotlight(_ slot: TwitchStreamSlot) {
@@ -2390,6 +2480,13 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     func setDualFocus(_ slot: TwitchDualSlot) {
         guard activeChannels.count == 2 else { return }
         dualMixer.setFocus(slot, animated: true)
+        withAudioMixerSyncSuppressed {
+            if multiMixer.activeSlots != [.a, .b] {
+                multiMixer.configure(slotCount: 2, spotlight: slot.streamSlot, animated: false)
+            } else {
+                multiMixer.setSpotlight(slot.streamSlot, animated: false)
+            }
+        }
         attachedModel?.twitch.updateCombinedChatFocus(focusedChannel)
         syncDualPiPLayout()
         syncNowPlaying()
@@ -2442,6 +2539,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         curve: TwitchVolumeRampCurve,
         updateMuteOnEndpoints: Bool
     ) {
+        guard !isSyncingAudioMixers else { return }
         guard activeChannels.count <= 2 else { return }
         let pGain: Float = isEffectivelyMuted ? 0.0 : primaryGain
         let sGain: Float = isEffectivelyMuted ? 0.0 : secondaryGain
@@ -2471,6 +2569,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             }()
             _ = await (p, s)
         }
+        syncMultiMixerFromDual(scrubbing: duration <= TwitchDualAudioMixer.scrubRampDuration + 0.01)
         if powerPolicy.singleVideoDecoderOnly && activeChannels.count > 1 {
             applyExtremeSingleDecoderGate()
         }
@@ -2488,7 +2587,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         curve: TwitchVolumeRampCurve,
         updateMuteOnEndpoints: Bool
     ) {
-        guard activeChannels.count >= 3 else { return }
+        guard !isSyncingAudioMixers else { return }
+        guard activeChannels.count >= 2 else { return }
         let rampDuration: Duration = .seconds(max(0, duration))
         let pairs: [(TwitchNativeEngine, Float)] = TwitchStreamSlot.slots(forCount: activeChannels.count).compactMap { slot in
             guard let eng = engine(for: slot) else { return nil }
@@ -2508,6 +2608,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                     }
                 }
             }
+        }
+        if activeChannels.count == 2 {
+            syncDualMixerFromMulti(gains: gains)
         }
         if powerPolicy.singleVideoDecoderOnly && activeChannels.count > 1 {
             applyExtremeSingleDecoderGate()
@@ -2911,7 +3014,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             if isEffectivelyMuted {
                 isAudible = false
             } else if count == 2 {
-                isAudible = (slot == .a) ? !dualMixer.gains.primaryMuted : !dualMixer.gains.secondaryMuted
+                isAudible = !multiMixer.audibleSlots.isEmpty
+                    && ((slot == .a) ? !dualMixer.gains.primaryMuted : !dualMixer.gains.secondaryMuted)
             } else {
                 isAudible = multiMixer.gains.gain(for: slot) > 0.05
             }
@@ -3035,7 +3139,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let isOverride = self.powerPolicy.preference == .fullPower
             let stillUncapped = self.powerPolicy.tier == .standard
                 && (isOverride || !self.lastThermalShouldThrottle)
-                && (self.activeChannels.count <= 1 || (self.activeChannels.count == 2 && self.dualStageMode == .split5050))
+                && (self.activeChannels.count <= 1 || (self.activeChannels.count == 2 && self.dualStageMode != .focusInset))
             guard stillUncapped else { return }
             let saved = self.preBudgetVariantIDs
             self.preBudgetVariantIDs.removeAll()
@@ -3233,7 +3337,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             } else if self.activeChannels.count >= 3 {
                 self.multiMixer.gains.gain(for: .a)
             } else if self.isDualStream {
-                self.dualMixer.gains.primary
+                self.multiMixer.audibleSlots.isEmpty ? 0.0 : self.dualMixer.gains.primary
             } else {
                 1.0
             }
@@ -3322,7 +3426,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             } else if self.activeChannels.count >= 3 {
                 self.multiMixer.gains.gain(for: .b)
             } else {
-                self.dualMixer.gains.secondary
+                self.multiMixer.audibleSlots.isEmpty ? 0.0 : self.dualMixer.gains.secondary
             }
             let initialMuted = initialGain <= 0.0001
             await engine.setEventHandler { event in

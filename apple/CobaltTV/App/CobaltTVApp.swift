@@ -39,6 +39,7 @@ struct CobaltTVApp: App {
 private enum TVTab: String, Hashable {
     case wallpaper
     case gallery
+    case sevenTv
     case watch
     case account
 }
@@ -67,6 +68,8 @@ private struct TVRootShell: View {
     @State private var handoffReceiver = TVHandoffReceiver()
     @State private var isPureWallpaper = false
     @State private var isWatchingFullscreen = false
+    @State private var showChatEmotes = false
+    @State private var tvStateRevision = 0
     @State private var lifecycleSnapshot = AppLifecycle.shared.snapshot
     @State private var didReportLaunch = false
 
@@ -75,7 +78,7 @@ private struct TVRootShell: View {
     }
 
     private var shouldKeepScreenAwake: Bool {
-        (selectedTab == .wallpaper && wallpaperModel.phase == .running && !wallpaperModel.snapshot.isPaused)
+        (selectedTab == .wallpaper && wallpaperModel.phase == .running && !wallpaperModel.isUserPaused)
             || (isWatchingFullscreen && !streamHost.activeChannels.isEmpty && !streamHost.isPaused)
     }
 
@@ -89,6 +92,7 @@ private struct TVRootShell: View {
         switch selectedTab {
         case .wallpaper: return .wallpaper
         case .gallery: return .gallery
+        case .sevenTv: return .sevenTv
         case .watch: return .watchLobby
         case .account: return .account
         }
@@ -102,6 +106,9 @@ private struct TVRootShell: View {
                     host: streamHost,
                     onClose: {
                         isWatchingFullscreen = false
+                    },
+                    onOpenChatEmotes: {
+                        showChatEmotes = true
                     }
                 )
             } else if isPureWallpaper {
@@ -137,6 +144,14 @@ private struct TVRootShell: View {
                         )
                     }
 
+                    Tab("7TV", systemImage: "face.smiling.inverse", value: TVTab.sevenTv) {
+                        TVSevenTvScreen(
+                            appModel: appModel,
+                            isSignedIn: isSignedIn,
+                            onOpenAccount: { selectedTab = .account }
+                        )
+                    }
+
                     Tab("Watch", systemImage: "play.tv.fill", value: TVTab.watch) {
                         TVWatchScreen(
                             appModel: appModel,
@@ -159,11 +174,19 @@ private struct TVRootShell: View {
                                 streamHost.stopAll()
                                 isPureWallpaper = false
                                 isWatchingFullscreen = false
+                                showChatEmotes = false
                             }
                         )
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showChatEmotes) {
+            TVChatEmotesSheet(
+                appModel: appModel,
+                emotes: TVChatSidebar.recentSevenTvEmotes(from: appModel.twitch),
+                onDismiss: { showChatEmotes = false }
+            )
         }
         .environment(\.lifecycle, lifecycleSnapshot)
         .overlay(alignment: .top) {
@@ -198,13 +221,24 @@ private struct TVRootShell: View {
             handoffReceiver.onHandoff = { payload in
                 applyIncomingHandoff(payload)
             }
-            handoffReceiver.updatePresence(mode: currentPresenceMode, channels: streamHost.activeChannels)
+            handoffReceiver.onControl = { command in
+                applyRemoteControl(command)
+            }
+            streamHost.onStateChanged = {
+                bumpAndSyncPresence()
+            }
+            wallpaperModel.onStateChanged = {
+                bumpAndSyncPresence()
+            }
+            syncPresence()
             handoffReceiver.start(client: appModel.apiClient, isSignedIn: isSignedIn)
             await appModel.refreshServer()
             handoffReceiver.updateAuth(client: appModel.apiClient, isSignedIn: isSignedIn)
             TVAnalytics.sync(model: appModel)
             if isSignedIn {
                 await appModel.twitch.load(force: false)
+                await appModel.sevenTv.load()
+                appModel.twitch.syncGlobalEmotes(force: false)
                 handoffReceiver.checkCloudPending()
             }
         }
@@ -218,27 +252,34 @@ private struct TVRootShell: View {
             if next != .wallpaper {
                 wallpaperModel.deactivate()
             }
-            syncPresence()
+            bumpAndSyncPresence()
         }
         .onChange(of: isPureWallpaper) { _, pure in
             TVAnalytics.screen(pure ? "tv.wallpaper.pure" : "tv.\(selectedTab.rawValue)")
-            syncPresence()
+            bumpAndSyncPresence()
         }
         .onChange(of: isWatchingFullscreen) { _, watching in
             if watching {
                 wallpaperModel.deactivate()
                 TVAnalytics.screen("tv.watch.stage")
             } else {
+                showChatEmotes = false
                 TVAnalytics.screen("tv.\(selectedTab.rawValue)")
             }
             updateIdleTimer()
-            syncPresence()
+            bumpAndSyncPresence()
         }
         .onChange(of: streamHost.activeChannels) { _, _ in
-            syncPresence()
+            bumpAndSyncPresence()
         }
         .onChange(of: isSignedIn) { _, signedIn in
             handoffReceiver.updateAuth(client: appModel.apiClient, isSignedIn: signedIn)
+            if signedIn {
+                Task {
+                    await appModel.sevenTv.load()
+                    appModel.twitch.syncGlobalEmotes(force: false)
+                }
+            }
         }
         .onChange(of: shouldKeepScreenAwake) { _, _ in
             updateIdleTimer()
@@ -264,15 +305,102 @@ private struct TVRootShell: View {
         streamHost.applyHandoff(payload, store: appModel.twitch)
         isWatchingFullscreen = !streamHost.activeChannels.isEmpty
         updateIdleTimer()
-        syncPresence()
+        bumpAndSyncPresence()
         TVAnalytics.event("tv_handoff_received", values: [
             "streamCount": .int(streamHost.activeChannels.count),
             "layoutMode": .string(streamHost.layoutMode.rawValue),
         ])
     }
 
+    private func applyRemoteControl(_ command: TVRemoteControlCommand) -> TVPresenceStatus {
+        switch command.action {
+        case .wallpaper(let wpAction):
+            if isWatchingFullscreen {
+                streamHost.stopAll()
+                isWatchingFullscreen = false
+            }
+            selectedTab = .wallpaper
+            wallpaperModel.activate(with: appModel)
+            wallpaperModel.applyRemoteAction(wpAction) { pure in
+                isPureWallpaper = pure
+            }
+        case .switchMode(let targetMode):
+            switch targetMode {
+            case .wallpaper:
+                if isWatchingFullscreen {
+                    streamHost.stopAll()
+                    isWatchingFullscreen = false
+                }
+                selectedTab = .wallpaper
+                wallpaperModel.activate(with: appModel)
+            case .gallery:
+                isPureWallpaper = false
+                if isWatchingFullscreen {
+                    streamHost.stopAll()
+                    isWatchingFullscreen = false
+                }
+                selectedTab = .gallery
+            case .sevenTv:
+                isPureWallpaper = false
+                if isWatchingFullscreen {
+                    streamHost.stopAll()
+                    isWatchingFullscreen = false
+                }
+                selectedTab = .sevenTv
+            case .watchLobby:
+                isPureWallpaper = false
+                isWatchingFullscreen = false
+                selectedTab = .watch
+            case .watching:
+                if !streamHost.activeChannels.isEmpty {
+                    isPureWallpaper = false
+                    wallpaperModel.deactivate()
+                    selectedTab = .watch
+                    isWatchingFullscreen = true
+                } else {
+                    selectedTab = .watch
+                }
+            case .account:
+                isPureWallpaper = false
+                isWatchingFullscreen = false
+                selectedTab = .account
+            }
+        default:
+            let stillWatching = streamHost.applyRemoteControl(command, store: appModel.twitch)
+            if !stillWatching {
+                isWatchingFullscreen = false
+                showChatEmotes = false
+            } else if !isWatchingFullscreen {
+                isPureWallpaper = false
+                wallpaperModel.deactivate()
+                selectedTab = .watch
+                isWatchingFullscreen = true
+            }
+        }
+        updateIdleTimer()
+        tvStateRevision &+= 1
+        let status = buildPresenceStatus()
+        handoffReceiver.updatePresence(status)
+        return status
+    }
+
+    private func bumpAndSyncPresence() {
+        tvStateRevision &+= 1
+        syncPresence()
+    }
+
+    private func buildPresenceStatus() -> TVPresenceStatus {
+        streamHost.buildPresenceStatus(
+            deviceId: handoffReceiver.deviceId,
+            deviceName: handoffReceiver.deviceName,
+            mode: currentPresenceMode,
+            wallpaper: wallpaperModel.buildRemoteState(isPureFullscreen: isPureWallpaper),
+            revisionOverride: tvStateRevision
+        )
+    }
+
     private func syncPresence() {
-        handoffReceiver.updatePresence(mode: currentPresenceMode, channels: streamHost.activeChannels)
+        handoffReceiver.updatePresence(buildPresenceStatus())
     }
 
     private func updateIdleTimer() {

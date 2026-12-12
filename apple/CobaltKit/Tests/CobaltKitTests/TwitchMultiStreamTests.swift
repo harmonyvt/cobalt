@@ -485,4 +485,200 @@ private final class SpyMultiAudioTarget: TwitchMultiAudioTarget {
         let hotHint = TwitchQualityBudgetHint(streamCount: 4, isSpotlight: false, isThermalThrottled: true)
         #expect(TwitchQualityBudgetPolicy.preferredVariant(from: variants, hint: hotHint)?.id == "360p30")
     }
+
+    // MARK: - 5 Layout Mixes (2, 3 & 4 Streams) & 2-Stream Granular Equal-Power Audio
+
+    @Test func allFiveLayoutModesRoundTripCycleAndProvideLabelsAndSymbols() {
+        #expect(TwitchDualStageMode.allCases == [.focusInset, .split5050, .split7030, .stacked, .theaterStrip])
+        #expect(TwitchMultiStageMode.allCases == [.spotlight, .grid, .split7030, .stacked, .theaterStrip])
+
+        // Existing toggled behavior stays 100% compatible
+        #expect(TwitchDualStageMode.focusInset.toggled == .split5050)
+        #expect(TwitchDualStageMode.split5050.toggled == .focusInset)
+        #expect(TwitchMultiStageMode.spotlight.toggled == .grid)
+        #expect(TwitchMultiStageMode.grid.toggled == .spotlight)
+
+        // 1-to-1 dual <-> multi mapping + sequential `.next` cycling across all 5 presets
+        var dualCursor: TwitchDualStageMode = .focusInset
+        var multiCursor: TwitchMultiStageMode = .spotlight
+        for expected in TwitchMultiStageMode.allCases {
+            #expect(multiCursor == expected)
+            #expect(dualCursor.multiStageMode == expected)
+            #expect(expected.dualStageMode == dualCursor)
+            #expect(TwitchMultiStageMode(dualCursor) == expected)
+
+            for count in [2, 3, 4] {
+                #expect(!expected.label(forStreamCount: count).isEmpty)
+                #expect(!expected.symbolName(forStreamCount: count).isEmpty)
+            }
+
+            dualCursor = dualCursor.next
+            multiCursor = multiCursor.next
+        }
+        #expect(dualCursor == .focusInset)
+        #expect(multiCursor == .spotlight)
+
+        // Stream-count-aware labels match the active topology
+        #expect(TwitchMultiStageMode.spotlight.label(forStreamCount: 2) == "Focus + Inset")
+        #expect(TwitchMultiStageMode.spotlight.label(forStreamCount: 3) == "Spotlight + Dock")
+        #expect(TwitchMultiStageMode.grid.label(forStreamCount: 2) == "50/50 Equal")
+        #expect(TwitchMultiStageMode.grid.label(forStreamCount: 3) == "1+2 Mosaic")
+        #expect(TwitchMultiStageMode.grid.label(forStreamCount: 4) == "2×2 Quad Grid")
+        #expect(TwitchMultiStageMode.split7030.label(forStreamCount: 2) == "70/30 Split")
+        #expect(TwitchMultiStageMode.stacked.label(forStreamCount: 2) == "Stacked Top/Bottom")
+        #expect(TwitchMultiStageMode.theaterStrip.label(forStreamCount: 2) == "Cinema + Strip")
+    }
+
+    @Test func newLayoutMixesProduceNonOverlappingExpectedGeometriesAcross2To4Streams() {
+        let portrait = CGSize(width: 390, height: 700)
+        let landscape = CGSize(width: 1200, height: 700)
+        let ultrawide = CGSize(width: 1600, height: 600)
+        let duo = CGSize(width: 820, height: 780)
+        let stages: [CGSize] = [portrait, landscape, ultrawide, duo]
+
+        // N = 2: split7030, stacked, theaterStrip
+        for size in stages {
+            // 70/30 Split: wide -> 70/30 horizontal left/right; narrow portrait -> 68/32 vertical top/bottom
+            let g7030 = TwitchMultiLayout.stageGeometries(
+                count: 2,
+                stageSize: size,
+                dualMode: .split7030,
+                multiMode: .split7030,
+                dualFocused: .secondary,
+                spotlight: .b
+            )
+            #expect(g7030.count == 2)
+            let hero = g7030[.b]!
+            let comp = g7030[.a]!
+            #expect(hero.role == .hero)
+            #expect(comp.role == .dock)
+            #expect(comp.tappableTile == true)
+            #expect(!hero.rect.intersects(comp.rect))
+            if (size.width / size.height) >= 1.05 {
+                #expect(abs((hero.rect.width / size.width) - 0.70) < 0.03)
+                #expect(comp.rect.minX > hero.rect.maxX)
+            } else {
+                #expect(abs((hero.rect.height / size.height) - 0.68) < 0.03)
+                #expect(comp.rect.minY > hero.rect.maxY)
+            }
+
+            // Stacked Top/Bottom: ALWAYS vertical 50/50 even on ultrawide
+            let gStacked = TwitchMultiLayout.stageGeometries(
+                count: 2,
+                stageSize: size,
+                dualMode: .stacked,
+                multiMode: .stacked,
+                dualFocused: .primary,
+                spotlight: .a
+            )
+            #expect(gStacked.count == 2)
+            let top = gStacked[.a]!
+            let bot = gStacked[.b]!
+            #expect(top.role == .split && bot.role == .split)
+            #expect(!top.rect.intersects(bot.rect))
+            #expect(bot.rect.minY > top.rect.maxY)
+            #expect(abs(top.rect.width - size.width) < 0.5)
+            #expect(abs(top.rect.height - bot.rect.height) <= 2.5)
+
+            // Cinema + Strip: 74% top hero + centered 26% bottom companion
+            let gTheater = TwitchMultiLayout.stageGeometries(
+                count: 2,
+                stageSize: size,
+                dualMode: .theaterStrip,
+                multiMode: .theaterStrip,
+                dualFocused: .primary,
+                spotlight: .a
+            )
+            #expect(gTheater.count == 2)
+            let tHero = gTheater[.a]!
+            let tComp = gTheater[.b]!
+            #expect(tHero.role == .hero && tComp.role == .dock && tComp.tappableTile == true)
+            #expect(!tHero.rect.intersects(tComp.rect))
+            #expect(abs((tHero.rect.height / size.height) - 0.74) < 0.03)
+            #expect(tComp.rect.minY > tHero.rect.maxY)
+            // Companion horizontally centered within stage
+            let leftMargin = tComp.rect.minX
+            let rightMargin = size.width - tComp.rect.maxX
+            #expect(abs(leftMargin - rightMargin) <= 2.0)
+        }
+
+        // N = 3 and N = 4 across all 5 modes: bounded and zero-overlap
+        for count in [3, 4] {
+            let expectedSlots = TwitchStreamSlot.slots(forCount: count)
+            for size in stages {
+                for mode in [TwitchMultiStageMode.split7030, .stacked, .theaterStrip] {
+                    let geoms = TwitchMultiLayout.stageGeometries(
+                        count: count,
+                        stageSize: size,
+                        dualMode: mode.dualStageMode,
+                        multiMode: mode,
+                        dualFocused: .primary,
+                        spotlight: .b
+                    )
+                    #expect(Set(geoms.keys) == Set(expectedSlots))
+                    let hero = geoms[.b]!
+                    #expect(hero.role == .hero)
+
+                    for slot in expectedSlots {
+                        let rect = geoms[slot]!.rect
+                        #expect(rect.width > 10 && rect.height > 10)
+                        #expect(rect.minX >= -0.5 && rect.minY >= -0.5)
+                        #expect(rect.maxX <= size.width + 0.5 && rect.maxY <= size.height + 0.5)
+                    }
+                    // Every pair of tiles is strictly non-overlapping
+                    for i in 0..<expectedSlots.count {
+                        for j in (i + 1)..<expectedSlots.count {
+                            let r1 = geoms[expectedSlots[i]]!.rect
+                            let r2 = geoms[expectedSlots[j]]!.rect
+                            #expect(!r1.intersects(r2), "Overlap in \(mode) count=\(count) size=\(size)")
+                        }
+                    }
+
+                    switch mode {
+                    case .split7030:
+                        #expect(abs((hero.rect.width / size.width) - 0.68) < 0.03)
+                    case .stacked:
+                        #expect(abs((hero.rect.height / size.height) - 0.58) < 0.03)
+                    case .theaterStrip:
+                        #expect(abs((hero.rect.height / size.height) - 0.74) < 0.03)
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    @Test @MainActor func multiAudioMixerSupportsGranularTwoStreamMixingWithEqualPowerParity() {
+        let spy = SpyMultiAudioTarget()
+        let mixer = TwitchMultiAudioMixer()
+        mixer.target = spy
+        mixer.reset(slotCount: 2, spotlight: .a)
+
+        // Granular 75/25 mix on 2 streams
+        mixer.setVolume(for: .a, to: 0.75, scrubbing: false)
+        mixer.setVolume(for: .b, to: 0.25, scrubbing: false)
+
+        let g = mixer.gains
+        let gA = g.gain(for: .a)
+        let gB = g.gain(for: .b)
+        let power = gA * gA + gB * gB
+        #expect(abs(power - 1.0) < 0.001)
+        #expect(gA > gB)
+        #expect(mixer.louderSlot == .a)
+        #expect(mixer.isPinned == true)
+
+        // Corresponding dualMixer balance reproduces identical equal-power gains
+        let equivalentBalance = Double(atan2(gB, gA)) / (.pi / 2.0)
+        let dualGains = TwitchDualAudioMixer.equalPowerGains(for: equivalentBalance)
+        #expect(abs(dualGains.primary - gA) < 0.002)
+        #expect(abs(dualGains.secondary - gB) < 0.002)
+
+        // Granular mute-both cleanly yields 0/0 without NaN
+        mixer.setVolume(for: .a, to: 0.0, scrubbing: true)
+        mixer.setVolume(for: .b, to: 0.0, scrubbing: true)
+        #expect(mixer.audibleSlots.isEmpty)
+        #expect(mixer.gains.gain(for: .a) == 0)
+        #expect(mixer.gains.gain(for: .b) == 0)
+    }
 }

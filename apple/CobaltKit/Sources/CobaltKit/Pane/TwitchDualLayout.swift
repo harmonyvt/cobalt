@@ -16,9 +16,37 @@ public enum TwitchDualStageMode: String, Codable, Sendable, Equatable, CaseItera
     case focusInset
     /// Both streams share the stage equally (stacked vertically unless `width / height > 16/9`).
     case split5050
+    /// Asymmetric 70/30 split (70% focused hero left + 30% companion right on wide; 68/32 top/bottom on narrow portrait).
+    case split7030
+    /// Explicit vertical 50/50 top/bottom stack regardless of screen width.
+    case stacked
+    /// Cinema top hero (74%) + centered bottom companion strip (26%).
+    case theaterStrip
 
     public var toggled: TwitchDualStageMode {
         self == .focusInset ? .split5050 : .focusInset
+    }
+
+    /// Advances sequentially through all layout mixes.
+    public var next: TwitchDualStageMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .focusInset }
+        return all[(idx + 1) % all.count]
+    }
+
+    /// Corresponding unified multi-stream stage layout mode.
+    public var multiStageMode: TwitchMultiStageMode {
+        TwitchMultiStageMode(self)
+    }
+
+    /// User-facing label for 2-stream layout menus.
+    public var label: String {
+        multiStageMode.label(forStreamCount: 2)
+    }
+
+    /// SF Symbol name representing this layout mode.
+    public var symbolName: String {
+        multiStageMode.symbolName(forStreamCount: 2)
     }
 }
 
@@ -201,17 +229,87 @@ public enum TwitchMultiStageMode: String, Codable, Sendable, Equatable, CaseIter
     case spotlight
     /// Multi-tile grid: 50/50 split (N = 2), 2+1 / Duo fold-safe split (N = 3), or 2×2 quad grid (N = 4).
     case grid
+    /// Asymmetric 70/30 split: 68–70% focused hero + 30–32% companion column (or 68/32 vertical on narrow portrait for N = 2).
+    case split7030
+    /// Explicit vertical stack: 50/50 top/bottom (N = 2) or 58% top hero + 42% bottom companion row (N = 3–4).
+    case stacked
+    /// Cinema + bottom strip: 74% top focused hero + 26% bottom companion strip.
+    case theaterStrip
 
     public init(_ dual: TwitchDualStageMode) {
-        self = dual == .focusInset ? .spotlight : .grid
+        switch dual {
+        case .focusInset: self = .spotlight
+        case .split5050: self = .grid
+        case .split7030: self = .split7030
+        case .stacked: self = .stacked
+        case .theaterStrip: self = .theaterStrip
+        }
     }
 
     public var dualStageMode: TwitchDualStageMode {
-        self == .spotlight ? .focusInset : .split5050
+        switch self {
+        case .spotlight: .focusInset
+        case .grid: .split5050
+        case .split7030: .split7030
+        case .stacked: .stacked
+        case .theaterStrip: .theaterStrip
+        }
     }
 
     public var toggled: TwitchMultiStageMode {
         self == .spotlight ? .grid : .spotlight
+    }
+
+    /// Advances sequentially through all layout mixes.
+    public var next: TwitchMultiStageMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .spotlight }
+        return all[(idx + 1) % all.count]
+    }
+
+    /// User-facing label tailored to the active stream count (2, 3, or 4 streams).
+    public func label(forStreamCount count: Int) -> String {
+        switch self {
+        case .spotlight:
+            return count <= 2 ? "Focus + Inset" : "Spotlight + Dock"
+        case .grid:
+            switch count {
+            case ...2: return "50/50 Equal"
+            case 3: return "1+2 Mosaic"
+            default: return "2×2 Quad Grid"
+            }
+        case .split7030:
+            return "70/30 Split"
+        case .stacked:
+            return "Stacked Top/Bottom"
+        case .theaterStrip:
+            return "Cinema + Strip"
+        }
+    }
+
+    /// Default SF Symbol name for this layout mode.
+    public var symbolName: String {
+        symbolName(forStreamCount: 2)
+    }
+
+    /// Stream-count-aware SF Symbol name for layout pickers and HUD buttons.
+    public func symbolName(forStreamCount count: Int) -> String {
+        switch self {
+        case .spotlight:
+            return count <= 2 ? "rectangle.inset.bottomright.filled" : "rectangle.topthird.inset.filled"
+        case .grid:
+            switch count {
+            case ...2: return "rectangle.split.2x1.fill"
+            case 3: return "rectangle.grid.2x2.fill"
+            default: return "square.grid.2x2.fill"
+            }
+        case .split7030:
+            return "sidebar.right"
+        case .stacked:
+            return "rectangle.split.1x2.fill"
+        case .theaterStrip:
+            return "rectangle.bottomthird.inset.filled"
+        }
     }
 }
 
@@ -711,6 +809,118 @@ public extension TwitchMultiLayout {
                     )
                 }
                 return out
+
+            case .split7030:
+                let pair = TwitchDualLayout.heroAndInset(focused: dualFocused)
+                let heroSlot = pair.hero.streamSlot
+                let companionSlot = pair.inset.streamSlot
+                let isWide = (w / h) >= 1.05
+                if isWide {
+                    let heroW = max(1, min(w - spacing - 1, ((w - spacing) * 0.70).rounded()))
+                    let compX = heroW + spacing
+                    let compW = max(1, w - compX)
+                    out[heroSlot] = TwitchStageTileGeometry(
+                        slot: heroSlot,
+                        rect: CGRect(x: 0, y: 0, width: heroW, height: h),
+                        zIndex: 0,
+                        role: .hero,
+                        cornerRadius: 0,
+                        compact: false,
+                        tappableTile: false,
+                        tappableBadge: false
+                    )
+                    out[companionSlot] = TwitchStageTileGeometry(
+                        slot: companionSlot,
+                        rect: CGRect(x: compX, y: 0, width: compW, height: h),
+                        zIndex: 1,
+                        role: .dock,
+                        cornerRadius: 4,
+                        compact: compW < 220,
+                        tappableTile: true,
+                        tappableBadge: false
+                    )
+                } else {
+                    let heroH = max(1, min(h - spacing - 1, ((h - spacing) * 0.68).rounded()))
+                    let compY = heroH + spacing
+                    let compH = max(1, h - compY)
+                    out[heroSlot] = TwitchStageTileGeometry(
+                        slot: heroSlot,
+                        rect: CGRect(x: 0, y: 0, width: w, height: heroH),
+                        zIndex: 0,
+                        role: .hero,
+                        cornerRadius: 0,
+                        compact: false,
+                        tappableTile: false,
+                        tappableBadge: false
+                    )
+                    out[companionSlot] = TwitchStageTileGeometry(
+                        slot: companionSlot,
+                        rect: CGRect(x: 0, y: compY, width: w, height: compH),
+                        zIndex: 1,
+                        role: .dock,
+                        cornerRadius: 4,
+                        compact: compH < 140,
+                        tappableTile: true,
+                        tappableBadge: false
+                    )
+                }
+                return out
+
+            case .stacked:
+                let halfH = max(1, (h - spacing) / 2)
+                out[.a] = TwitchStageTileGeometry(
+                    slot: .a,
+                    rect: CGRect(x: 0, y: 0, width: w, height: halfH),
+                    zIndex: 0,
+                    role: .split,
+                    cornerRadius: 0,
+                    compact: false,
+                    tappableTile: false,
+                    tappableBadge: true
+                )
+                out[.b] = TwitchStageTileGeometry(
+                    slot: .b,
+                    rect: CGRect(x: 0, y: halfH + spacing, width: w, height: max(1, h - halfH - spacing)),
+                    zIndex: 0,
+                    role: .split,
+                    cornerRadius: 0,
+                    compact: false,
+                    tappableTile: false,
+                    tappableBadge: true
+                )
+                return out
+
+            case .theaterStrip:
+                let pair = TwitchDualLayout.heroAndInset(focused: dualFocused)
+                let heroSlot = pair.hero.streamSlot
+                let companionSlot = pair.inset.streamSlot
+                let heroH = max(1, min(h - spacing - 1, ((h - spacing) * 0.74).rounded()))
+                let stripY = heroH + spacing
+                let stripH = max(1, h - stripY)
+                let idealW = (stripH * (16.0 / 9.0)).rounded()
+                let compW = min(w, max(min(w, 120), idealW))
+                let compX = max(0, ((w - compW) / 2).rounded())
+                out[heroSlot] = TwitchStageTileGeometry(
+                    slot: heroSlot,
+                    rect: CGRect(x: 0, y: 0, width: w, height: heroH),
+                    zIndex: 0,
+                    role: .hero,
+                    cornerRadius: 0,
+                    compact: false,
+                    tappableTile: false,
+                    tappableBadge: false
+                )
+                out[companionSlot] = TwitchStageTileGeometry(
+                    slot: companionSlot,
+                    rect: CGRect(x: compX, y: stripY, width: compW, height: stripH),
+                    zIndex: 1,
+                    role: .dock,
+                    cornerRadius: 6,
+                    compact: true,
+                    tappableTile: true,
+                    tappableBadge: false
+                )
+                return out
             }
         }
 
@@ -951,6 +1161,105 @@ public extension TwitchMultiLayout {
                         tappableBadge: true
                     )
                 }
+            }
+            return out
+
+        case .split7030:
+            let heroW = max(1, min(w - spacing - 1, ((w - spacing) * 0.68).rounded()))
+            let dockX = heroW + spacing
+            let dockW = max(1, w - dockX)
+            let dockCount = CGFloat(max(1, others.count))
+            let tileH = max(1, (h - spacing * max(0, dockCount - 1)) / dockCount)
+
+            out[activeSpotlight] = TwitchStageTileGeometry(
+                slot: activeSpotlight,
+                rect: CGRect(x: 0, y: 0, width: heroW, height: h),
+                zIndex: 0,
+                role: .hero,
+                cornerRadius: 0,
+                compact: false,
+                tappableTile: false,
+                tappableBadge: false
+            )
+            for (i, slot) in others.enumerated() {
+                let y = CGFloat(i) * (tileH + spacing)
+                let resolvedH = (i == others.count - 1) ? max(1, h - y) : tileH
+                out[slot] = TwitchStageTileGeometry(
+                    slot: slot,
+                    rect: CGRect(x: dockX, y: y, width: dockW, height: resolvedH),
+                    zIndex: 1,
+                    role: .dock,
+                    cornerRadius: 4,
+                    compact: true,
+                    tappableTile: true,
+                    tappableBadge: false
+                )
+            }
+            return out
+
+        case .stacked:
+            let heroH = max(1, min(h - spacing - 1, ((h - spacing) * 0.58).rounded()))
+            let rowY = heroH + spacing
+            let rowH = max(1, h - rowY)
+            let dockCount = CGFloat(max(1, others.count))
+            let tileW = max(1, (w - spacing * max(0, dockCount - 1)) / dockCount)
+
+            out[activeSpotlight] = TwitchStageTileGeometry(
+                slot: activeSpotlight,
+                rect: CGRect(x: 0, y: 0, width: w, height: heroH),
+                zIndex: 0,
+                role: .hero,
+                cornerRadius: 0,
+                compact: false,
+                tappableTile: false,
+                tappableBadge: false
+            )
+            for (i, slot) in others.enumerated() {
+                let x = CGFloat(i) * (tileW + spacing)
+                let resolvedW = (i == others.count - 1) ? max(1, w - x) : tileW
+                out[slot] = TwitchStageTileGeometry(
+                    slot: slot,
+                    rect: CGRect(x: x, y: rowY, width: resolvedW, height: rowH),
+                    zIndex: 1,
+                    role: .dock,
+                    cornerRadius: 4,
+                    compact: resolvedW < 220,
+                    tappableTile: true,
+                    tappableBadge: false
+                )
+            }
+            return out
+
+        case .theaterStrip:
+            let heroH = max(1, min(h - spacing - 1, ((h - spacing) * 0.74).rounded()))
+            let stripY = heroH + spacing
+            let stripH = max(1, h - stripY)
+            let dockCount = CGFloat(max(1, others.count))
+            let tileW = max(1, (w - spacing * max(0, dockCount - 1)) / dockCount)
+
+            out[activeSpotlight] = TwitchStageTileGeometry(
+                slot: activeSpotlight,
+                rect: CGRect(x: 0, y: 0, width: w, height: heroH),
+                zIndex: 0,
+                role: .hero,
+                cornerRadius: 0,
+                compact: false,
+                tappableTile: false,
+                tappableBadge: false
+            )
+            for (i, slot) in others.enumerated() {
+                let x = CGFloat(i) * (tileW + spacing)
+                let resolvedW = (i == others.count - 1) ? max(1, w - x) : tileW
+                out[slot] = TwitchStageTileGeometry(
+                    slot: slot,
+                    rect: CGRect(x: x, y: stripY, width: resolvedW, height: stripH),
+                    zIndex: 1,
+                    role: .dock,
+                    cornerRadius: 6,
+                    compact: true,
+                    tappableTile: true,
+                    tappableBadge: false
+                )
             }
             return out
         }

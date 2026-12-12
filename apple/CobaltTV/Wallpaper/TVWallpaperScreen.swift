@@ -21,12 +21,13 @@ struct TVWallpaperScreen: View {
     @State private var sessionToken = UUID()
     @State private var showHUD = false
     @State private var showSourcePicker = false
+    @State private var showLayoutPicker = false
     @State private var hudHideTask: Task<Void, Never>?
     @State private var lastPlayPauseAt: ContinuousClock.Instant?
     @FocusState private var focusedControl: HUDControl?
 
     private enum HUDControl: Hashable {
-        case source, fullscreen, shuffle, skip, pause, sound, density, speed, hide
+        case source, layout, fullscreen, shuffle, skip, pause, sound, density, speed, hide
     }
 
     private static let densityPresets: [(label: String, value: Int)] = [
@@ -108,11 +109,69 @@ struct TVWallpaperScreen: View {
                 }
             )
         }
+        .sheet(isPresented: $showLayoutPicker) {
+            TVWallpaperLayoutPickerSheet(
+                currentStyle: wallpaper.layoutStyle,
+                onSelect: { style in
+                    wallpaper.setLayoutStyle(style)
+                    showLayoutPicker = false
+                    if showHUD { bumpHUDTimer() }
+                },
+                onClose: {
+                    showLayoutPicker = false
+                    if showHUD { bumpHUDTimer() }
+                }
+            )
+        }
     }
 
     // MARK: - Ambient Canvas
 
     private var ambientCanvas: some View {
+        let isModalOpen = showSourcePicker || showLayoutPicker
+        return ZStack {
+            if wallpaper.layoutStyle == .scatter {
+                scatterCanvas
+                    .transition(.opacity)
+            } else {
+                TVWallpaperLayoutStage(
+                    wallpaper: wallpaper,
+                    paused: wallpaper.isUserPaused || !lifecycle.isForeground
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.4), value: wallpaper.layoutStyle)
+        .ignoresSafeArea()
+        .overlay {
+            // Zero-visual-chrome UIKit focus surface so Siri Remote Select / PlayPause / Menu work cleanly
+            // without tvOS drawing a giant white SwiftUI Button focus platter across the TV screen.
+            TVWallpaperRemoteCatcher(
+                isActive: !showHUD && !isModalOpen,
+                handlesMenu: isFullscreenActive && !showHUD && !isModalOpen,
+                onSelect: { revealHUD() },
+                onPlayPause: { handlePlayPause() },
+                onMenu: {
+                    if showHUD {
+                        hideHUD()
+                    } else if isFullscreenActive {
+                        isFullscreenActive = false
+                    }
+                }
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(!showHUD && !isModalOpen)
+        }
+        .overlay(alignment: .bottom) {
+            if showHUD {
+                hudBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showHUD)
+    }
+
+    private var scatterCanvas: some View {
         GeometryReader { geo in
             let snap = wallpaper.snapshot
             let scaleX = geo.size.width / StageAmbientSnapshot.canvasSize.width
@@ -173,37 +232,12 @@ struct TVWallpaperScreen: View {
             .animation(.easeOut(duration: 0.45), value: snap.tiles.map(\.id))
             .animation(.easeOut(duration: 0.45), value: snap.spotlight?.id)
         }
-        .ignoresSafeArea()
-        .overlay {
-            // Zero-visual-chrome UIKit focus surface so Siri Remote Select / PlayPause / Menu work cleanly
-            // without tvOS drawing a giant white SwiftUI Button focus platter across the TV screen.
-            TVWallpaperRemoteCatcher(
-                isActive: !showHUD && !showSourcePicker,
-                handlesMenu: isFullscreenActive && !showHUD && !showSourcePicker,
-                onSelect: { revealHUD() },
-                onPlayPause: { handlePlayPause() },
-                onMenu: {
-                    if showHUD {
-                        hideHUD()
-                    } else if isFullscreenActive {
-                        isFullscreenActive = false
-                    }
-                }
-            )
-            .ignoresSafeArea()
-            .allowsHitTesting(!showHUD && !showSourcePicker)
-        }
-        .overlay(alignment: .bottom) {
-            if showHUD {
-                hudBar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.25), value: showHUD)
     }
 
     private var hudBar: some View {
         let snap = wallpaper.snapshot
+        let poolCount = max(wallpaper.poolItems.count, snap.poolCount)
+        let isPaused = wallpaper.isUserPaused
         return VStack(spacing: 18) {
             HStack(spacing: 14) {
                 Circle()
@@ -212,19 +246,31 @@ struct TVWallpaperScreen: View {
                 Text("GALLERY WALLPAPER")
                     .font(TVFont.mono(20, weight: .semibold))
                     .foregroundStyle(TVColor.text)
-                Text("· \(wallpaper.source.displayName)")
-                    .font(TVFont.mono(19))
+                Text("· \(wallpaper.layoutStyle.title)")
+                    .font(TVFont.mono(19, weight: .semibold))
                     .foregroundStyle(TVColor.focus)
                     .lineLimit(1)
-                if wallpaper.kindFilter != .all {
+                Text("· \(wallpaper.source.displayName)")
+                    .font(TVFont.mono(18))
+                    .foregroundStyle(TVColor.text.opacity(0.86))
+                    .lineLimit(1)
+                if wallpaper.animatedOnly {
+                    Text("· Animated")
+                        .font(TVFont.mono(18))
+                        .foregroundStyle(TVColor.caption)
+                } else if wallpaper.kindFilter != .all {
                     Text("· \(wallpaper.kindFilter.label)")
                         .font(TVFont.mono(18))
                         .foregroundStyle(TVColor.caption)
                 }
-                Text("· \(snap.poolCount) items · \(snap.effectiveDensity) tiles · \(wallpaper.tileSeconds)s")
+                Text(
+                    wallpaper.layoutStyle.usesDensity
+                        ? "· \(poolCount) items · \(snap.effectiveDensity) tiles · \(wallpaper.tileSeconds)s"
+                        : "· \(poolCount) items · \(wallpaper.tileSeconds)s"
+                )
                     .font(TVFont.mono(18))
                     .foregroundStyle(TVColor.caption)
-                if snap.isPaused {
+                if isPaused {
                     Text("PAUSED")
                         .font(TVFont.mono(16, weight: .semibold))
                         .foregroundStyle(.black)
@@ -238,7 +284,7 @@ struct TVWallpaperScreen: View {
                     .foregroundStyle(TVColor.caption)
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 hudButton(
                     id: .source,
                     title: wallpaper.source.shortLabel,
@@ -249,8 +295,17 @@ struct TVWallpaperScreen: View {
                 }
 
                 hudButton(
+                    id: .layout,
+                    title: wallpaper.layoutStyle.title,
+                    symbol: wallpaper.layoutStyle.symbolName
+                ) {
+                    hudHideTask?.cancel()
+                    showLayoutPicker = true
+                }
+
+                hudButton(
                     id: .fullscreen,
-                    title: isFullscreenActive ? "Show Tabs" : "Pure Wallpaper",
+                    title: isFullscreenActive ? "Show Tabs" : "Pure",
                     symbol: isFullscreenActive ? "rectangle.topthird.inset.filled" : "arrow.up.left.and.arrow.down.right",
                     active: isFullscreenActive
                 ) {
@@ -263,16 +318,20 @@ struct TVWallpaperScreen: View {
                     bumpHUDTimer()
                 }
 
-                hudButton(id: .skip, title: "Next Spotlight", symbol: "forward.end.fill") {
-                    wallpaper.skipSpotlight()
+                hudButton(
+                    id: .skip,
+                    title: wallpaper.layoutStyle == .scatter ? "Spotlight" : "Next",
+                    symbol: "forward.end.fill"
+                ) {
+                    wallpaper.nextSlide()
                     bumpHUDTimer()
                 }
 
                 hudButton(
                     id: .pause,
-                    title: snap.isPaused ? "Resume" : "Pause",
-                    symbol: snap.isPaused ? "play.fill" : "pause.fill",
-                    active: snap.isPaused
+                    title: isPaused ? "Resume" : "Pause",
+                    symbol: isPaused ? "play.fill" : "pause.fill",
+                    active: isPaused
                 ) {
                     wallpaper.togglePause()
                     bumpHUDTimer()
@@ -280,7 +339,7 @@ struct TVWallpaperScreen: View {
 
                 hudButton(
                     id: .sound,
-                    title: wallpaper.spotlightSoundEnabled ? "Sound On" : "Muted",
+                    title: wallpaper.spotlightSoundEnabled ? "Sound" : "Muted",
                     symbol: wallpaper.spotlightSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                     active: wallpaper.spotlightSoundEnabled
                 ) {
@@ -288,9 +347,11 @@ struct TVWallpaperScreen: View {
                     bumpHUDTimer()
                 }
 
-                hudButton(id: .density, title: currentDensityLabel, symbol: "square.grid.3x3.fill") {
-                    cycleDensityPreset()
-                    bumpHUDTimer()
+                if wallpaper.layoutStyle.usesDensity {
+                    hudButton(id: .density, title: currentDensityLabel, symbol: "square.grid.3x3.fill") {
+                        cycleDensityPreset()
+                        bumpHUDTimer()
+                    }
                 }
 
                 hudButton(id: .speed, title: "\(wallpaper.tileSeconds)s", symbol: "timer") {
@@ -376,7 +437,7 @@ struct TVWallpaperScreen: View {
     }
 
     private func handlePlayPause() {
-        guard wallpaper.phase == .running, !showSourcePicker else { return }
+        guard wallpaper.phase == .running, !showSourcePicker, !showLayoutPicker else { return }
         let now = ContinuousClock.now
         if let last = lastPlayPauseAt, last.duration(to: now) < .milliseconds(250) {
             return
@@ -830,7 +891,7 @@ private struct TVAmbientSpotlightView: View, Equatable {
 
 // MARK: - Lightweight AVPlayerLayer Wrapper (public + private KeyedStream, hardware decoded, clean teardown)
 
-private struct TVAmbientVideoLayerView: UIViewRepresentable {
+struct TVAmbientVideoLayerView: UIViewRepresentable {
     let url: URL
     let muted: Bool
     let paused: Bool
@@ -1165,6 +1226,118 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
         }
+    }
+}
+
+// MARK: - 10-Foot Wallpaper Layouts Picker Sheet
+
+private struct TVWallpaperLayoutPickerSheet: View {
+    let currentStyle: TVWallpaperLayoutStyle
+    let onSelect: (TVWallpaperLayoutStyle) -> Void
+    let onClose: () -> Void
+
+    @FocusState private var focusedStyle: TVWallpaperLayoutStyle?
+
+    private static let columns: [GridItem] = [
+        GridItem(.flexible(), spacing: 26),
+        GridItem(.flexible(), spacing: 26),
+        GridItem(.flexible(), spacing: 26),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 28) {
+                    Text("Choose how your Capystore library is arranged and animated on Apple TV.")
+                        .font(TVFont.mono(21))
+                        .foregroundStyle(TVColor.caption)
+
+                    LazyVGrid(columns: Self.columns, spacing: 26) {
+                        ForEach(TVWallpaperLayoutStyle.allCases) { style in
+                            layoutCard(style)
+                        }
+                    }
+                }
+                .padding(.horizontal, 80)
+                .padding(.vertical, 44)
+            }
+            .background(TVColor.bg.ignoresSafeArea())
+            .navigationTitle("Wallpaper Layouts")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done", action: onClose)
+                }
+            }
+            .onAppear {
+                focusedStyle = currentStyle
+            }
+            .onExitCommand {
+                onClose()
+            }
+        }
+    }
+
+    private func layoutCard(_ style: TVWallpaperLayoutStyle) -> some View {
+        let isSelected = style == currentStyle
+        let isFocused = focusedStyle == style
+
+        return Button {
+            onSelect(style)
+        } label: {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Image(systemName: style.symbolName)
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(isFocused ? .black : (isSelected ? TVColor.focus : TVColor.text))
+                        .frame(width: 52, height: 52)
+                        .background(
+                            isFocused
+                                ? Color.black.opacity(0.10)
+                                : (isSelected ? TVColor.focus.opacity(0.18) : Color.white.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(isFocused ? .black : TVColor.focus)
+                    }
+                }
+
+                Text(style.title)
+                    .font(TVFont.mono(23, weight: .semibold))
+                    .foregroundStyle(isFocused ? .black : TVColor.text)
+                    .lineLimit(1)
+
+                Text(style.subtitle)
+                    .font(TVFont.mono(17))
+                    .foregroundStyle(isFocused ? Color.black.opacity(0.75) : TVColor.caption)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(26)
+            .frame(maxWidth: .infinity, minHeight: 196, alignment: .topLeading)
+            .background(
+                isFocused
+                    ? Color.white
+                    : (isSelected ? TVColor.focus.opacity(0.14) : TVColor.surface),
+                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        isFocused ? TVColor.focus : (isSelected ? TVColor.focus.opacity(0.65) : TVColor.border),
+                        lineWidth: isFocused ? 4 : (isSelected ? 2 : 1)
+                    )
+            )
+            .scaleEffect(isFocused ? 1.04 : 1.0)
+            .shadow(color: isFocused ? TVColor.focus.opacity(0.45) : .clear, radius: 22, x: 0, y: 12)
+            .animation(.easeOut(duration: 0.16), value: isFocused)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($focusedStyle, equals: style)
     }
 }
 

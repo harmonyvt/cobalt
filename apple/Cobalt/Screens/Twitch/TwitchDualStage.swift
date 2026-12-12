@@ -289,7 +289,7 @@ struct TwitchDualStage: View {
 
         let isAudible: Bool = isMulti
             ? (!host.isMuted && multiMixer.gains.gain(for: slot) > 0.05)
-            : (mixer.louderSlot == dualSlot && !host.isMuted)
+            : (!host.isMuted && !multiMixer.audibleSlots.isEmpty && mixer.louderSlot == dualSlot)
         let isSuspended: Bool = isMulti
             ? multiMixer.suspendedSlots.contains(slot)
             : (mixer.suspendedSlot == dualSlot)
@@ -570,7 +570,7 @@ struct TwitchDualStage: View {
                     topGlassHUD
                         .opacity(showControls ? 1 : 0)
                         .allowsHitTesting(showControls)
-                } else if !showsTopChrome && showControls && host.dualStageMode == .focusInset {
+                } else if !showsTopChrome && showControls && !isMulti && host.dualStageMode == .focusInset {
                     compactDualStatusPill
                         .transition(.opacity)
                 }
@@ -740,19 +740,52 @@ struct TwitchDualStage: View {
                 multiAudioMixerPill
             } else {
                 // One >= 44 pt A · Mix · B segmented + scrubbable equal-power crossfader
-                TwitchDualAudioMixerControl(
-                    mixer: mixer,
-                    primaryMark: shortMark(for: .primary),
-                    secondaryMark: shortMark(for: .secondary),
-                    primaryName: primaryDisplayName,
-                    secondaryName: secondaryDisplayName,
-                    primaryAccent: primaryAccent,
-                    secondaryAccent: secondaryAccent,
-                    isMuted: host.isMuted,
-                    compact: compact,
-                    isScrubbing: $isScrubbingAudio,
-                    onInteract: bumpHUD
-                )
+                // paired with a 1-tap granular per-stream audio mixer popover button.
+                HStack(spacing: 4) {
+                    TwitchDualAudioMixerControl(
+                        mixer: mixer,
+                        primaryMark: shortMark(for: .primary),
+                        secondaryMark: shortMark(for: .secondary),
+                        primaryName: primaryDisplayName,
+                        secondaryName: secondaryDisplayName,
+                        primaryAccent: primaryAccent,
+                        secondaryAccent: secondaryAccent,
+                        isMuted: host.isMuted || multiMixer.audibleSlots.isEmpty,
+                        compact: compact,
+                        isScrubbing: $isScrubbingAudio,
+                        onInteract: bumpHUD
+                    )
+
+                    Button {
+                        showingAudioMixerPopover.toggle()
+                        bumpHUD()
+                    } label: {
+                        Label(Copy.Twitch.audioMixerTitle,
+                              systemImage: (host.isMuted || multiMixer.audibleSlots.isEmpty) ? Symbol.Twitch.muted : Symbol.Twitch.audioMixer)
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: Metrics.hit, height: Metrics.hit)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .mediaGlassCircle()
+                    .accessibilityLabel(Copy.Twitch.audioMixerTitle)
+                    .accessibilityIdentifier("twitch.dual.granularMixer")
+                    .help(Copy.Twitch.audioMixerTitle)
+                    .popover(isPresented: $showingAudioMixerPopover, arrowEdge: .bottom) {
+                        TwitchMultiAudioMixerPopover(
+                            mixer: multiMixer,
+                            slots: activeSlots,
+                            focusedSlot: mixer.focusedSlot.streamSlot,
+                            displayNameForSlot: displayName(for:),
+                            accentForSlot: accent(for:),
+                            isMuted: host.isMuted,
+                            onToggleMute: { host.toggleMute() }
+                        )
+                        .presentationCompactAdaptation(.popover)
+                    }
+                }
             }
 
             Spacer(minLength: 4)
@@ -836,36 +869,42 @@ struct TwitchDualStage: View {
         }
     }
 
+    private var activeStageLayoutMode: TwitchMultiStageMode {
+        isMulti ? host.multiStageMode : host.dualStageMode.multiStageMode
+    }
+
     private func layoutToggleButton(width: CGFloat = Metrics.hit) -> some View {
-        Button {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                if isMulti {
-                    host.toggleMultiStageMode()
-                } else {
-                    host.toggleDualStageMode()
-                }
-            }
-            bumpHUD()
-        } label: {
-            let symbol: String
-            let label: String
-            if isMulti {
-                if host.multiStageMode == .spotlight {
-                    symbol = streamCount == 4 ? Symbol.Twitch.quadGrid : Symbol.Twitch.mosaicGrid
-                    label = Copy.Twitch.gridLayout
-                } else {
-                    symbol = Symbol.Twitch.spotlightStrip
-                    label = Copy.Twitch.spotlightLayout
-                }
-            } else {
-                let nextIsSplit = host.dualStageMode == .focusInset
-                let splitSymbol = TwitchDualLayout.splitAxis(for: stageSize) == .horizontal
+        let activeMode = activeStageLayoutMode
+        let buttonSymbol: String = {
+            if !isMulti && activeMode == .grid {
+                return TwitchDualLayout.splitAxis(for: stageSize) == .horizontal
                     ? Symbol.Twitch.splitLayoutHorizontal
                     : Symbol.Twitch.splitLayoutVertical
-                symbol = nextIsSplit ? splitSymbol : Symbol.Twitch.focusLayout
-                label = nextIsSplit ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset
             }
-            return Label(label, systemImage: symbol)
+            return activeMode.symbolName(forStreamCount: streamCount)
+        }()
+        let activeLabel = activeMode.label(forStreamCount: streamCount)
+
+        return Menu {
+            Picker("Layout", selection: Binding(
+                get: { activeStageLayoutMode },
+                set: { next in
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                        host.setStageLayoutMode(next)
+                    }
+                    bumpHUD()
+                }
+            )) {
+                ForEach(TwitchMultiStageMode.allCases, id: \.self) { mode in
+                    Label(
+                        mode.label(forStreamCount: streamCount),
+                        systemImage: mode.symbolName(forStreamCount: streamCount)
+                    )
+                    .tag(mode)
+                }
+            }
+        } label: {
+            Label(activeLabel, systemImage: buttonSymbol)
                 .labelStyle(.iconOnly)
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(.white)
@@ -873,10 +912,9 @@ struct TwitchDualStage: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isMulti
-            ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
-            : (host.dualStageMode == .focusInset ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset))
+        .accessibilityLabel("Layout: \(activeLabel)")
         .accessibilityIdentifier("twitch.dual.layoutToggle")
+        .help("Layout · \(activeLabel)")
     }
 
     /// Compact >= 44 pt Audio Mixer pill for 3–4 streams; taps open the per-stream equal-power mixer popover.
@@ -929,6 +967,7 @@ struct TwitchDualStage: View {
                 TwitchMultiAudioMixerPopover(
                     mixer: multiMixer,
                     slots: activeSlots,
+                    focusedSlot: multiMixer.spotlightSlot,
                     displayNameForSlot: displayName(for:),
                     accentForSlot: accent(for:),
                     isMuted: host.isMuted,
@@ -1075,15 +1114,36 @@ struct TwitchDualStage: View {
     }
 }
 
-// MARK: - Multi-Stream Equal-Power Audio Mixer Popover (N = 3 & 4)
+// MARK: - Multi-Stream Equal-Power Audio Mixer Popover (N = 2, 3 & 4)
 
 private struct TwitchMultiAudioMixerPopover: View {
     let mixer: TwitchMultiAudioMixer
     let slots: [TwitchStreamSlot]
+    let focusedSlot: TwitchStreamSlot
     let displayNameForSlot: (TwitchStreamSlot) -> String
     let accentForSlot: (TwitchStreamSlot) -> Color
     let isMuted: Bool
     let onToggleMute: () -> Void
+
+    private var isFocus7525: Bool {
+        guard mixer.isPinned, slots.count >= 2 else { return false }
+        let focusW = mixer.slotWeight(for: focusedSlot)
+        guard abs(focusW - 0.75) < 0.04 else { return false }
+        return slots.filter { $0 != focusedSlot }.allSatisfy { abs(mixer.slotWeight(for: $0) - 0.25) < 0.04 }
+    }
+
+    private var isEqualMixAll: Bool {
+        guard mixer.isPinned, slots.count >= 2 else { return false }
+        let weights = slots.map { mixer.slotWeight(for: $0) }
+        guard let first = weights.first, first > 0.5 else { return false }
+        return weights.allSatisfy { abs($0 - first) < 0.04 }
+    }
+
+    private func applyFocus7525() {
+        for slot in slots {
+            mixer.setVolume(for: slot, to: slot == focusedSlot ? 0.75 : 0.25, scrubbing: false)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1102,28 +1162,44 @@ private struct TwitchMultiAudioMixerPopover: View {
                 .accessibilityLabel(isMuted ? Copy.Twitch.unmute : Copy.Twitch.mute)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 let isFollowing = !mixer.isPinned
                 Button {
                     mixer.followSpotlight()
                 } label: {
                     Label(Copy.Twitch.audioUnpin, systemImage: isFollowing ? "checkmark" : Symbol.Twitch.spotlightStrip)
-                        .font(Font.cobalt(12, .semibold))
+                        .font(Font.cobalt(11.5, .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.glass)
                 .tint(isFollowing ? TwitchChatPalette.twitch : nil)
 
-                let isMixAll = mixer.activeAudioSlots.count == slots.count
+                Button {
+                    applyFocus7525()
+                } label: {
+                    Text("75/25")
+                        .font(Font.cobalt(11.5, .semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .frame(minWidth: 56, minHeight: 34)
+                }
+                .buttonStyle(.glass)
+                .tint(isFocus7525 ? TwitchChatPalette.twitch : nil)
+                .accessibilityLabel("75/25 focus mix")
+
                 Button {
                     mixer.mixAll()
                 } label: {
-                    Label(Copy.Twitch.mixAll, systemImage: Symbol.Twitch.audioMixer)
-                        .font(Font.cobalt(12, .semibold))
+                    Label(slots.count == 2 ? "50/50" : Copy.Twitch.mixAll, systemImage: Symbol.Twitch.audioMixer)
+                        .font(Font.cobalt(11.5, .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.glass)
-                .tint(isMixAll ? TwitchChatPalette.twitch : nil)
+                .tint(isEqualMixAll ? TwitchChatPalette.twitch : nil)
             }
 
             Divider()
@@ -1131,10 +1207,11 @@ private struct TwitchMultiAudioMixerPopover: View {
             VStack(spacing: 10) {
                 ForEach(slots) { slot in
                     let weight = mixer.slotWeight(for: slot)
-                    let isAudible = weight > 0.05
+                    let percent = Int((weight * 100).rounded())
+                    let isAudible = weight > 0.005
                     let accent = accentForSlot(slot)
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Button {
                                 mixer.toggleAudio(for: slot)
                             } label: {
@@ -1147,12 +1224,30 @@ private struct TwitchMultiAudioMixerPopover: View {
                                         .foregroundStyle(isAudible ? CobaltColor.text : CobaltColor.caption)
                                         .lineLimit(1)
                                 }
-                                .frame(minHeight: 32)
+                                .frame(minHeight: 30)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
                             Spacer(minLength: 4)
+
+                            Text(isAudible ? "\(percent)%" : Copy.Twitch.mute)
+                                .font(Font.cobalt(11.5, .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(isAudible ? CobaltColor.text : CobaltColor.caption)
+                                .frame(minWidth: 36, alignment: .trailing)
+
+                            Button {
+                                mixer.toggleAudio(for: slot)
+                            } label: {
+                                Image(systemName: isAudible ? Symbol.Twitch.unmuted : Symbol.Twitch.muted)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(isAudible ? CobaltColor.text : CobaltColor.caption)
+                                    .frame(width: 28, height: 28)
+                                    .background(CobaltColor.surface, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(isAudible ? Copy.Twitch.mute : Copy.Twitch.unmute) \(displayNameForSlot(slot))")
 
                             Button {
                                 mixer.solo(slot)
@@ -1173,18 +1268,19 @@ private struct TwitchMultiAudioMixerPopover: View {
                         Slider(
                             value: Binding(
                                 get: { mixer.slotWeight(for: slot) },
-                                set: { mixer.setVolume(for: slot, to: $0) }
+                                set: { mixer.setVolume(for: slot, to: $0, scrubbing: true) }
                             ),
                             in: 0...1
                         )
                         .tint(accent)
                         .accessibilityLabel("\(displayNameForSlot(slot)) volume")
+                        .accessibilityValue(isAudible ? "\(percent) percent" : Copy.Twitch.mute)
                     }
                 }
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 300)
     }
 }
 
@@ -1261,7 +1357,7 @@ struct TwitchDualAudioMixerControl: View {
                     }
                 }
             }
-            .frame(minWidth: compact ? 116 : 136, maxWidth: compact ? 140 : 176, minHeight: Metrics.hit)
+            .frame(minWidth: compact ? 104 : 136, maxWidth: compact ? 132 : 176, minHeight: Metrics.hit)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { controlWidth = $0 }
             .mediaGlassCapsule(interactive: false)
             .highPriorityGesture(

@@ -9,28 +9,16 @@ import UIKit
 // for Twitch, Kick, and YouTube Live with sub-2s latency, zero WebKit dependency, and equal-power audio mixing
 // via `TwitchMultiAudioMixer`.
 
-enum TVStageLayoutMode: String, CaseIterable, Equatable, Sendable {
-    /// 2 streams: hero + 16:9 corner inset. 3-4 streams: hero spotlight + right dock.
-    case spotlight
-    /// 2 streams: 50/50 side-by-side split. 3 streams: 1+2 mosaic. 4 streams: 2x2 quad grid.
-    case grid
+typealias TVStageLayoutMode = TVHandoffLayoutMode
 
-    var toggled: TVStageLayoutMode { self == .spotlight ? .grid : .spotlight }
+extension TVHandoffLayoutMode {
+    var toggled: TVStageLayoutMode { next }
 
     func label(streamCount: Int) -> String {
-        switch streamCount {
-        case 2:
-            return self == .spotlight ? "Focus + Inset" : "50 / 50 Split"
-        case 3:
-            return self == .spotlight ? "Spotlight + Dock" : "1 + 2 Mosaic"
-        default:
-            return self == .spotlight ? "Spotlight + Dock" : "2 × 2 Quad"
-        }
+        label(forStreamCount: streamCount)
     }
 
-    var symbol: String {
-        self == .spotlight ? "rectangle.inset.bottomright.filled" : "square.grid.2x2.fill"
-    }
+    var symbol: String { symbolName }
 }
 
 struct TVStreamSlotState: Equatable, Sendable {
@@ -193,7 +181,11 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     private(set) var isMuted = false
     var layoutMode: TVStageLayoutMode = .spotlight
     private(set) var preferredShowChat = true
+    private(set) var currentChatFilter: TVHandoffChatFilter = .all
     private(set) var handoffRevision = 0
+    private(set) var stateRevision: Int = 0
+
+    @ObservationIgnored var onStateChanged: (() -> Void)?
 
     let audioMixer = TwitchMultiAudioMixer()
 
@@ -233,6 +225,34 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             && slots.allSatisfy { abs(audioMixer.weight(for: $0) - 1.0) < 0.05 }
     }
 
+    var is7525Active: Bool {
+        let slots = activeSlots
+        guard !isMuted, slots.count >= 2 else { return false }
+        guard case .multi = audioMixer.mode else { return false }
+        let spot = spotlightSlot
+        guard audioMixer.weight(for: spot) >= 0.95 else { return false }
+        let companions = slots.filter { $0 != spot }
+        return !companions.isEmpty && companions.allSatisfy { abs(audioMixer.weight(for: $0) - 0.35) < 0.06 }
+    }
+
+    var remoteAudioMode: TVRemoteAudioMode {
+        if isMuted || audioMixer.audibleSlots.isEmpty { return .muted }
+        if isMixAllActive { return .mixAll }
+        switch audioMixer.mode {
+        case .followSpotlight:
+            return .followFocus
+        case .pinned:
+            return .solo
+        case .multi:
+            return .custom
+        }
+    }
+
+    private func bumpStateRevision() {
+        stateRevision &+= 1
+        onStateChanged?()
+    }
+
     init() {
         audioMixer.target = self
         AppLifecycle.shared.register(self, order: .media)
@@ -254,6 +274,11 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     func effectiveGain(for slot: TwitchStreamSlot) -> Float {
         guard !isMuted else { return 0 }
         return audioMixer.gains.gain(for: slot)
+    }
+
+    func slotVolume(for slot: TwitchStreamSlot) -> Float {
+        guard !isMuted else { return 0 }
+        return audioMixer.weight(for: slot)
     }
 
     func isSlotAudible(_ slot: TwitchStreamSlot) -> Bool {
@@ -335,7 +360,9 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         layoutMode desiredLayout: TVStageLayoutMode? = nil,
         chatFilter: TVHandoffChatFilter? = nil,
         audioMixAll: Bool? = nil,
-        showChat: Bool? = nil
+        channelVolumes: [String: Float]? = nil,
+        showChat: Bool? = nil,
+        preservePaused: Bool = false
     ) {
         twitchStore = store
         activeAuthToken = store.session?.accessToken
@@ -364,6 +391,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         let previous = activeChannels
         let previousSpotlightChannel = self.focusedChannel
         let wasMixingAll = !previous.isEmpty && isMixAllActive
+        let wasPaused = isPaused
 
         // Snapshot currently live engines/views/states by canonical channel so adding or removing a stream
         // shifts surviving slots cleanly with zero restart and zero black flash.
@@ -423,18 +451,22 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             }
         }
 
+        let stayPaused = preservePaused && wasPaused && !previous.isEmpty && slotsToStart.isEmpty
+
         activeChannels = normalized
         engines = nextEngines
         videoViews = nextVideoViews
         slotStates = nextStates
-        isPaused = false
+        isPaused = stayPaused
         if previous.isEmpty {
             isMuted = false
         }
 
         // Hold a host-level playback audio session claim while any stream is live so adding/removing
         // streams never drops AVAudioSession mid-session on tvOS.
-        AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
+        if !stayPaused {
+            AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
+        }
         PlayerPool.shared.reserveExternalDecoders(id: "tv.twitch.streams", count: normalized.count)
         MotionBudget.shared.setActiveStreamCount(normalized.count)
 
@@ -462,7 +494,17 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         } else {
             audioMixer.configure(slotCount: normalized.count, spotlight: desiredSpotlight, animated: false)
         }
-        if let audioMixAll {
+
+        if let volumes = channelVolumes, !volumes.isEmpty {
+            var anyAudible = false
+            for (idx, ch) in normalized.enumerated() {
+                let slot = slotsToRun[idx]
+                let vol = max(0, min(1, volumes[ch] ?? 0))
+                if vol > 0.01 { anyAudible = true }
+                audioMixer.setMultiWeight(vol, for: slot, scrubbing: false)
+            }
+            isMuted = !anyAudible
+        } else if let audioMixAll {
             isMuted = false
             if normalized.count >= 2 {
                 if audioMixAll {
@@ -502,11 +544,22 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
 
         // Sync TwitchStore live chat (single or merged combined chat).
         if normalized.count == 1 {
+            currentChatFilter = .all
             store.open(normalized[0])
         } else {
             store.openMulti(channels: normalized, focusedChannel: channel(for: desiredSpotlight))
             if let chatFilter {
-                store.combinedChat.setFilter(chatFilter.asChatFilter)
+                let resolved: TVHandoffChatFilter
+                if case .channel(let key) = chatFilter, normalizedSet.contains(key) {
+                    resolved = .channel(key)
+                } else {
+                    resolved = .all
+                }
+                currentChatFilter = resolved
+                store.combinedChat.setFilter(resolved.asChatFilter)
+            } else if case .channel(let existingKey) = currentChatFilter, !normalizedSet.contains(existingKey) {
+                currentChatFilter = .all
+                store.combinedChat.setFilter(.all)
             }
         }
 
@@ -521,6 +574,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             "layoutMode": .string(layoutMode.rawValue),
             "platforms": .string(platforms),
         ])
+        bumpStateRevision()
     }
 
     /// Applies an incoming multi-stream handoff payload from iPhone or Mac.
@@ -531,9 +585,10 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             channels: normalized.channels,
             store: store,
             focusedChannel: normalized.focusedChannel,
-            layoutMode: normalized.layoutMode == .grid ? .grid : .spotlight,
+            layoutMode: normalized.layoutMode,
             chatFilter: normalized.chatFilter,
             audioMixAll: normalized.audioMixAll,
+            channelVolumes: normalized.channelVolumes.isEmpty ? nil : normalized.channelVolumes,
             showChat: normalized.showChat
         )
         handoffRevision &+= 1
@@ -555,10 +610,12 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         activeChannels = []
         isPaused = false
         isMuted = false
+        currentChatFilter = .all
         AudioSessionCoordinator.shared.release(Self.audioSessionClaimID)
         PlayerPool.shared.releaseExternalDecoders(id: "tv.twitch.streams")
         MotionBudget.shared.setActiveStreamCount(0)
         twitchStore?.close()
+        bumpStateRevision()
     }
 
     // MARK: - Focus & Multi-Stream Audio Controls
@@ -569,6 +626,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if let ch = channel(for: slot) {
             twitchStore?.updateCombinedChatFocus(ch)
         }
+        bumpStateRevision()
     }
 
     func cycleFocus() {
@@ -579,12 +637,18 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         focus(next)
     }
 
-    func toggleLayoutMode() {
-        layoutMode = layoutMode.toggled
+    func setLayoutMode(_ mode: TVStageLayoutMode) {
+        guard layoutMode != mode else { return }
+        layoutMode = mode
         TVAnalytics.event("tv_layout_changed", values: [
             "layoutMode": .string(layoutMode.rawValue),
             "streamCount": .int(activeChannels.count),
         ])
+        bumpStateRevision()
+    }
+
+    func toggleLayoutMode() {
+        setLayoutMode(layoutMode.toggled)
     }
 
     /// Routes 100% audio to whichever stream currently has spotlight focus (and unmutes).
@@ -597,6 +661,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             audioMixer.syncToTarget(animated: true)
         }
         reportAudioModeChanged()
+        bumpStateRevision()
     }
 
     /// Mixes all active streams simultaneously with equal-power normalization (`sum(g_i^2) == 1`) and unmutes.
@@ -608,6 +673,45 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             audioMixer.syncToTarget(animated: true)
         }
         reportAudioModeChanged()
+        bumpStateRevision()
+    }
+
+    /// Sets a balanced spotlight + companion commentary mix (100% spotlight, 35% companion streams).
+    func setAudio7525() {
+        guard activeSlots.count >= 2 else {
+            setMuted(false)
+            return
+        }
+        isMuted = false
+        let spot = spotlightSlot
+        audioMixer.setMultiWeight(1.0, for: spot, scrubbing: false)
+        for slot in activeSlots where slot != spot {
+            audioMixer.setMultiWeight(0.35, for: slot, scrubbing: false)
+        }
+        reportAudioModeChanged()
+        bumpStateRevision()
+    }
+
+    /// Granularly sets an individual stream's mixer weight (`0.0...1.0`), even with 2 active streams.
+    func setSlotVolume(_ slot: TwitchStreamSlot, to rawVolume: Float, scrubbing: Bool = false) {
+        guard activeSlots.contains(slot) else { return }
+        let clamped = max(0, min(1, rawVolume.isFinite ? rawVolume : 0))
+        if clamped > 0.01 {
+            isMuted = false
+        }
+        audioMixer.setMultiWeight(clamped, for: slot, scrubbing: scrubbing)
+        if audioMixer.audibleSlots.isEmpty {
+            isMuted = true
+        }
+        reportAudioModeChanged()
+        bumpStateRevision()
+    }
+
+    /// Nudges an individual stream's mixer weight by `delta` (snapped cleanly to 5% increments).
+    func nudgeSlotVolume(_ slot: TwitchStreamSlot, delta: Float) {
+        let current = slotVolume(for: slot)
+        let snapped = ((current + delta) * 20).rounded() / 20
+        setSlotVolume(slot, to: max(0, min(1, snapped)), scrubbing: false)
     }
 
     /// Toggles one stream in or out of the multi-stream audio mix without disrupting other audible streams.
@@ -621,6 +725,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             isMuted = false
             audioMixer.pinAudio(to: slot, animated: true)
             reportAudioModeChanged()
+            bumpStateRevision()
             return
         }
         audioMixer.toggleInMix(slot, animated: true)
@@ -628,6 +733,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             isMuted = true
         }
         reportAudioModeChanged()
+        bumpStateRevision()
     }
 
     /// Pins exclusive audio to `slot` regardless of visual spotlight. Calling again on the already-solo'd slot
@@ -640,6 +746,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             isMuted = false
             audioMixer.pinAudio(to: slot, animated: true)
             reportAudioModeChanged()
+            bumpStateRevision()
         }
     }
 
@@ -664,6 +771,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if isMuted || audioMixer.audibleSlots.isEmpty { return "Muted" }
         if activeSlots.count <= 1 { return "Sound On" }
         if isMixAllActive { return "Mix All (\(activeSlots.count))" }
+        if is7525Active { return "75 / 25 Mix" }
         switch audioMixer.mode {
         case .followSpotlight:
             return "Follow Focus"
@@ -674,8 +782,9 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         }
     }
 
-    func toggleMute() {
-        if isMuted {
+    func setMuted(_ muted: Bool) {
+        guard isMuted != muted else { return }
+        if !muted {
             isMuted = false
             if audioMixer.audibleSlots.isEmpty {
                 audioMixer.followSpotlight(animated: true)
@@ -692,6 +801,11 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             )
         }
         reportAudioModeChanged()
+        bumpStateRevision()
+    }
+
+    func toggleMute() {
+        setMuted(!isMuted)
     }
 
     private func reportAudioModeChanged() {
@@ -713,30 +827,74 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         ])
     }
 
-    func togglePlayPause() {
-        isPaused.toggle()
-        let paused = isPaused
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
         if paused {
             AudioSessionCoordinator.shared.release(Self.audioSessionClaimID)
-        } else if !activeChannels.isEmpty {
-            AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
-        }
-        for slot in activeSlots {
-            if let eng = engines[slot] {
-                Task { await eng.setPaused(paused) }
+            for slot in activeSlots {
+                if let eng = engines[slot] {
+                    Task { await eng.setPaused(true) }
+                }
             }
-        }
-        if !paused {
+        } else {
+            if !activeChannels.isEmpty {
+                AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
+                AudioSessionCoordinator.shared.reactivateIfNeeded()
+            }
+            for slot in activeSlots {
+                if let eng = engines[slot] {
+                    Task {
+                        // `jumpToLive` cleanly unpauses paused engines straight onto the live edge
+                        // without a double restart or stale buffered frames.
+                        await eng.jumpToLive(refreshStream: false)
+                    }
+                }
+            }
             audioMixer.syncToTarget(animated: false)
         }
+        bumpStateRevision()
+    }
+
+    func togglePlayPause() {
+        setPaused(!isPaused)
+    }
+
+    func setShowChat(_ show: Bool) {
+        guard preferredShowChat != show else { return }
+        preferredShowChat = show
+        twitchStore?.setChatVisible(show)
+        bumpStateRevision()
+    }
+
+    func setChatFilter(_ filter: TVHandoffChatFilter, store: TwitchStore) {
+        twitchStore = store
+        let resolved: TVHandoffChatFilter
+        switch filter {
+        case .all:
+            resolved = .all
+        case .channel(let raw):
+            let key = StreamAddress.canonicalKey(for: raw)
+            resolved = activeChannels.contains(key) ? .channel(key) : .all
+        }
+        currentChatFilter = resolved
+        if activeChannels.count >= 2 {
+            store.combinedChat.setFilter(resolved.asChatFilter)
+        }
+        bumpStateRevision()
     }
 
     func jumpAllToLive() {
+        if isPaused {
+            setPaused(false)
+            return
+        }
         for slot in activeSlots {
             if let eng = engines[slot] {
                 Task { await eng.jumpToLive(refreshStream: false) }
             }
         }
+        bumpStateRevision()
     }
 
     func retrySlot(_ slot: TwitchStreamSlot) {
@@ -755,7 +913,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if remaining.isEmpty {
             stopAll()
         } else {
-            start(channels: remaining, store: store)
+            start(channels: remaining, store: store, preservePaused: isPaused)
         }
     }
 
@@ -763,6 +921,130 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         let key = StreamAddress.canonicalKey(for: rawChannel)
         guard !key.isEmpty, !activeChannels.contains(key), activeChannels.count < Self.maxStreams else { return }
         start(channels: activeChannels + [key], store: store)
+    }
+
+    // MARK: - Live Presence Snapshot & Bidirectional Remote Control
+
+    func buildPresenceStatus(
+        deviceId: String,
+        deviceName: String,
+        mode: TVPresenceMode,
+        wallpaper: TVWallpaperRemoteState? = nil,
+        revisionOverride: Int? = nil
+    ) -> TVPresenceStatus {
+        let watching = mode == .watching && !activeChannels.isEmpty
+        let channels = watching ? activeChannels : []
+        let focused = watching ? focusedChannel : nil
+        let audible: [String] = watching
+            ? activeSlots.compactMap { slot in isSlotAudible(slot) ? channel(for: slot) : nil }
+            : []
+        let solo: String? = {
+            guard watching, !isMuted, case .pinned(let slot) = audioMixer.mode else { return nil }
+            return channel(for: slot)
+        }()
+        let volumes: [String: Float] = watching
+            ? Dictionary(uniqueKeysWithValues: activeSlots.compactMap { slot -> (String, Float)? in
+                guard let ch = channel(for: slot) else { return nil }
+                return (ch, slotVolume(for: slot))
+            })
+            : [:]
+        let filter: TVHandoffChatFilter = {
+            guard watching, activeChannels.count >= 2 else { return .all }
+            if let store = twitchStore {
+                return TVHandoffChatFilter(chatFilter: store.combinedChat.filter)
+            }
+            return currentChatFilter
+        }()
+
+        return TVPresenceStatus(
+            deviceId: deviceId,
+            deviceName: deviceName,
+            mode: mode,
+            channels: channels,
+            focusedChannel: focused,
+            layoutMode: layoutMode,
+            audioMode: watching ? remoteAudioMode : .followFocus,
+            audibleChannels: audible,
+            soloChannel: solo,
+            channelVolumes: volumes,
+            isMuted: watching ? isMuted : false,
+            isPaused: watching ? isPaused : false,
+            showChat: preferredShowChat,
+            chatFilter: filter,
+            wallpaper: wallpaper,
+            revision: revisionOverride ?? stateRevision
+        )
+    }
+
+    /// Applies a live remote control command from iPhone/Mac without tearing down surviving streams.
+    /// Returns `true` if streams remain active, or `false` if playback stopped (`stopAll` or last stream removed).
+    @discardableResult
+    func applyRemoteControl(_ command: TVRemoteControlCommand, store: TwitchStore) -> Bool {
+        twitchStore = store
+        switch command.action {
+        case .setPaused(let paused):
+            setPaused(paused)
+        case .setLayout(let layout):
+            setLayoutMode(layout)
+        case .focusChannel(let rawCh):
+            if let slot = slot(forChannel: rawCh) {
+                focus(slot)
+            }
+        case .setAudioFollowFocus:
+            setAudioFollowFocus()
+        case .setAudioMixAll:
+            setAudioMixAll()
+        case .setMuted(let muted):
+            setMuted(muted)
+        case .toggleChannelAudio(let rawCh):
+            if let slot = slot(forChannel: rawCh) {
+                toggleSlotAudio(slot)
+            }
+        case .soloChannel(let rawCh):
+            if let slot = slot(forChannel: rawCh) {
+                soloSlot(slot)
+            }
+        case .setChannelVolume(let rawCh, let volume):
+            if let slot = slot(forChannel: rawCh) {
+                setSlotVolume(slot, to: volume, scrubbing: false)
+            }
+        case .setChannelVolumes(let volumes):
+            var anyApplied = false
+            var anyAudible = false
+            for (rawCh, rawVol) in volumes {
+                guard let slot = slot(forChannel: rawCh) else { continue }
+                let clamped = max(0, min(1, rawVol.isFinite ? rawVol : 0))
+                if clamped > 0.01 { anyAudible = true }
+                audioMixer.setMultiWeight(clamped, for: slot, scrubbing: false)
+                anyApplied = true
+            }
+            if anyApplied {
+                isMuted = !anyAudible || audioMixer.audibleSlots.isEmpty
+                reportAudioModeChanged()
+                bumpStateRevision()
+            }
+        case .setShowChat(let show):
+            setShowChat(show)
+        case .setChatFilter(let filter):
+            setChatFilter(filter, store: store)
+        case .addChannel(let rawCh):
+            addChannel(rawCh, store: store)
+        case .removeChannel(let rawCh):
+            removeChannel(rawCh, store: store)
+        case .jumpToLive:
+            jumpAllToLive()
+        case .stopAll:
+            stopAll()
+        case .wallpaper, .switchMode:
+            break
+        }
+        return !activeChannels.isEmpty
+    }
+
+    private func slot(forChannel rawChannel: String) -> TwitchStreamSlot? {
+        let key = StreamAddress.canonicalKey(for: rawChannel)
+        guard !key.isEmpty, let idx = activeChannels.firstIndex(of: key) else { return nil }
+        return TwitchStreamSlot(rawValue: idx)
     }
 
     // MARK: - Slot Engine Management
@@ -827,7 +1109,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     private func syncSingleSlotAudio(_ slot: TwitchStreamSlot) {
         guard let engine = engines[slot] else { return }
         let targetGain = effectiveGain(for: slot)
-        if targetGain > 0.001 {
+        if !isPaused && targetGain > 0.001 {
             AudioSessionCoordinator.shared.reactivateIfNeeded()
         }
         Task {
@@ -954,7 +1236,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             return (engine, targetGain)
         }
 
-        if pairs.contains(where: { $0.1 > 0.001 }) {
+        if !isPaused && pairs.contains(where: { $0.1 > 0.001 }) {
             AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
             AudioSessionCoordinator.shared.reactivateIfNeeded()
         }

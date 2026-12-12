@@ -3,8 +3,9 @@ import SwiftUI
 
 // Read-only 10-foot merged chat sidebar for Apple TV.
 // Supports 1-4 simultaneous channels via `TwitchStore.combinedChat` (or single-channel `TwitchStore.chat`),
-// rendering deterministic per-channel color rails + letter marks, Twitch & 7TV badges, GPU Metal 7TV name
-// paints (`SevenTvPaintShader.metal`), and animated Twitch / 7TV / BTTV / FFZ emotes including zero-width stacks.
+// rendering deterministic per-channel color rails + letter marks, Twitch & 7TV badges, full GPU Metal 7TV name
+// paints (`TVSevenTvPaintedLabel` + `SevenTvPaintShader.metal`), and animated Twitch / 7TV / BTTV / FFZ emotes
+// including zero-width stacks.
 
 enum TVChatMetrics {
     static let sidebarWidth: CGFloat = 450
@@ -12,10 +13,42 @@ enum TVChatMetrics {
     static let metaFontSize: CGFloat = 18
     static let emoteHeight: CGFloat = 38
     static let badgeHeight: CGFloat = 24
+    static let flowSpacing: CGFloat = 6
+    static let flowLineSpacing: CGFloat = 4
+    static let bodyFont = Font.system(size: bodyFontSize, weight: .regular)
+    static let nameFont = Font.system(size: bodyFontSize, weight: .bold)
 }
 
 struct TVChatSidebar: View {
     let store: TwitchStore
+
+    /// Deduplicated newest-first list of 7TV emotes appearing in recent live chat lines (supports both single and
+    /// multi-stream merged chat), for quick-add flows from the Watch HUD / Pause Mode.
+    @MainActor
+    static func recentSevenTvEmotes(from store: TwitchStore) -> [ChatEmote] {
+        let sourceLines = store.isDualStream
+            ? store.combinedChat.visibleLines
+            : (store.chat?.lines ?? [])
+        var seen = Set<String>()
+        var out: [ChatEmote] = []
+        for line in sourceLines.reversed() {
+            for fragment in line.fragments {
+                let emotes: [ChatEmote]
+                switch fragment {
+                case .emote(let emote):
+                    emotes = [emote]
+                case .stack(let base, let overlays):
+                    emotes = [base] + overlays
+                default:
+                    emotes = []
+                }
+                for emote in emotes where emote.asHit != nil && seen.insert(emote.id).inserted {
+                    out.append(emote)
+                }
+            }
+        }
+        return out
+    }
 
     private var isMerged: Bool { store.isDualStream }
     private var combined: TwitchCombinedChatModel { store.combinedChat }
@@ -33,6 +66,17 @@ struct TVChatSidebar: View {
 
     private var avoidAccentHues: [Double] {
         isMerged ? combined.activeAccentHues : []
+    }
+
+    private var roomModes: [String] {
+        guard !isMerged else { return [] }
+        let room = store.chatRoom
+        var out: [String] = []
+        if room.slowSeconds > 0 { out.append("slow \(room.slowSeconds)s") }
+        if room.emoteOnly { out.append("emote-only") }
+        if room.subsOnly { out.append("subs-only") }
+        if room.followersOnlyMinutes >= 0 { out.append("followers-only") }
+        return out
     }
 
     var body: some View {
@@ -69,6 +113,22 @@ struct TVChatSidebar: View {
                             color: TVColor.channelAccent(accent),
                             selected: isSelected
                         )
+                    }
+                }
+                .lineLimit(1)
+            } else if !roomModes.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(roomModes, id: \.self) { mode in
+                        Text(mode)
+                            .font(TVFont.mono(14, weight: .semibold))
+                            .foregroundStyle(TVColor.twitch)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(TVColor.twitch.opacity(0.16), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(TVColor.twitch.opacity(0.35), lineWidth: 1)
+                            )
                     }
                 }
                 .lineLimit(1)
@@ -172,6 +232,8 @@ struct TVChatRow: View, Equatable {
             && lhs.avoidAccentHues == rhs.avoidAccentHues
     }
 
+    @Environment(\.lifecycle) private var lifecycle
+
     var body: some View {
         switch line.kind {
         case .system:
@@ -197,7 +259,7 @@ struct TVChatRow: View, Equatable {
                         .foregroundStyle(TVColor.twitch)
                 }
                 if !line.fragments.isEmpty {
-                    messageFlow
+                    messageContent
                 }
             }
             .padding(.leading, 14)
@@ -222,7 +284,7 @@ struct TVChatRow: View, Equatable {
             }
 
         case .message, .action:
-            let hasRail = line.mentionsMe || channelAccent != nil
+            let hasRail = line.mentionsMe || channelAccent != nil || line.mine
             VStack(alignment: .leading, spacing: 4) {
                 if let reply = line.replyTo {
                     HStack(spacing: 6) {
@@ -234,139 +296,328 @@ struct TVChatRow: View, Equatable {
                     .font(.system(size: 16))
                     .foregroundStyle(TVColor.caption)
                 }
-                messageFlow
+                messageContent
             }
             .padding(.leading, hasRail ? 14 : 6)
             .padding(.trailing, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, line.mentionsMe ? 6 : 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                if line.mentionsMe {
+                if let wash = rowWash {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(TVColor.twitch.opacity(0.22))
+                        .fill(wash)
                 }
             }
             .overlay(alignment: .leading) {
-                if line.mentionsMe {
-                    Capsule()
-                        .fill(TVColor.twitch)
-                        .frame(width: 4)
-                        .padding(.leading, 3)
-                        .padding(.vertical, 4)
-                } else if let accent = channelAccent {
-                    Capsule()
-                        .fill(TVColor.channelAccent(accent).opacity(0.9))
-                        .frame(width: 3.5)
-                        .padding(.leading, 3)
-                        .padding(.vertical, 4)
+                if hasRail {
+                    leadingRail
                 }
             }
             .opacity(line.deleted ? 0.4 : 1)
         }
     }
 
-    private var messageFlow: some View {
-        TVChatFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
-            if let accent = channelAccent {
-                channelMarkBadge(accent)
-            }
-
-            ForEach(allBadges.indices, id: \.self) { idx in
-                let badge = allBadges[idx]
-                TVEmotePicture(
-                    url: badge.url,
-                    animated: badge.animated,
-                    height: TVChatMetrics.badgeHeight
-                )
-            }
-
-            authorNameView
-
-            ForEach(Array(line.renderPieces.enumerated()), id: \.offset) { _, piece in
-                renderPiece(piece)
-            }
-        }
-    }
-
-    private var allBadges: [ChatBadge] {
-        if let sevenTvBadge {
-            return line.badges + [sevenTvBadge]
-        }
-        return line.badges
-    }
-
-    private var resolvedNameRGB: UInt32 {
-        let base = line.color ?? TwitchUsernameColorShifter.defaultTwitchColor(for: line.login)
-        let shifted = TwitchUsernameColorShifter.shiftedIfColliding(base, avoiding: avoidAccentHues)
-        return Self.legibleOnDark(shifted)
-    }
-
-    @ViewBuilder
-    private var authorNameView: some View {
-        let label = line.kind == .action ? line.displayName : "\(line.displayName):"
-        let nameFont = Font.system(size: TVChatMetrics.bodyFontSize, weight: .bold)
-        if let paint {
-            TVSevenTvPaintedName(
-                text: label,
-                font: nameFont,
-                paint: paint,
-                fallbackRGB: resolvedNameRGB
+    private var rowWash: LinearGradient? {
+        if line.mentionsMe {
+            return LinearGradient(
+                colors: [TVColor.twitch.opacity(0.26), TVColor.twitch.opacity(0.05)],
+                startPoint: .leading,
+                endPoint: .trailing
             )
-        } else {
-            Text(label)
-                .font(nameFont)
-                .foregroundStyle(Color(tvHex: resolvedNameRGB))
+        }
+        if line.mine {
+            return LinearGradient(
+                colors: [Color.white.opacity(0.085), Color.white.opacity(0.015)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var leadingRail: some View {
+        if line.mentionsMe {
+            Capsule()
+                .fill(TVColor.twitch)
+                .frame(width: 4)
+                .shadow(color: TVColor.twitch.opacity(0.65), radius: 4)
+                .padding(.leading, 3)
+                .padding(.vertical, 4)
+        } else if let accent = channelAccent {
+            Capsule()
+                .fill(TVColor.channelAccent(accent).opacity(0.9))
+                .frame(width: 3.5)
+                .padding(.leading, 3)
+                .padding(.vertical, 4)
+        } else if line.mine {
+            Capsule()
+                .fill(TVColor.caption.opacity(0.55))
+                .frame(width: 3.5)
+                .padding(.leading, 3)
+                .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Name / Paint Styling
+
+    private var fallbackNameRGBA: SevenTvRGBA {
+        TVSevenTvPalette.rgbaValues(line.color, login: line.login, dark: true, avoiding: avoidAccentHues)
+    }
+
+    private var fallbackNameColor: Color {
+        let c = fallbackNameRGBA
+        return Color(.sRGB, red: Double(c.r), green: Double(c.g), blue: Double(c.b), opacity: Double(c.a))
+    }
+
+    private var plainNameColor: Color {
+        if let paint {
+            return TVSevenTvPalette.solidFallbackColor(paint: paint, fallback: fallbackNameRGBA)
+        }
+        return fallbackNameColor
+    }
+
+    private var usesPaintShader: Bool {
+        paint != nil && lifecycle.power.allowPaintShaders
+    }
+
+    private var actionMessageStyle: AnyShapeStyle {
+        if let paint, lifecycle.power.allowPaintShaders, let style = TVSevenTvPalette.style(for: paint) {
+            return style
+        }
+        return AnyShapeStyle(fallbackNameColor)
+    }
+
+    // MARK: - Word-Run Coalescing & Plain-Text Fast Path
+
+    /// Coalesced flow items merging consecutive plain `.word` tokens into compact wrapped text runs so rows create
+    /// 5-10x fewer SwiftUI subviews while preserving inline wrapping, `@mention` pills, emotes, and links.
+    private enum CoalescedPiece {
+        case textRun(String)
+        case mention(String)
+        case link(URL)
+        case emote(ChatEmote, [ChatEmote])
+    }
+
+    private var isPlainTextOnly: Bool {
+        channelAccent == nil
+            && !line.mentionsMe
+            && line.badges.isEmpty
+            && sevenTvBadge == nil
+            && !usesPaintShader
+            && (line.kind == .message || line.kind == .action)
+            && line.renderPieces.allSatisfy {
+                if case .word = $0 { return true }
+                return false
+            }
+    }
+
+    private var coalescedPieces: [CoalescedPiece] {
+        var out: [CoalescedPiece] = []
+        out.reserveCapacity(max(1, line.renderPieces.count / 2))
+        var run = ""
+        var wordsInRun = 0
+        let maxRunChars = 16
+        let maxWordsPerRun = 3
+
+        func flushRun() {
+            if !run.isEmpty {
+                out.append(.textRun(run))
+                run.removeAll(keepingCapacity: true)
+                wordsInRun = 0
+            }
+        }
+
+        for piece in line.renderPieces {
+            switch piece {
+            case .word(let word):
+                if run.isEmpty {
+                    run = word
+                    wordsInRun = 1
+                } else if run.count + 1 + word.count <= maxRunChars && wordsInRun < maxWordsPerRun {
+                    run.append(" ")
+                    run.append(word)
+                    wordsInRun += 1
+                } else {
+                    flushRun()
+                    run = word
+                    wordsInRun = 1
+                }
+            case .mention(let m):
+                flushRun()
+                out.append(.mention(m))
+            case .link(let url):
+                flushRun()
+                out.append(.link(url))
+            case .emote(let base, let overlays):
+                flushRun()
+                out.append(.emote(base, overlays))
+            }
+        }
+        flushRun()
+        return out
+    }
+
+    private func pieceIdentity(_ piece: CoalescedPiece, offset: Int) -> String {
+        switch piece {
+        case .textRun: return "t-\(offset)"
+        case .mention(let m): return "m-\(offset)-\(m)"
+        case .link(let u): return "l-\(offset)-\(u.absoluteString)"
+        case .emote(let base, let over):
+            if over.isEmpty { return "e-\(offset)-\(base.id)" }
+            return "e-\(offset)-\(base.id)-\(over.map(\.id).joined(separator: "+"))"
         }
     }
 
     @ViewBuilder
-    private func renderPiece(_ piece: ChatRenderPiece) -> some View {
-        let textColor = line.kind == .action ? Color(tvHex: resolvedNameRGB) : TVColor.text
-        switch piece {
-        case .word(let word):
-            Text(word)
-                .font(.system(size: TVChatMetrics.bodyFontSize, weight: .regular))
-                .italic(line.kind == .action)
-                .strikethrough(line.deleted)
-                .foregroundStyle(textColor)
-
-        case .emote(let base, let overlays):
-            ZStack {
-                TVEmotePicture(
-                    url: base.url,
-                    animated: base.animated,
-                    height: TVChatMetrics.emoteHeight
-                )
-                .frame(
-                    width: max(TVChatMetrics.emoteHeight, TVChatMetrics.emoteHeight * CGFloat(base.aspect)),
-                    height: TVChatMetrics.emoteHeight
-                )
-
-                ForEach(overlays.indices, id: \.self) { idx in
-                    let over = overlays[idx]
-                    TVEmotePicture(
-                        url: over.url,
-                        animated: over.animated,
-                        height: TVChatMetrics.emoteHeight
-                    )
-                    .frame(
-                        width: max(TVChatMetrics.emoteHeight, TVChatMetrics.emoteHeight * CGFloat(over.aspect)),
-                        height: TVChatMetrics.emoteHeight
-                    )
+    private var messageContent: some View {
+        if isPlainTextOnly {
+            plainTextMessage
+        } else {
+            let pieces = coalescedPieces
+            TVChatFlowLayout(
+                horizontalSpacing: TVChatMetrics.flowSpacing,
+                verticalSpacing: TVChatMetrics.flowLineSpacing
+            ) {
+                if let accent = channelAccent {
+                    channelMarkBadge(accent)
+                }
+                if line.mentionsMe {
+                    mentionMicroBadge
+                }
+                ForEach(Array(line.badges.enumerated()), id: \.element.id) { _, badge in
+                    badgeView(badge)
+                }
+                if let sevenTvBadge {
+                    badgeView(sevenTvBadge)
+                }
+                nameWithOptionalColonView
+                ForEach(Array(pieces.enumerated()), id: \.offset) { offset, piece in
+                    renderPiece(piece)
+                        .id(pieceIdentity(piece, offset: offset))
                 }
             }
+        }
+    }
+
+    /// Single-`Text` fast path for plain-text lines (zero `TVChatFlowLayout` passes, 1 subview total).
+    private var plainTextMessage: some View {
+        let body = line.renderPieces.compactMap { piece -> String? in
+            if case .word(let word) = piece { return word }
+            return nil
+        }.joined(separator: " ")
+
+        let namePart = Text(line.displayName)
+            .font(TVChatMetrics.nameFont)
+            .foregroundStyle(plainNameColor)
+
+        if line.kind == .action {
+            let bodyPart = Text(body.isEmpty ? "" : " \(body)")
+                .font(TVChatMetrics.bodyFont)
+                .italic()
+                .foregroundStyle(fallbackNameColor)
+                .strikethrough(line.deleted)
+            return Text("\(namePart)\(bodyPart)")
+                .lineSpacing(TVChatMetrics.flowLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let colonPart = Text(body.isEmpty ? ":" : ": ")
+                .font(TVChatMetrics.bodyFont)
+                .foregroundStyle(TVColor.caption)
+            let bodyPart = Text(body)
+                .font(TVChatMetrics.bodyFont)
+                .foregroundStyle(TVColor.text)
+                .strikethrough(line.deleted)
+            return Text("\(namePart)\(colonPart)\(bodyPart)")
+                .lineSpacing(TVChatMetrics.flowLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var nameWithOptionalColonView: some View {
+        if let paint, lifecycle.power.allowPaintShaders {
+            TVSevenTvPaintedLabel(
+                text: line.displayName,
+                font: TVChatMetrics.nameFont,
+                paint: paint,
+                fallback: fallbackNameRGBA
+            )
+            if line.kind == .message {
+                Text(":")
+                    .font(TVChatMetrics.bodyFont)
+                    .foregroundStyle(TVColor.caption)
+                    .padding(.leading, -TVChatMetrics.flowSpacing)
+            }
+        } else if line.kind == .message {
+            let namePart = Text(line.displayName)
+                .font(TVChatMetrics.nameFont)
+                .foregroundStyle(plainNameColor)
+            let colonPart = Text(":")
+                .font(TVChatMetrics.bodyFont)
+                .foregroundStyle(TVColor.caption)
+            Text("\(namePart)\(colonPart)")
+        } else {
+            Text(line.displayName)
+                .font(TVChatMetrics.nameFont)
+                .foregroundStyle(plainNameColor)
+        }
+    }
+
+    private func badgeView(_ badge: ChatBadge) -> some View {
+        TVEmotePicture(
+            url: badge.url,
+            animated: badge.animated,
+            height: TVChatMetrics.badgeHeight
+        )
+        .frame(width: TVChatMetrics.badgeHeight, height: TVChatMetrics.badgeHeight)
+        .accessibilityLabel(badge.title)
+    }
+
+    @ViewBuilder
+    private func renderPiece(_ piece: CoalescedPiece) -> some View {
+        switch piece {
+        case .textRun(let run):
+            Text(run)
+                .font(TVChatMetrics.bodyFont)
+                .italic(line.kind == .action)
+                .strikethrough(line.deleted)
+                .foregroundStyle(line.kind == .action ? actionMessageStyle : AnyShapeStyle(TVColor.text))
+
+        case .emote(let base, let overlays):
+            TVChatEmoteView(emote: base, over: overlays, height: TVChatMetrics.emoteHeight)
 
         case .mention(let name):
             Text("@\(name)")
                 .font(.system(size: TVChatMetrics.bodyFontSize, weight: .semibold))
-                .foregroundStyle(TVColor.focus)
+                .foregroundStyle(TVColor.text)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(
+                    line.mentionsMe ? TVColor.twitch.opacity(0.28) : TVColor.elevated,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
 
         case .link(let url):
             Text(url.host(percentEncoded: false) ?? url.absoluteString)
-                .font(.system(size: TVChatMetrics.bodyFontSize))
+                .font(TVChatMetrics.bodyFont)
                 .underline()
                 .foregroundStyle(TVColor.focus)
+                .lineLimit(1)
         }
+    }
+
+    private var mentionMicroBadge: some View {
+        Text("@")
+            .font(.system(size: 14, weight: .heavy, design: .rounded))
+            .foregroundStyle(TVColor.twitch)
+            .frame(width: 24, height: 24)
+            .background(TVColor.twitch.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(TVColor.twitch.opacity(0.45), lineWidth: 1)
+            )
+            .accessibilityHidden(true)
     }
 
     private func channelMarkBadge(_ accent: TwitchChannelAccent) -> some View {
@@ -378,135 +629,140 @@ struct TVChatRow: View, Equatable {
             .padding(.vertical, 2)
             .background(color.opacity(0.18), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
-
-    /// Boosts very dark Twitch username colors so they remain crisp on Apple TV OLED dark backgrounds.
-    private static func legibleOnDark(_ rgb: UInt32) -> UInt32 {
-        var r = Double((rgb >> 16) & 0xFF) / 255.0
-        var g = Double((rgb >> 8) & 0xFF) / 255.0
-        var b = Double(rgb & 0xFF) / 255.0
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if lum < 0.34 {
-            let boost = (0.34 - lum) * 0.9
-            r = min(1, r + boost)
-            g = min(1, g + boost)
-            b = min(1, b + boost)
-        }
-        return (UInt32((r * 255).rounded()) << 16) | (UInt32((g * 255).rounded()) << 8) | UInt32((b * 255).rounded())
-    }
 }
 
-// MARK: - 7TV Metal Paint Name Renderer
+// MARK: - Inline Emote + Zero-Width Stack View (Parity with iOS TwitchEmoteView)
 
-private struct TVSevenTvPaintedName: View {
-    let text: String
-    let font: Font
-    let paint: SevenTvPaint
-    let fallbackRGB: UInt32
+struct TVChatEmoteView: View {
+    let emote: ChatEmote
+    var over: [ChatEmote] = []
+    var height: CGFloat = TVChatMetrics.emoteHeight
 
-    @Environment(\.lifecycle) private var lifecycle
-
-    private var fallbackRGBA: SevenTvRGBA {
-        let r = Float((fallbackRGB >> 16) & 0xFF) / 255.0
-        let g = Float((fallbackRGB >> 8) & 0xFF) / 255.0
-        let b = Float(fallbackRGB & 0xFF) / 255.0
-        return SevenTvRGBA(r: r, g: g, b: b, a: 1.0)
+    private var width: CGFloat {
+        height * CGFloat(max(0.5, min(4, emote.aspect)))
     }
 
     var body: some View {
-        if lifecycle.power.allowPaintShaders {
-            let uniforms = SevenTvPaintShaderUniforms(paint: paint)
-            let underlay = paint.color.map { SevenTvRGBA.unpack($0, minAlpha: 0.35) } ?? fallbackRGBA
-            let base = Text(text)
-                .font(font)
-                .foregroundStyle(.white)
-                .visualEffect { view, proxy in
-                    view.colorEffect(
-                        ShaderLibrary.sevenTvPaintFill(
-                            .float2(proxy.size),
-                            .float(0),
-                            .float4(underlay.r, underlay.g, underlay.b, underlay.a),
-                            .float(uniforms.animIntensity),
-                            .floatArray(uniforms.layerFloats),
-                            .floatArray(uniforms.stopFloats)
-                        )
-                    )
-                }
-            if uniforms.shadowCount > 0 {
-                base.layerEffect(
-                    ShaderLibrary.sevenTvPaintShadow(
-                        .float(Float(uniforms.shadowCount)),
-                        .floatArray(uniforms.shadowFloats)
-                    ),
-                    maxSampleOffset: CGSize(width: CGFloat(uniforms.shadowPadX), height: CGFloat(uniforms.shadowPadY))
-                )
-            } else {
-                base
+        ZStack {
+            picture(emote, width: width)
+            ForEach(Array(over.enumerated()), id: \.offset) { _, top in
+                picture(top, width: height * CGFloat(max(0.5, min(4, top.aspect))))
             }
-        } else {
-            Text(text)
-                .font(font)
-                .foregroundStyle(Color(tvHex: fallbackRGB))
         }
+        .frame(width: width, height: height)
+        .accessibilityLabel(([emote] + over).map(\.name).joined(separator: " "))
+    }
+
+    private func picture(_ e: ChatEmote, width: CGFloat) -> some View {
+        // Keep tall/narrow emotes sharp at `height * 2` while capping wide emotes at `96 * 2` (192 px bucket)
+        // so animated 7TV emotes stay inside the cached hub fast path and render at full `width × height`.
+        let maxPixel = Int((max(height, min(width, 96)) * 2).rounded())
+        return TVEmotePicture(
+            url: e.url,
+            animated: e.animated,
+            height: height,
+            maxPixelOverride: maxPixel,
+            fixedFrame: false
+        )
+        .frame(width: width, height: height)
+        .clipped()
     }
 }
 
-// MARK: - Wrapping Flow Layout for Inline Badges + Names + Words + Emotes
+// MARK: - Cached Wrapping Flow Layout for Inline Badges + Names + Words + Emotes
 
+/// Wraps children left-to-right, centering each line vertically. Caches natural subview sizes and the last arranged
+/// rows across `sizeThatFits` -> `placeSubviews` (matching iOS `TwitchFlow`) so fast multi-stream chats stay at 60 fps.
 private struct TVChatFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 4
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 420
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            x += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
-        }
-
-        return CGSize(width: maxWidth, height: y + rowHeight)
+    struct Cache {
+        var naturalSizes: [CGSize] = []
+        var lastWidth: CGFloat = -1
+        var lastRows: [Row] = []
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxWidth = bounds.width
-        var rows: [[(LayoutSubview, CGSize)]] = [[]]
-        var rowHeights: [CGFloat] = [0]
-        var x: CGFloat = 0
+    struct Item {
+        var index: Int
+        var size: CGSize
+    }
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            if x > 0 && x + size.width > maxWidth {
-                rows.append([])
-                rowHeights.append(0)
-                x = 0
-            }
-            rows[rows.count - 1].append((subview, size))
-            rowHeights[rowHeights.count - 1] = max(rowHeights[rowHeights.count - 1], size.height)
-            x += size.width + horizontalSpacing
-        }
+    struct Row {
+        var items: [Item] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
 
+    func makeCache(subviews: Subviews) -> Cache {
+        var cache = Cache()
+        cache.naturalSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return cache
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.naturalSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        cache.lastWidth = -1
+        cache.lastRows = []
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews, cache: &cache)
+        let height = rows.reduce(0) { $0 + $1.height } + verticalSpacing * CGFloat(max(0, rows.count - 1))
+        let width = rows.map(\.width).max() ?? 0
+        return CGSize(width: proposal.width ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let rows = arrange(width: bounds.width, subviews: subviews, cache: &cache)
         var y = bounds.minY
-        for (rowIdx, row) in rows.enumerated() {
-            let h = rowHeights[rowIdx]
-            var rx = bounds.minX
-            for (subview, size) in row {
-                let offsetY = y + (h - size.height) / 2
-                subview.place(
-                    at: CGPoint(x: rx, y: offsetY),
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                let size = item.size
+                subviews[item.index].place(
+                    at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
                     proposal: ProposedViewSize(width: size.width, height: size.height)
                 )
-                rx += size.width + horizontalSpacing
+                x += size.width + horizontalSpacing
             }
-            y += h + verticalSpacing
+            y += row.height + verticalSpacing
         }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews, cache: inout Cache) -> [Row] {
+        if cache.naturalSizes.count != subviews.count {
+            cache.naturalSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+            cache.lastWidth = -1
+        }
+        if cache.lastWidth == width {
+            return cache.lastRows
+        }
+        var rows: [Row] = []
+        var row = Row()
+        for i in subviews.indices {
+            var size = cache.naturalSizes[i]
+            if size.width > width {
+                // Very long word or URL: wrap inside the available row width.
+                size = subviews[i].sizeThatFits(ProposedViewSize(width: width, height: nil))
+                size.width = min(size.width, width)
+            }
+            let needed = row.items.isEmpty ? size.width : row.width + horizontalSpacing + size.width
+            if needed > width, !row.items.isEmpty {
+                rows.append(row)
+                row = Row()
+            }
+            row.width = row.items.isEmpty ? size.width : row.width + horizontalSpacing + size.width
+            row.height = max(row.height, size.height)
+            row.items.append(Item(index: i, size: size))
+        }
+        if !row.items.isEmpty {
+            rows.append(row)
+        }
+        if width.isFinite {
+            cache.lastWidth = width
+            cache.lastRows = rows
+        }
+        return rows
     }
 }

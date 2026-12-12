@@ -1,7 +1,17 @@
 import Foundation
 
-// Minimal HTTP/1.1 framing for local-network Apple TV handoff (`_capystore-tv._tcp`).
-// Supports `GET /status` and `POST /handoff` with strict header/body size caps and zero third-party deps.
+// Capystore TV Link Protocol v2 — minimal, zero-dependency HTTP/1.1 framing for local-network Apple TV control
+// (`_capystore-tv._tcp`).
+//
+// Cost & Efficiency Design:
+// - LAN-first (`_capystore-tv._tcp`): $0 cloud cost and <10 ms RTT for all Watch, Wallpaper, and Mode controls.
+// - Event-driven presence: Apple TV bumps a compact `rev=<n>` key in its Bonjour TXT record on every state mutation.
+// - Conditional status reads: `GET /status` sets `ETag: "rev-<n>"` and accepts `If-None-Match`, returning a 0-byte
+//   `304 Not Modified` when unchanged so steady-state sync is virtually free.
+// - Idempotent handoff & live control: `POST /handoff` (1-4 streams + 5 layouts + granular volumes) and `POST /control`
+//   (Watch controls, 12-layout Wallpaper controls, and Mode switching) return the authoritative updated status inline.
+// - Ultra-cheap cloud fallback: `/tv/handoff` stores a single 10-minute TTL record in the user's existing Durable Object
+//   with zero D1 writes, zero idle alarms, and zero persistent cloud WebSockets.
 
 public enum TVHandoffHTTP {
     public static let maxHeaderBytes = 4_096
@@ -37,10 +47,12 @@ public enum TVHandoffHTTP {
         private static func defaultReason(for code: Int) -> String {
             switch code {
             case 200: return "OK"
+            case 304: return "Not Modified"
             case 400: return "Bad Request"
             case 404: return "Not Found"
             case 405: return "Method Not Allowed"
             case 413: return "Payload Too Large"
+            case 503: return "Service Unavailable"
             default: return "Error"
             }
         }
@@ -93,8 +105,16 @@ public enum TVHandoffHTTP {
         return out
     }
 
-    public static func jsonResponse(statusCode: Int, body: Data) -> Data {
-        encodeResponse(Response(statusCode: statusCode, body: body))
+    public static func jsonResponse(statusCode: Int, headers: [String: String] = [:], body: Data) -> Data {
+        encodeResponse(Response(statusCode: statusCode, headers: headers, body: body))
+    }
+
+    public static func notModifiedResponse(etag: String) -> Data {
+        encodeResponse(Response(statusCode: 304, headers: ["ETag": etag], body: Data()))
+    }
+
+    public static func etag(forRevision revision: Int) -> String {
+        "\"rev-\(max(0, revision))\""
     }
 
     public static func errorResponse(statusCode: Int, message: String) -> Data {

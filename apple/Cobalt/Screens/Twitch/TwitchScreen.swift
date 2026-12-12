@@ -12,6 +12,7 @@ struct TwitchScreen: View {
 
     @Environment(\.lifecycle) private var lifecycle
     @Environment(Pane.self) private var pane
+    @State private var showingTVRemote = false
 
     private var store: TwitchStore { model.twitch }
 
@@ -50,6 +51,20 @@ struct TwitchScreen: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        showingTVRemote = true
+                    } label: {
+                        Label("Apple TV Remote", systemImage: "appletv.fill")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityLabel("Apple TV Remote")
+                }
+            }
+            .sheet(isPresented: $showingTVRemote) {
+                TwitchTVRemoteSheet(appModel: model)
+            }
             .task {
                 if !store.sessionLoaded || !store.followingLoaded {
                     await store.load()

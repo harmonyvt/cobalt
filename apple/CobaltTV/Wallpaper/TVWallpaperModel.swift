@@ -20,6 +20,7 @@ final class TVWallpaperModel: LifecycleAware {
     }
 
     private enum DefaultsKey {
+        static let layoutStyle = "tv.wallpaper.layoutStyle"
         static let density = "tv.wallpaper.density"
         static let tileSeconds = "tv.wallpaper.tileSeconds"
         static let tileScale = "tv.wallpaper.tileScale"
@@ -31,14 +32,21 @@ final class TVWallpaperModel: LifecycleAware {
         static let sourceID = "tv.wallpaper.sourceID"
         static let sourceName = "tv.wallpaper.sourceName"
         static let kindFilter = "tv.wallpaper.kindFilter"
+        static let animatedOnly = "tv.wallpaper.animatedOnly"
     }
 
     private(set) var phase: LoadPhase = .idle
     private(set) var snapshot: StageAmbientSnapshot = .empty
+    private(set) var poolItems: [StageItem] = []
+    private(set) var slideSeed: Int = 0
+    private(set) var slideStep: Int = 0
 
     /// Persisted local wallpaper settings (Apple TV only; never tied to Stage/OBS).
+    private(set) var layoutStyle: TVWallpaperLayoutStyle
     private(set) var source: TVGallerySource
     private(set) var kindFilter: TVGalleryMediaKind
+    private(set) var animatedOnly: Bool
+    private(set) var isUserPaused: Bool = false
     private(set) var density: Int
     private(set) var tileSeconds: Int
     private(set) var tileScale: Double
@@ -49,8 +57,11 @@ final class TVWallpaperModel: LifecycleAware {
         didSet {
             guard spotlightSoundEnabled != oldValue else { return }
             defaults.set(spotlightSoundEnabled, forKey: DefaultsKey.spotlightSound)
+            onStateChanged?()
         }
     }
+
+    @ObservationIgnored var onStateChanged: (() -> Void)?
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let engine: StageAmbientEngine
@@ -85,6 +96,9 @@ final class TVWallpaperModel: LifecycleAware {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.layoutStyle = defaults.string(forKey: DefaultsKey.layoutStyle)
+            .flatMap(TVWallpaperLayoutStyle.init(rawValue:)) ?? .scatter
+
         let savedDensity = defaults.object(forKey: DefaultsKey.density) as? Int
         self.density = StageRule.clamp(savedDensity ?? 30, to: StageRule.densityRange)
 
@@ -103,6 +117,7 @@ final class TVWallpaperModel: LifecycleAware {
         self.spotlightSoundEnabled = (defaults.object(forKey: DefaultsKey.spotlightSound) as? Bool) ?? false
         self.kindFilter = defaults.string(forKey: DefaultsKey.kindFilter)
             .flatMap(TVGalleryMediaKind.init(rawValue:)) ?? .all
+        self.animatedOnly = (defaults.object(forKey: DefaultsKey.animatedOnly) as? Bool) ?? false
         self.source = Self.loadSavedSource(from: defaults)
 
         // Apple TV 4K handles up to 5 scatter videos + 1 spotlight video smoothly in hardware without dropping frames.
@@ -135,7 +150,7 @@ final class TVWallpaperModel: LifecycleAware {
         appModel = model
         syncPausedState()
 
-        if hasLoadedPool, phase == .running, snapshot.poolCount > 0 {
+        if hasLoadedPool, phase == .running, max(poolItems.count, snapshot.poolCount) > 0 {
             return
         }
         reloadPool(with: model, replaceExisting: false)
@@ -158,12 +173,14 @@ final class TVWallpaperModel: LifecycleAware {
         loadTask?.cancel()
         loadTask = nil
         hasLoadedPool = false
+        poolItems = []
         lastConnectionState = .idle
         lastReportedPoolCount = nil
         lastReportedDensity = nil
         phase = .idle
         let eng = engine
         Task { await eng.stop() }
+        onStateChanged?()
     }
 
     // MARK: - Gallery Integration & Pool Loading
@@ -177,6 +194,8 @@ final class TVWallpaperModel: LifecycleAware {
         appModel model: AppModel
     ) {
         self.appModel = model
+        animatedOnly = false
+        defaults.set(false, forKey: DefaultsKey.animatedOnly)
         setSourceAndKind(nextSource, kindFilter: nextKind)
         loadTask?.cancel()
         loadTask = nil
@@ -184,9 +203,11 @@ final class TVWallpaperModel: LifecycleAware {
         let stageItems = items.map(\.stageItem)
         if stageItems.isEmpty {
             hasLoadedPool = true
+            poolItems = []
             phase = .empty("No matching items in \(nextSource.displayName).")
             let eng = engine
             Task { await eng.updatePool([], replaceExisting: true) }
+            onStateChanged?()
             return
         }
 
@@ -194,6 +215,7 @@ final class TVWallpaperModel: LifecycleAware {
         hasLoadedPool = true
         lastReportedPoolCount = nil
         lastReportedDensity = nil
+        poolItems = stageItems
         phase = .running
         TVAnalytics.event("tv_wallpaper_started", values: [
             "hardware_video_cap": .int(Self.hardwareVideoCap),
@@ -217,19 +239,22 @@ final class TVWallpaperModel: LifecycleAware {
             }
         }
         syncPausedState()
+        onStateChanged?()
 
         // Silently page more library items in the background when browsing Whole Library so random variety grows up to 400 posts.
         if case .all = nextSource, model.library.hasMore, model.library.posts.count < 400 {
             loadTask = Task { @MainActor [weak self] in
                 await model.library.loadAll(cap: 400)
                 guard !Task.isCancelled, let self, self.source == .all else { return }
-                let enriched = TVGalleryMapper.resolveItems(
+                let resolved = TVGalleryMapper.resolveItems(
                     source: .all,
                     kindFilter: self.kindFilter,
                     appModel: model,
                     expandGalleries: true
-                ).map(\.stageItem)
+                )
+                let enriched = self.stageItems(from: resolved)
                 if !enriched.isEmpty {
+                    self.mergePoolItems(enriched)
                     let eng = self.engine
                     Task { await eng.updatePool(enriched, replaceExisting: false) }
                 }
@@ -238,9 +263,23 @@ final class TVWallpaperModel: LifecycleAware {
     }
 
     func selectSource(_ nextSource: TVGallerySource, kindFilter nextKind: TVGalleryMediaKind? = nil) {
-        let resolvedKind = nextKind ?? kindFilter
-        setSourceAndKind(nextSource, kindFilter: resolvedKind)
+        if let nextKind {
+            animatedOnly = false
+            defaults.set(false, forKey: DefaultsKey.animatedOnly)
+            setSourceAndKind(nextSource, kindFilter: nextKind)
+        } else {
+            setSourceAndKind(nextSource, kindFilter: kindFilter)
+        }
         guard let model = appModel else { return }
+        reloadPool(with: model, replaceExisting: true)
+    }
+
+    func setKindFilter(_ kind: TVGalleryMediaKind) {
+        let changed = kindFilter != kind || animatedOnly
+        animatedOnly = false
+        defaults.set(false, forKey: DefaultsKey.animatedOnly)
+        setSourceAndKind(source, kindFilter: kind)
+        guard changed, let model = appModel else { return }
         reloadPool(with: model, replaceExisting: true)
     }
 
@@ -270,24 +309,47 @@ final class TVWallpaperModel: LifecycleAware {
         }
     }
 
+    private func stageItems(from galleryItems: [TVGalleryItem]) -> [StageItem] {
+        if animatedOnly {
+            return galleryItems.filter(\.isAnimatedHint).map(\.stageItem)
+        }
+        return galleryItems.map(\.stageItem)
+    }
+
+    private func mergePoolItems(_ next: [StageItem]) {
+        guard next.map(\.id) != poolItems.map(\.id) else { return }
+        let prevCount = poolItems.count
+        poolItems = next
+        if prevCount != next.count {
+            onStateChanged?()
+        }
+    }
+
+    private var activeKindEmptyLabel: String {
+        if animatedOnly { return "animated media" }
+        return kindFilter == .all ? "media" : kindFilter.label.lowercased()
+    }
+
     private func loadLibraryPool(model: AppModel, kind: TVGalleryMediaKind, replaceExisting: Bool) async {
         if model.library.posts.isEmpty {
             await model.library.refresh()
             guard !Task.isCancelled else { return }
         }
 
-        let initialItems = TVGalleryMapper.resolveItems(
+        let initialItems = stageItems(from: TVGalleryMapper.resolveItems(
             source: .all,
             kindFilter: kind,
             appModel: model,
             expandGalleries: true
-        ).map(\.stageItem)
+        ))
 
         if !initialItems.isEmpty {
             applyLoadedPool(initialItems, replaceExisting: replaceExisting)
         } else if let failure = model.library.failure {
             hasLoadedPool = false
+            poolItems = []
             phase = .failed(Self.message(for: failure))
+            onStateChanged?()
             return
         }
 
@@ -297,26 +359,29 @@ final class TVWallpaperModel: LifecycleAware {
             guard !Task.isCancelled, self.source == .all else { return }
         }
 
-        let fullItems = TVGalleryMapper.resolveItems(
+        let fullItems = stageItems(from: TVGalleryMapper.resolveItems(
             source: .all,
             kindFilter: self.kindFilter,
             appModel: model,
             expandGalleries: true
-        ).map(\.stageItem)
+        ))
 
         if fullItems.isEmpty {
             if let failure = model.library.failure {
                 phase = .failed(Self.message(for: failure))
             } else {
                 hasLoadedPool = true
-                phase = .empty("No \(kind == .all ? "media" : kind.label.lowercased()) found in your library yet.")
+                poolItems = []
+                phase = .empty("No \(activeKindEmptyLabel) found in your library yet.")
             }
+            onStateChanged?()
             return
         }
 
         if initialItems.isEmpty {
             applyLoadedPool(fullItems, replaceExisting: replaceExisting)
         } else {
+            mergePoolItems(fullItems)
             let eng = engine
             Task { await eng.updatePool(fullItems, replaceExisting: false) }
         }
@@ -338,18 +403,20 @@ final class TVWallpaperModel: LifecycleAware {
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled else { return }
         }
-        let items = TVGalleryMapper.resolveItems(
+        let items = stageItems(from: TVGalleryMapper.resolveItems(
             source: .search(trimmed),
             kindFilter: kind,
             appModel: model,
             expandGalleries: true
-        ).map(\.stageItem)
+        ))
 
         if items.isEmpty {
             hasLoadedPool = true
-            phase = .empty("No matches for \"\(trimmed)\" (\(kind.label)).")
+            poolItems = []
+            phase = .empty("No matches for \"\(trimmed)\" (\(animatedOnly ? "Animated" : kind.label)).")
             let eng = engine
             Task { await eng.updatePool([], replaceExisting: true) }
+            onStateChanged?()
         } else {
             applyLoadedPool(items, replaceExisting: replaceExisting)
         }
@@ -370,22 +437,24 @@ final class TVWallpaperModel: LifecycleAware {
             guard !Task.isCancelled else { return }
         }
 
-        let items = TVGalleryMapper.resolveItems(
+        let items = stageItems(from: TVGalleryMapper.resolveItems(
             source: currentSource,
             kindFilter: kind,
             appModel: model,
             expandGalleries: true
-        ).map(\.stageItem)
+        ))
 
         if items.isEmpty {
             if case .failed(let msg) = model.shareSets.state {
                 phase = .failed(msg)
             } else {
                 hasLoadedPool = true
-                phase = .empty("No \(kind == .all ? "items" : kind.label.lowercased()) found in \(currentSource.displayName).")
+                poolItems = []
+                phase = .empty("No \(activeKindEmptyLabel) found in \(currentSource.displayName).")
                 let eng = engine
                 Task { await eng.updatePool([], replaceExisting: true) }
             }
+            onStateChanged?()
             return
         }
 
@@ -397,6 +466,7 @@ final class TVWallpaperModel: LifecycleAware {
         hasLoadedPool = true
         lastReportedPoolCount = nil
         lastReportedDensity = nil
+        poolItems = items
         phase = .running
         TVAnalytics.event("tv_wallpaper_started", values: [
             "hardware_video_cap": .int(Self.hardwareVideoCap),
@@ -420,9 +490,29 @@ final class TVWallpaperModel: LifecycleAware {
             }
         }
         syncPausedState()
+        onStateChanged?()
     }
 
     // MARK: - Settings & Controls
+
+    func setLayoutStyle(_ style: TVWallpaperLayoutStyle) {
+        guard layoutStyle != style else { return }
+        layoutStyle = style
+        defaults.set(style.rawValue, forKey: DefaultsKey.layoutStyle)
+        syncPausedState()
+        TVAnalytics.event("tv_wallpaper_layout_changed", values: [
+            "layout": .string(style.rawValue),
+        ])
+        onStateChanged?()
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard userPaused != paused else { return }
+        userPaused = paused
+        isUserPaused = paused
+        syncPausedState()
+        onStateChanged?()
+    }
 
     func setDensity(_ next: Int) {
         let clamped = StageRule.clamp(next, to: StageRule.densityRange)
@@ -430,6 +520,7 @@ final class TVWallpaperModel: LifecycleAware {
         density = clamped
         defaults.set(clamped, forKey: DefaultsKey.density)
         pushConfigToEngine()
+        onStateChanged?()
     }
 
     func setTileSeconds(_ next: Int) {
@@ -438,6 +529,7 @@ final class TVWallpaperModel: LifecycleAware {
         tileSeconds = clamped
         defaults.set(clamped, forKey: DefaultsKey.tileSeconds)
         pushConfigToEngine()
+        onStateChanged?()
     }
 
     func setTileScale(_ next: Double) {
@@ -469,18 +561,129 @@ final class TVWallpaperModel: LifecycleAware {
     }
 
     func togglePause() {
-        userPaused.toggle()
-        syncPausedState()
+        setPaused(!userPaused)
     }
 
     func shuffleNow() {
+        if poolItems.count > 1 {
+            poolItems.shuffle()
+        }
+        slideSeed += 1
         let eng = engine
         Task { await eng.localShuffle() }
+        onStateChanged?()
     }
 
     func skipSpotlight() {
+        slideStep += 1
         let eng = engine
         Task { await eng.localSkipSpotlight() }
+    }
+
+    func nextSlide() {
+        slideStep += 1
+        if layoutStyle == .scatter {
+            let eng = engine
+            Task { await eng.localSkipSpotlight() }
+        }
+    }
+
+    // MARK: - Remote State & Control (iPhone / iPad / Mac)
+
+    func buildRemoteState(isPureFullscreen: Bool) -> TVWallpaperRemoteState {
+        let sourceKind: String
+        let sourceID: String?
+        switch source {
+        case .all:
+            sourceKind = "all"
+            sourceID = nil
+        case .search(let query):
+            sourceKind = "search"
+            sourceID = query
+        case .collection(let id, _):
+            sourceKind = "collection"
+            sourceID = id
+        case .group(let id, _):
+            sourceKind = "group"
+            sourceID = id
+        }
+
+        let remoteKind: String
+        if animatedOnly {
+            remoteKind = "animated"
+        } else {
+            switch kindFilter {
+            case .all: remoteKind = "all"
+            case .videos: remoteKind = "video"
+            case .images: remoteKind = "image"
+            }
+        }
+
+        return TVWallpaperRemoteState(
+            layout: layoutStyle,
+            isPaused: userPaused,
+            isPureFullscreen: isPureFullscreen,
+            spotlightSound: spotlightSoundEnabled,
+            density: density,
+            tileSeconds: tileSeconds,
+            sourceKind: sourceKind,
+            sourceID: sourceID,
+            sourceLabel: source.displayName,
+            kindFilter: remoteKind,
+            poolCount: max(poolItems.count, snapshot.poolCount)
+        )
+    }
+
+    func applyRemoteAction(_ action: TVWallpaperRemoteAction, setPureFullscreen: (Bool) -> Void) {
+        switch action {
+        case .setLayout(let style):
+            setLayoutStyle(style)
+        case .setPaused(let paused):
+            setPaused(paused)
+        case .shuffle:
+            shuffleNow()
+        case .nextItem:
+            nextSlide()
+        case .setPureFullscreen(let active):
+            setPureFullscreen(active)
+            onStateChanged?()
+        case .setSpotlightSound(let enabled):
+            spotlightSoundEnabled = enabled
+        case .setDensity(let value):
+            setDensity(value)
+        case .setTileSeconds(let seconds):
+            setTileSeconds(seconds)
+        case .setKindFilter(let raw):
+            switch raw.lowercased() {
+            case "animated":
+                let changed = !animatedOnly || kindFilter != .images
+                animatedOnly = true
+                defaults.set(true, forKey: DefaultsKey.animatedOnly)
+                setSourceAndKind(source, kindFilter: .images)
+                if changed, let model = appModel {
+                    reloadPool(with: model, replaceExisting: true)
+                }
+            case "video", "videos":
+                setKindFilter(.videos)
+            case "image", "images":
+                setKindFilter(.images)
+            default:
+                setKindFilter(.all)
+            }
+        case .setSourceAll:
+            selectSource(.all)
+        case .setSourceSearch(let query):
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                selectSource(.all)
+            } else {
+                selectSource(.search(trimmed))
+            }
+        case .setSourceCollection(let id, let name):
+            selectSource(.collection(id: id, name: name))
+        case .setSourceGroup(let id, let name):
+            selectSource(.group(id: id, name: name))
+        }
     }
 
     func reportTileReady(_ id: UUID) {
@@ -574,6 +777,7 @@ final class TVWallpaperModel: LifecycleAware {
         if curr == .live, next.poolCount > 0 {
             let changed = lastReportedPoolCount != next.poolCount || lastReportedDensity != next.effectiveDensity
             if changed {
+                let poolChanged = lastReportedPoolCount != next.poolCount
                 lastReportedPoolCount = next.poolCount
                 lastReportedDensity = next.effectiveDensity
                 TVAnalytics.event("tv_wallpaper_state_loaded", values: [
@@ -582,6 +786,9 @@ final class TVWallpaperModel: LifecycleAware {
                     "tileCount": .int(next.tiles.count),
                     "hasSpotlight": .bool(next.spotlight != nil),
                 ])
+                if poolChanged {
+                    onStateChanged?()
+                }
             }
         }
     }
@@ -608,7 +815,7 @@ final class TVWallpaperModel: LifecycleAware {
 
     private func syncPausedState(foreground: Bool? = nil) {
         let fg = foreground ?? AppLifecycle.shared.snapshot.isForeground
-        let shouldPause = !isVisible || !fg || userPaused
+        let shouldPause = !isVisible || !fg || userPaused || layoutStyle != .scatter
         let eng = engine
         Task { await eng.setPaused(shouldPause) }
     }
@@ -616,6 +823,7 @@ final class TVWallpaperModel: LifecycleAware {
     // MARK: - Persistence Helpers
 
     private func setSourceAndKind(_ nextSource: TVGallerySource, kindFilter nextKind: TVGalleryMediaKind) {
+        let changed = source != nextSource || kindFilter != nextKind
         source = nextSource
         kindFilter = nextKind
         defaults.set(nextKind.rawValue, forKey: DefaultsKey.kindFilter)
@@ -636,6 +844,9 @@ final class TVWallpaperModel: LifecycleAware {
             defaults.set("group", forKey: DefaultsKey.sourceKind)
             defaults.set(id, forKey: DefaultsKey.sourceID)
             defaults.set(name, forKey: DefaultsKey.sourceName)
+        }
+        if changed {
+            onStateChanged?()
         }
     }
 

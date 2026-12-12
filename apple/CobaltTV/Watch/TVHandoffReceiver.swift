@@ -12,10 +12,14 @@ import UIKit
 
 @MainActor @Observable
 final class TVHandoffReceiver: LifecycleAware {
+    let deviceId: String
+    let deviceName: String
+
     private(set) var isAdvertising = false
     private(set) var lastBannerMessage: String?
 
     @ObservationIgnored var onHandoff: ((TVHandoffPayload) -> Void)?
+    @ObservationIgnored var onControl: ((TVRemoteControlCommand) -> TVPresenceStatus)?
 
     @ObservationIgnored private let advertiser: TVHandoffAdvertiser
     @ObservationIgnored private var started = false
@@ -24,25 +28,28 @@ final class TVHandoffReceiver: LifecycleAware {
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     @ObservationIgnored private var client: (any CobaltClient)?
     @ObservationIgnored private var isSignedIn = false
-    @ObservationIgnored private var lastMode: TVPresenceMode = .wallpaper
-    @ObservationIgnored private var lastChannels: [String] = []
+    @ObservationIgnored private var lastPresence: TVPresenceStatus
+    @ObservationIgnored private var lastBannerAt: ContinuousClock.Instant?
 
     private enum Keys {
         static let deviceId = "tv.handoff.deviceId"
     }
 
     init() {
-        let deviceId: String
+        let resolvedDeviceId: String
         if let saved = UserDefaults.standard.string(forKey: Keys.deviceId), !saved.isEmpty {
-            deviceId = saved
+            resolvedDeviceId = saved
         } else {
             let fresh = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
             UserDefaults.standard.set(fresh, forKey: Keys.deviceId)
-            deviceId = fresh
+            resolvedDeviceId = fresh
         }
         let rawName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceName = rawName.isEmpty ? "Apple TV" : rawName
-        self.advertiser = TVHandoffAdvertiser(deviceId: deviceId, deviceName: deviceName, initialMode: .wallpaper)
+        let resolvedName = rawName.isEmpty ? "Apple TV" : rawName
+        self.deviceId = resolvedDeviceId
+        self.deviceName = resolvedName
+        self.lastPresence = TVPresenceStatus(deviceId: resolvedDeviceId, deviceName: resolvedName, mode: .wallpaper)
+        self.advertiser = TVHandoffAdvertiser(deviceId: resolvedDeviceId, deviceName: resolvedName, initialMode: .wallpaper)
         AppLifecycle.shared.register(self, order: .work)
     }
 
@@ -90,10 +97,32 @@ final class TVHandoffReceiver: LifecycleAware {
         }
     }
 
+    /// Publishes a rich live playback status snapshot to Bonjour TXT and `GET /status`.
+    func updatePresence(_ status: TVPresenceStatus) {
+        var comparableLast = lastPresence
+        comparableLast.updatedAtMs = status.updatedAtMs
+        guard status != comparableLast else { return }
+        lastPresence = status
+        let adv = advertiser
+        Task {
+            await adv.updatePresence(status)
+        }
+    }
+
     func updatePresence(mode: TVPresenceMode, channels: [String]) {
-        guard mode != lastMode || channels != lastChannels else { return }
-        lastMode = mode
-        lastChannels = channels
+        guard mode != lastPresence.mode || channels != lastPresence.channels else { return }
+        var next = lastPresence
+        next.mode = mode
+        next.channels = Array(channels.prefix(TVHandoffConstants.maxChannels))
+        if mode != .watching {
+            next.isPaused = false
+            next.isMuted = false
+            next.audibleChannels = []
+            next.channelVolumes = [:]
+            next.soloChannel = nil
+            next.focusedChannel = nil
+        }
+        lastPresence = next
         let adv = advertiser
         Task {
             await adv.updatePresence(mode: mode, channels: channels)
@@ -131,11 +160,87 @@ final class TVHandoffReceiver: LifecycleAware {
 
     private func startAdvertising() {
         let adv = advertiser
-        let mode = lastMode
-        let channels = lastChannels
-        Task {
-            await adv.updatePresence(mode: mode, channels: channels)
+        let snapshot = lastPresence
+        let fallbackID = deviceId
+        let fallbackName = deviceName
+        Task { [weak self] in
+            await adv.setControlHandler { [weak self] command in
+                await MainActor.run {
+                    guard let self else {
+                        return TVPresenceStatus(deviceId: fallbackID, deviceName: fallbackName, mode: .wallpaper)
+                    }
+                    return self.handleRemoteControl(command)
+                }
+            }
+            await adv.updatePresence(snapshot)
             _ = try? await adv.start(advertiseBonjour: true)
+        }
+    }
+
+    private func handleRemoteControl(_ command: TVRemoteControlCommand) -> TVPresenceStatus {
+        let updated = onControl?(command) ?? lastPresence
+        lastPresence = updated
+        if let banner = remoteBannerText(for: command) {
+            showBanner(banner, durationSeconds: 2.2, throttle: true)
+        }
+        return updated
+    }
+
+    private func remoteBannerText(for command: TVRemoteControlCommand) -> String? {
+        let sender = command.senderName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty ?? "Remote"
+        switch command.action {
+        case .setPaused(true):
+            return "Paused from \(sender)"
+        case .setPaused(false):
+            return "Resumed from \(sender)"
+        case .setLayout:
+            return "Layout updated from \(sender)"
+        case .setAudioFollowFocus, .setAudioMixAll, .setMuted, .toggleChannelAudio, .soloChannel:
+            return "Audio mix updated from \(sender)"
+        case .setChannelVolume, .setChannelVolumes:
+            // Avoid spamming banners while the user drags a live volume slider.
+            return nil
+        case .focusChannel:
+            return "Spotlight updated from \(sender)"
+        case .setShowChat(let show):
+            return show ? "Chat shown from \(sender)" : "Chat hidden from \(sender)"
+        case .setChatFilter:
+            return "Chat filter updated from \(sender)"
+        case .addChannel:
+            return "Stream added from \(sender)"
+        case .removeChannel:
+            return "Stream removed from \(sender)"
+        case .jumpToLive:
+            return "Synced to live from \(sender)"
+        case .stopAll:
+            return "Playback stopped from \(sender)"
+        case .wallpaper(let action):
+            switch action {
+            case .setLayout(let style):
+                return "Wallpaper: \(style.title)"
+            case .setPaused(true):
+                return "Wallpaper paused from \(sender)"
+            case .setPaused(false):
+                return "Wallpaper resumed from \(sender)"
+            case .setSourceSearch(let q):
+                return "Wallpaper search: \(q)"
+            case .setSourceCollection(_, let name), .setSourceGroup(_, let name):
+                return "Wallpaper: \(name)"
+            case .setSourceAll:
+                return "Wallpaper: Whole Library"
+            case .shuffle, .nextItem, .setPureFullscreen, .setSpotlightSound, .setDensity, .setTileSeconds, .setKindFilter:
+                return nil
+            }
+        case .switchMode(let mode):
+            switch mode {
+            case .wallpaper: return "Switched to Wallpaper from \(sender)"
+            case .gallery: return "Opened Gallery from \(sender)"
+            case .sevenTv: return "Opened 7TV from \(sender)"
+            case .watchLobby, .watching: return "Opened Watch from \(sender)"
+            case .account: return nil
+            }
         }
     }
 
@@ -144,19 +249,28 @@ final class TVHandoffReceiver: LifecycleAware {
         let count = payload.channels.count
         let streamPhrase = count == 1 ? "stream" : "\(count) streams"
         if let sender = payload.senderName, !sender.isEmpty {
-            showBanner("Playing \(streamPhrase) from \(sender)")
+            showBanner("Playing \(streamPhrase) from \(sender)", durationSeconds: 4.5, throttle: false)
         } else {
-            showBanner("Playing \(streamPhrase) on Apple TV")
+            showBanner("Playing \(streamPhrase) on Apple TV", durationSeconds: 4.5, throttle: false)
         }
     }
 
-    private func showBanner(_ message: String) {
+    private func showBanner(_ message: String, durationSeconds: Double = 4.5, throttle: Bool = false) {
+        let now = ContinuousClock.now
+        if throttle, let last = lastBannerAt, (now - last) < .milliseconds(900), lastBannerMessage == message {
+            return
+        }
+        lastBannerAt = now
         bannerTask?.cancel()
         lastBannerMessage = message
         bannerTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4.5))
+            try? await Task.sleep(for: .seconds(durationSeconds))
             guard let self, !Task.isCancelled else { return }
             self.lastBannerMessage = nil
         }
     }
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }

@@ -12,7 +12,9 @@ export const TV_HANDOFF_MAX_CHANNELS = 4;
 const STORAGE_KEY = "tv:handoff:pending";
 const CHANNEL_REGEX = /^[a-z0-9_:@./-]{1,120}$/i;
 
-export type TVHandoffLayoutMode = "spotlight" | "grid";
+export type TVHandoffLayoutMode = "spotlight" | "grid" | "split7030" | "stacked" | "theaterStrip";
+
+const VALID_LAYOUT_MODES = new Set<TVHandoffLayoutMode>(["spotlight", "grid", "split7030", "stacked", "theaterStrip"]);
 
 export type PendingTVHandoff = {
     version: number;
@@ -23,6 +25,7 @@ export type PendingTVHandoff = {
     chatFilterChannel: string | null;
     showChat: boolean;
     audioMixAll: boolean;
+    channelVolumes?: Record<string, number>;
     senderName: string | null;
     sentAtMs: number;
     expiresAtMs: number;
@@ -69,13 +72,28 @@ export function parsePendingTVHandoff(body: unknown, now: number): PendingTVHand
     const rawFocused = sanitizeChannel(obj.focusedChannel);
     const focusedChannel = rawFocused && seen.has(rawFocused) ? rawFocused : channels[0];
 
-    const layoutMode: TVHandoffLayoutMode = obj.layoutMode === "grid" ? "grid" : "spotlight";
+    const rawLayout = typeof obj.layoutMode === "string" ? (obj.layoutMode as TVHandoffLayoutMode) : "spotlight";
+    const layoutMode: TVHandoffLayoutMode = VALID_LAYOUT_MODES.has(rawLayout) ? rawLayout : "spotlight";
 
     const rawFilter = sanitizeChannel(obj.chatFilterChannel);
     const chatFilterChannel = rawFilter && seen.has(rawFilter) ? rawFilter : null;
 
     const showChat = typeof obj.showChat === "boolean" ? obj.showChat : true;
     const audioMixAll = typeof obj.audioMixAll === "boolean" ? obj.audioMixAll : false;
+
+    let channelVolumes: Record<string, number> | undefined;
+    if (obj.channelVolumes && typeof obj.channelVolumes === "object" && !Array.isArray(obj.channelVolumes)) {
+        const cleanedVols: Record<string, number> = {};
+        for (const [k, v] of Object.entries(obj.channelVolumes as Record<string, unknown>)) {
+            const ch = sanitizeChannel(k);
+            if (!ch || !seen.has(ch) || typeof v !== "number" || !Number.isFinite(v)) continue;
+            cleanedVols[ch] = Math.max(0, Math.min(1, v));
+        }
+        if (Object.keys(cleanedVols).length > 0) {
+            channelVolumes = cleanedVols;
+        }
+    }
+
     const senderName = sanitizeOptionalString(obj.senderName, 64);
 
     const rawId = sanitizeOptionalString(obj.id, 64);
@@ -87,7 +105,7 @@ export function parsePendingTVHandoff(body: unknown, now: number): PendingTVHand
     const expiresAtMs = now + TV_HANDOFF_TTL_MS;
 
     return {
-        version: 1,
+        version: 2,
         id,
         channels,
         focusedChannel,
@@ -95,6 +113,7 @@ export function parsePendingTVHandoff(body: unknown, now: number): PendingTVHand
         chatFilterChannel,
         showChat,
         audioMixAll,
+        ...(channelVolumes ? { channelVolumes } : {}),
         senderName,
         sentAtMs,
         expiresAtMs,
@@ -141,10 +160,17 @@ export async function handleTVHandoffRoute(
             return Response.json({ status: "success", handoff: null });
         }
         const consume = url.searchParams.get("consume") === "1" || url.searchParams.get("consume") === "true";
+        const etag = `"${stored.id}"`;
+        if (!consume) {
+            const inm = request.headers.get("if-none-match")?.trim();
+            if (inm === etag || inm === `W/${etag}`) {
+                return new Response(null, { status: 304, headers: { etag } });
+            }
+        }
         if (consume) {
             await storage.delete(STORAGE_KEY);
         }
-        return Response.json({ status: "success", handoff: stored });
+        return Response.json({ status: "success", handoff: stored }, { headers: { etag } });
     }
 
     if (request.method === "DELETE") {

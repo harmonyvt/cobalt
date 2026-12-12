@@ -45,6 +45,7 @@ public actor TVHandoffAdvertiser {
     private var handoffContinuations: [UUID: AsyncStream<TVHandoffPayload>.Continuation] = [:]
     private var statusContinuations: [UUID: AsyncStream<TVHandoffAdvertiserStatus>.Continuation] = [:]
     private var lastPublishedStatus: TVHandoffAdvertiserStatus?
+    private var controlHandler: (@Sendable (TVRemoteControlCommand) async -> TVPresenceStatus)?
 
     public init(
         deviceId: String,
@@ -208,6 +209,73 @@ public actor TVHandoffAdvertiser {
         publishStatus()
     }
 
+    /// Registers an async handler invoked on `POST /control` remote-control commands.
+    /// The handler applies the command on Apple TV and returns the authoritative updated `TVPresenceStatus`.
+    public func setControlHandler(_ handler: (@Sendable (TVRemoteControlCommand) async -> TVPresenceStatus)?) {
+        controlHandler = handler
+    }
+
+    /// Updates advertised Bonjour TXT record & `/status` payload from a full live playback snapshot.
+    public func updatePresence(_ nextStatus: TVPresenceStatus) {
+        MainThreadGuard.assertOffMain()
+        let cleanedChannels = Array(
+            nextStatus.channels
+                .map { StreamAddress.canonicalKey(for: $0) }
+                .filter { !$0.isEmpty }
+                .prefix(TVHandoffConstants.maxChannels)
+        )
+        let cleanedAudible = Array(
+            nextStatus.audibleChannels
+                .map { StreamAddress.canonicalKey(for: $0) }
+                .filter { !$0.isEmpty }
+                .prefix(TVHandoffConstants.maxChannels)
+        )
+        let cleanedVolumes: [String: Float] = Dictionary(
+            uniqueKeysWithValues: nextStatus.channelVolumes.compactMap { rawKey, rawVol in
+                let key = StreamAddress.canonicalKey(for: rawKey)
+                guard !key.isEmpty, rawVol.isFinite else { return nil }
+                return (key, max(0, min(1, rawVol)))
+            }
+        )
+        let trimmedName = nextStatus.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextName = trimmedName.isEmpty ? presence.deviceName : trimmedName
+        let trimmedID = nextStatus.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextID = trimmedID.isEmpty ? presence.deviceId : trimmedID
+
+        let normalized = TVPresenceStatus(
+            version: max(1, nextStatus.version),
+            deviceId: nextID,
+            deviceName: nextName,
+            mode: nextStatus.mode,
+            channels: cleanedChannels,
+            updatedAt: now(),
+            focusedChannel: nextStatus.focusedChannel.map { StreamAddress.canonicalKey(for: $0) }.flatMap { $0.isEmpty ? nil : $0 },
+            layoutMode: nextStatus.layoutMode,
+            audioMode: nextStatus.audioMode,
+            audibleChannels: cleanedAudible,
+            soloChannel: nextStatus.soloChannel.map { StreamAddress.canonicalKey(for: $0) }.flatMap { $0.isEmpty ? nil : $0 },
+            channelVolumes: cleanedVolumes,
+            isMuted: nextStatus.isMuted,
+            isPaused: nextStatus.isPaused,
+            showChat: nextStatus.showChat,
+            chatFilter: nextStatus.chatFilter,
+            wallpaper: nextStatus.wallpaper,
+            revision: max(0, nextStatus.revision)
+        )
+
+        var previousComparable = presence
+        previousComparable.updatedAtMs = normalized.updatedAtMs
+        guard normalized != previousComparable else { return }
+
+        let oldTXT = TVHandoffTXTRecord.encode(presence)
+        let newTXT = TVHandoffTXTRecord.encode(normalized)
+        presence = normalized
+        if let listener, advertiseBonjourEnabled, oldTXT != newTXT {
+            listener.service = makeBonjourService(for: presence)
+        }
+        publishStatus()
+    }
+
     /// Updates advertised Bonjour TXT record & `/status` payload whenever Apple TV switches mode or active streams.
     public func updatePresence(mode: TVPresenceMode, channels: [String], deviceName: String? = nil) {
         MainThreadGuard.assertOffMain()
@@ -222,14 +290,27 @@ public actor TVHandoffAdvertiser {
         let changed = presence.mode != mode || presence.channels != cleanedChannels || presence.deviceName != nextName
         guard changed else { return }
 
-        presence = TVPresenceStatus(
+        let next = TVPresenceStatus(
             version: TVHandoffConstants.protocolVersion,
             deviceId: presence.deviceId,
             deviceName: nextName,
             mode: mode,
             channels: cleanedChannels,
-            updatedAt: now()
+            updatedAt: now(),
+            focusedChannel: mode == .watching ? (presence.focusedChannel ?? cleanedChannels.first) : nil,
+            layoutMode: presence.layoutMode,
+            audioMode: mode == .watching ? presence.audioMode : .followFocus,
+            audibleChannels: mode == .watching ? presence.audibleChannels : [],
+            soloChannel: mode == .watching ? presence.soloChannel : nil,
+            channelVolumes: mode == .watching ? presence.channelVolumes : [:],
+            isMuted: mode == .watching ? presence.isMuted : false,
+            isPaused: mode == .watching ? presence.isPaused : false,
+            showChat: presence.showChat,
+            chatFilter: mode == .watching ? presence.chatFilter : .all,
+            wallpaper: presence.wallpaper,
+            revision: presence.revision
         )
+        presence = next
         if let listener, advertiseBonjourEnabled {
             listener.service = makeBonjourService(for: presence)
         }
@@ -266,14 +347,19 @@ public actor TVHandoffAdvertiser {
         conn.start()
     }
 
-    private func handle(request: TVHandoffHTTP.Request) -> Data {
+    private func handle(request: TVHandoffHTTP.Request) async -> Data {
         MainThreadGuard.assertOffMain()
         switch (request.method, request.path) {
         case ("GET", "/status"), ("GET", "/health"):
+            let etag = TVHandoffHTTP.etag(forRevision: presence.revision)
+            if let incoming = request.headers["if-none-match"]?.trimmingCharacters(in: .whitespaces),
+               incoming == etag || incoming == "W/\(etag)" {
+                return TVHandoffHTTP.notModifiedResponse(etag: etag)
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let body = (try? encoder.encode(presence)) ?? Data("{}".utf8)
-            return TVHandoffHTTP.jsonResponse(statusCode: 200, body: body)
+            return TVHandoffHTTP.jsonResponse(statusCode: 200, headers: ["ETag": etag], body: body)
 
         case ("POST", "/handoff"):
             let payload: TVHandoffPayload
@@ -302,7 +388,32 @@ public actor TVHandoffAdvertiser {
             let body = (try? encoder.encode(ack)) ?? Data("{\"ok\":true}".utf8)
             return TVHandoffHTTP.jsonResponse(statusCode: 200, body: body)
 
-        case (_, "/status"), (_, "/health"), (_, "/handoff"):
+        case ("POST", "/control"):
+            let command: TVRemoteControlCommand
+            do {
+                command = try TVRemoteControlCommand.decodeJSON(request.body)
+            } catch {
+                return TVHandoffHTTP.errorResponse(statusCode: 400, message: error.localizedDescription)
+            }
+
+            guard let handler = controlHandler else {
+                return TVHandoffHTTP.errorResponse(statusCode: 503, message: "remote control unavailable")
+            }
+
+            let updatedStatus = await handler(command)
+            updatePresence(updatedStatus)
+
+            let ack = TVRemoteControlAck(ok: true, status: presence)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let body = (try? encoder.encode(ack)) ?? Data("{\"ok\":true}".utf8)
+            return TVHandoffHTTP.jsonResponse(
+                statusCode: 200,
+                headers: ["ETag": TVHandoffHTTP.etag(forRevision: presence.revision)],
+                body: body
+            )
+
+        case (_, "/status"), (_, "/health"), (_, "/handoff"), (_, "/control"):
             return TVHandoffHTTP.errorResponse(statusCode: 405, message: "method not allowed")
 
         default:

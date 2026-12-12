@@ -98,6 +98,41 @@ public actor TVHandoffBrowser {
         return try await Self.send(normalized, to: endpoint, queue: queue, timeoutSeconds: Self.sendTimeoutSeconds)
     }
 
+    /// Fetches the rich live playback status snapshot (`GET /status`) from a discovered Apple TV peer over LAN TCP.
+    public func fetchStatus(forPeerID peerID: String) async throws -> TVPresenceStatus {
+        MainThreadGuard.assertOffMain()
+        guard let endpoint = endpointsByID[peerID] else {
+            throw TVHandoffError.peerNotFound(peerID)
+        }
+        return try await Self.fetchStatus(from: endpoint, queue: queue, timeoutSeconds: Self.sendTimeoutSeconds)
+    }
+
+    /// Conditional `GET /status` with `If-None-Match: "rev-<revision>"`; returns `nil` on `304 Not Modified` (0-byte body).
+    public func fetchStatusIfChanged(
+        forPeerID peerID: String,
+        ifNoneMatchRevision knownRevision: Int?
+    ) async throws -> TVPresenceStatus? {
+        MainThreadGuard.assertOffMain()
+        guard let endpoint = endpointsByID[peerID] else {
+            throw TVHandoffError.peerNotFound(peerID)
+        }
+        return try await Self.fetchStatusIfChanged(
+            from: endpoint,
+            ifNoneMatchRevision: knownRevision,
+            queue: queue,
+            timeoutSeconds: Self.sendTimeoutSeconds
+        )
+    }
+
+    /// Sends a live remote control command (`POST /control`) to a discovered Apple TV peer and returns the updated status.
+    public func sendControl(_ command: TVRemoteControlCommand, toPeerID peerID: String) async throws -> TVRemoteControlAck {
+        MainThreadGuard.assertOffMain()
+        guard let endpoint = endpointsByID[peerID] else {
+            throw TVHandoffError.peerNotFound(peerID)
+        }
+        return try await Self.sendControl(command, to: endpoint, queue: queue, timeoutSeconds: Self.sendTimeoutSeconds)
+    }
+
     /// Low-level direct endpoint send (also used by localhost integration tests).
     public static func send(
         _ payload: TVHandoffPayload,
@@ -112,6 +147,17 @@ public actor TVHandoffBrowser {
         return try await send(normalized, to: endpoint, queue: q, timeoutSeconds: timeoutSeconds)
     }
 
+    /// Low-level `POST /control` command to a direct endpoint (also used by localhost integration tests).
+    public static func sendControl(
+        _ command: TVRemoteControlCommand,
+        to endpoint: NWEndpoint,
+        timeoutSeconds: TimeInterval = 5
+    ) async throws -> TVRemoteControlAck {
+        MainThreadGuard.assertOffMain()
+        let q = DispatchQueue(label: "com.capybaraharmony.cobalt.tv.handoff.control", qos: .userInitiated)
+        return try await sendControl(command, to: endpoint, queue: q, timeoutSeconds: timeoutSeconds)
+    }
+
     /// Low-level `GET /status` probe to a direct endpoint (used by tests & diagnostics).
     public static func fetchStatus(
         from endpoint: NWEndpoint,
@@ -119,17 +165,92 @@ public actor TVHandoffBrowser {
     ) async throws -> TVPresenceStatus {
         MainThreadGuard.assertOffMain()
         let q = DispatchQueue(label: "com.capybaraharmony.cobalt.tv.handoff.probe", qos: .userInitiated)
-        let reqData = TVHandoffHTTP.encodeRequest(TVHandoffHTTP.Request(method: "GET", path: "/status"))
+        return try await fetchStatus(from: endpoint, queue: q, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Low-level conditional `GET /status` probe returning `nil` on `304 Not Modified`.
+    public static func fetchStatusIfChanged(
+        from endpoint: NWEndpoint,
+        ifNoneMatchRevision knownRevision: Int?,
+        timeoutSeconds: TimeInterval = 5
+    ) async throws -> TVPresenceStatus? {
+        MainThreadGuard.assertOffMain()
+        let q = DispatchQueue(label: "com.capybaraharmony.cobalt.tv.handoff.probe", qos: .userInitiated)
+        return try await fetchStatusIfChanged(
+            from: endpoint,
+            ifNoneMatchRevision: knownRevision,
+            queue: q,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    private static func fetchStatus(
+        from endpoint: NWEndpoint,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async throws -> TVPresenceStatus {
+        guard let status = try await fetchStatusIfChanged(
+            from: endpoint,
+            ifNoneMatchRevision: nil,
+            queue: queue,
+            timeoutSeconds: timeoutSeconds
+        ) else {
+            throw TVHandoffError.badResponse(304, "unexpected not modified")
+        }
+        return status
+    }
+
+    private static func fetchStatusIfChanged(
+        from endpoint: NWEndpoint,
+        ifNoneMatchRevision knownRevision: Int?,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async throws -> TVPresenceStatus? {
+        var headers: [String: String] = [:]
+        if let knownRevision {
+            headers["If-None-Match"] = TVHandoffHTTP.etag(forRevision: knownRevision)
+        }
+        let reqData = TVHandoffHTTP.encodeRequest(TVHandoffHTTP.Request(method: "GET", path: "/status", headers: headers))
         let response = try await performHTTPExchange(
             requestBytes: reqData,
             endpoint: endpoint,
-            queue: q,
+            queue: queue,
+            timeoutSeconds: timeoutSeconds
+        )
+        if response.statusCode == 304 {
+            return nil
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw TVHandoffError.badResponse(response.statusCode, String(data: response.body, encoding: .utf8))
+        }
+        return try JSONDecoder().decode(TVPresenceStatus.self, from: response.body)
+    }
+
+    private static func sendControl(
+        _ command: TVRemoteControlCommand,
+        to endpoint: NWEndpoint,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async throws -> TVRemoteControlAck {
+        let body = try command.encodeJSON()
+        let reqData = TVHandoffHTTP.encodeRequest(
+            TVHandoffHTTP.Request(
+                method: "POST",
+                path: "/control",
+                headers: ["Content-Type": "application/json"],
+                body: body
+            )
+        )
+        let response = try await performHTTPExchange(
+            requestBytes: reqData,
+            endpoint: endpoint,
+            queue: queue,
             timeoutSeconds: timeoutSeconds
         )
         guard (200..<300).contains(response.statusCode) else {
             throw TVHandoffError.badResponse(response.statusCode, String(data: response.body, encoding: .utf8))
         }
-        return try JSONDecoder().decode(TVPresenceStatus.self, from: response.body)
+        return try JSONDecoder().decode(TVRemoteControlAck.self, from: response.body)
     }
 
     private static func send(

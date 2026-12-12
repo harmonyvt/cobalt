@@ -8,7 +8,7 @@ public enum TVHandoffConstants {
     /// Bonjour service type advertised by Capystore on Apple TV (`CobaltTV`) and browsed by iPhone/Mac (`Cobalt`).
     public static let bonjourServiceType = "_capystore-tv._tcp"
     public static let bonjourDomain = "local."
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
     public static let maxChannels = 4
     /// Default pending handoff TTL (10 minutes) for both LAN deduplication and server-queued fallback.
     public static let defaultTTLSeconds: TimeInterval = 600
@@ -16,12 +16,65 @@ public enum TVHandoffConstants {
 
 /// Multi-stream stage layout mode synced between iPhone/Mac and Apple TV.
 public enum TVHandoffLayoutMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case spotlight
-    case grid
+    /// 2 streams: Focus + 16:9 corner inset PiP. 3–4 streams: Hero ~73% + Side Dock.
+    case spotlight = "spotlight"
+    /// 2 streams: 50/50 Side-by-Side. 3 streams: 1+2 Mosaic. 4 streams: 2×2 Quad Grid.
+    case grid = "grid"
+    /// 2 streams: 70/30 Side-by-Side (zero overlap). 3–4 streams: 68% hero left + 32% stacked right.
+    case split7030 = "split7030"
+    /// 2 streams: 50/50 Stacked Top/Bottom. 3–4 streams: 60% Top Hero + 40% Bottom Horizontal Row.
+    case stacked = "stacked"
+    /// 2–4 streams: 74% Cinema Top Hero + 26% Bottom Companion Strip.
+    case theaterStrip = "theaterStrip"
+
+    /// Human-readable layout preset name tailored to the active stream count.
+    public func label(forStreamCount count: Int) -> String {
+        switch self {
+        case .spotlight:
+            return count == 2 ? "Focus + Inset" : "Spotlight + Dock"
+        case .grid:
+            switch count {
+            case 2: return "50 / 50 Split"
+            case 3: return "1 + 2 Mosaic"
+            default: return "2 × 2 Quad"
+            }
+        case .split7030:
+            return count == 2 ? "70 / 30 Split" : "68 / 32 Split"
+        case .stacked:
+            return count == 2 ? "Top / Bottom" : "Hero + Row"
+        case .theaterStrip:
+            return "Cinema + Strip"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .spotlight: return "rectangle.inset.bottomright.filled"
+        case .grid: return "square.grid.2x2.fill"
+        case .split7030: return "rectangle.split.2x1.fill"
+        case .stacked: return "rectangle.split.1x2.fill"
+        case .theaterStrip: return "rectangle.topthird.inset.filled"
+        }
+    }
+
+    public var next: TVHandoffLayoutMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .spotlight }
+        return all[(idx + 1) % all.count]
+    }
 }
 
-/// Merged chat filter state synced with a handoff payload.
-public enum TVHandoffChatFilter: Sendable, Equatable, Hashable {
+/// Multi-stream audio routing mode synced between Apple TV and iPhone/Mac remote control.
+public enum TVRemoteAudioMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case followFocus
+    case mixAll
+    case solo
+    case custom
+    case muted
+}
+
+/// Merged chat filter state synced with a handoff payload and live remote presence.
+public enum TVHandoffChatFilter: Codable, Sendable, Equatable, Hashable {
     case all
     case channel(String)
 
@@ -70,6 +123,7 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
     public var chatFilterChannel: String?
     public var showChat: Bool
     public var audioMixAll: Bool
+    public var channelVolumes: [String: Float]
     public var senderName: String?
     public var sentAtMs: Int64
 
@@ -82,6 +136,7 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
         chatFilter: TVHandoffChatFilter = .all,
         showChat: Bool = true,
         audioMixAll: Bool = false,
+        channelVolumes: [String: Float] = [:],
         senderName: String? = nil,
         sentAt: Date = Date()
     ) {
@@ -93,8 +148,38 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
         self.chatFilterChannel = chatFilter.channelKey
         self.showChat = showChat
         self.audioMixAll = audioMixAll
+        self.channelVolumes = channelVolumes
         self.senderName = senderName
         self.sentAtMs = Int64((sentAt.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case id
+        case channels
+        case focusedChannel
+        case layoutMode
+        case chatFilterChannel
+        case showChat
+        case audioMixAll
+        case channelVolumes
+        case senderName
+        case sentAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? TVHandoffConstants.protocolVersion
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        channels = try c.decodeIfPresent([String].self, forKey: .channels) ?? []
+        focusedChannel = try c.decodeIfPresent(String.self, forKey: .focusedChannel)
+        layoutMode = try c.decodeIfPresent(TVHandoffLayoutMode.self, forKey: .layoutMode) ?? .spotlight
+        chatFilterChannel = try c.decodeIfPresent(String.self, forKey: .chatFilterChannel)
+        showChat = try c.decodeIfPresent(Bool.self, forKey: .showChat) ?? true
+        audioMixAll = try c.decodeIfPresent(Bool.self, forKey: .audioMixAll) ?? false
+        channelVolumes = try c.decodeIfPresent([String: Float].self, forKey: .channelVolumes) ?? [:]
+        senderName = try c.decodeIfPresent(String.self, forKey: .senderName)
+        sentAtMs = try c.decodeIfPresent(Int64.self, forKey: .sentAtMs) ?? Int64((Date().timeIntervalSince1970 * 1000).rounded())
     }
 
     public var chatFilter: TVHandoffChatFilter {
@@ -106,7 +191,7 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
     }
 
     /// Returns a validated, normalized copy (canonical channel keys, deduplicated preserving order, capped at 4,
-    /// focusedChannel and chatFilterChannel constrained to active channels), or `nil` if no valid channels exist.
+    /// focusedChannel, chatFilterChannel, and channelVolumes constrained to active channels), or `nil` if no valid channels exist.
     public func normalized() -> TVHandoffPayload? {
         var cleaned: [String] = []
         var seen = Set<String>()
@@ -134,6 +219,13 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
             cleanedChatFilter = nil
         }
 
+        var cleanedVolumes: [String: Float] = [:]
+        for (rawKey, rawVol) in channelVolumes {
+            let key = StreamAddress.canonicalKey(for: rawKey)
+            guard seen.contains(key), rawVol.isFinite else { continue }
+            cleanedVolumes[key] = max(0, min(1, rawVol))
+        }
+
         let trimmedSender = senderName?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .prefix(64)
@@ -150,6 +242,7 @@ public struct TVHandoffPayload: Codable, Sendable, Equatable, Hashable {
             chatFilter: TVHandoffChatFilter(channelKey: cleanedChatFilter),
             showChat: showChat,
             audioMixAll: audioMixAll,
+            channelVolumes: cleanedVolumes,
             senderName: cleanedSender,
             sentAt: sentAt
         )
@@ -201,6 +294,7 @@ public struct TVHandoffAck: Codable, Sendable, Equatable, Hashable {
 public enum TVPresenceMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case wallpaper
     case gallery
+    case sevenTv
     case watchLobby = "lobby"
     case watching
     case account
@@ -214,6 +308,18 @@ public struct TVPresenceStatus: Codable, Sendable, Equatable, Hashable {
     public var mode: TVPresenceMode
     public var channels: [String]
     public var updatedAtMs: Int64
+    public var focusedChannel: String?
+    public var layoutMode: TVHandoffLayoutMode
+    public var audioMode: TVRemoteAudioMode
+    public var audibleChannels: [String]
+    public var soloChannel: String?
+    public var channelVolumes: [String: Float]
+    public var isMuted: Bool
+    public var isPaused: Bool
+    public var showChat: Bool
+    public var chatFilter: TVHandoffChatFilter
+    public var wallpaper: TVWallpaperRemoteState?
+    public var revision: Int
 
     public init(
         version: Int = TVHandoffConstants.protocolVersion,
@@ -221,7 +327,19 @@ public struct TVPresenceStatus: Codable, Sendable, Equatable, Hashable {
         deviceName: String,
         mode: TVPresenceMode,
         channels: [String] = [],
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        focusedChannel: String? = nil,
+        layoutMode: TVHandoffLayoutMode = .spotlight,
+        audioMode: TVRemoteAudioMode = .followFocus,
+        audibleChannels: [String] = [],
+        soloChannel: String? = nil,
+        channelVolumes: [String: Float] = [:],
+        isMuted: Bool = false,
+        isPaused: Bool = false,
+        showChat: Bool = true,
+        chatFilter: TVHandoffChatFilter = .all,
+        wallpaper: TVWallpaperRemoteState? = nil,
+        revision: Int = 0
     ) {
         self.version = version
         self.deviceId = deviceId
@@ -229,15 +347,75 @@ public struct TVPresenceStatus: Codable, Sendable, Equatable, Hashable {
         self.mode = mode
         self.channels = Array(channels.prefix(TVHandoffConstants.maxChannels))
         self.updatedAtMs = Int64((updatedAt.timeIntervalSince1970 * 1000).rounded())
+        self.focusedChannel = focusedChannel
+        self.layoutMode = layoutMode
+        self.audioMode = audioMode
+        self.audibleChannels = Array(audibleChannels.prefix(TVHandoffConstants.maxChannels))
+        self.soloChannel = soloChannel
+        self.channelVolumes = channelVolumes
+        self.isMuted = isMuted
+        self.isPaused = isPaused
+        self.showChat = showChat
+        self.chatFilter = chatFilter
+        self.wallpaper = wallpaper
+        self.revision = revision
     }
 
-    /// Human-readable mode summary, e.g. `"Wallpaper"`, `"Watch lobby"`, `"Watching xQc"`, `"Watching xQc + 1"`.
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case deviceId
+        case deviceName
+        case mode
+        case channels
+        case updatedAtMs
+        case focusedChannel
+        case layoutMode
+        case audioMode
+        case audibleChannels
+        case soloChannel
+        case channelVolumes
+        case isMuted
+        case isPaused
+        case showChat
+        case chatFilter
+        case wallpaper
+        case revision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? TVHandoffConstants.protocolVersion
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decode(String.self, forKey: .deviceName)
+        mode = try c.decodeIfPresent(TVPresenceMode.self, forKey: .mode) ?? .wallpaper
+        channels = Array((try c.decodeIfPresent([String].self, forKey: .channels) ?? []).prefix(TVHandoffConstants.maxChannels))
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        focusedChannel = try c.decodeIfPresent(String.self, forKey: .focusedChannel)
+        layoutMode = try c.decodeIfPresent(TVHandoffLayoutMode.self, forKey: .layoutMode) ?? .spotlight
+        audioMode = try c.decodeIfPresent(TVRemoteAudioMode.self, forKey: .audioMode) ?? .followFocus
+        audibleChannels = Array((try c.decodeIfPresent([String].self, forKey: .audibleChannels) ?? []).prefix(TVHandoffConstants.maxChannels))
+        soloChannel = try c.decodeIfPresent(String.self, forKey: .soloChannel)
+        channelVolumes = try c.decodeIfPresent([String: Float].self, forKey: .channelVolumes) ?? [:]
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        isPaused = try c.decodeIfPresent(Bool.self, forKey: .isPaused) ?? false
+        showChat = try c.decodeIfPresent(Bool.self, forKey: .showChat) ?? true
+        chatFilter = try c.decodeIfPresent(TVHandoffChatFilter.self, forKey: .chatFilter) ?? .all
+        wallpaper = try c.decodeIfPresent(TVWallpaperRemoteState.self, forKey: .wallpaper)
+        revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 0
+    }
+
+    /// Human-readable mode summary, e.g. `"Wallpaper · Ken Burns"`, `"7TV"`, `"Watch lobby"`, `"Watching xQc + 1"`.
     public func modeSummary(displayName: (String) -> String = { StreamAddress.displayLabel(for: $0) }) -> String {
         switch mode {
         case .wallpaper:
+            if let wp = wallpaper {
+                return wp.isPaused ? "Wallpaper · Paused" : "Wallpaper · \(wp.layout.title)"
+            }
             return "Wallpaper"
         case .gallery:
             return "Gallery"
+        case .sevenTv:
+            return "7TV"
         case .watchLobby:
             return "Watch lobby"
         case .account:
@@ -245,10 +423,11 @@ public struct TVPresenceStatus: Codable, Sendable, Equatable, Hashable {
         case .watching:
             guard let first = channels.first else { return "Watch" }
             let lead = displayName(first)
+            let prefix = isPaused ? "Paused ·" : "Watching"
             if channels.count <= 1 {
-                return "Watching \(lead)"
+                return "\(prefix) \(lead)"
             }
-            return "Watching \(lead) + \(channels.count - 1)"
+            return "\(prefix) \(lead) + \(channels.count - 1)"
         }
     }
 }
@@ -261,6 +440,8 @@ public struct TVHandoffPeer: Identifiable, Sendable, Equatable, Hashable {
     public var mode: TVPresenceMode
     public var activeChannels: [String]
     public var version: Int
+    public var revision: Int
+    public var isPaused: Bool
 
     public init(
         id: String,
@@ -268,7 +449,9 @@ public struct TVHandoffPeer: Identifiable, Sendable, Equatable, Hashable {
         deviceName: String,
         mode: TVPresenceMode = .wallpaper,
         activeChannels: [String] = [],
-        version: Int = TVHandoffConstants.protocolVersion
+        version: Int = TVHandoffConstants.protocolVersion,
+        revision: Int = 0,
+        isPaused: Bool = false
     ) {
         self.id = id
         self.serviceName = serviceName
@@ -276,6 +459,8 @@ public struct TVHandoffPeer: Identifiable, Sendable, Equatable, Hashable {
         self.mode = mode
         self.activeChannels = Array(activeChannels.prefix(TVHandoffConstants.maxChannels))
         self.version = version
+        self.revision = revision
+        self.isPaused = isPaused
     }
 
     public func presenceLine(displayName: (String) -> String = { StreamAddress.displayLabel(for: $0) }) -> String {
@@ -284,7 +469,9 @@ public struct TVHandoffPeer: Identifiable, Sendable, Equatable, Hashable {
             deviceId: id,
             deviceName: deviceName,
             mode: mode,
-            channels: activeChannels
+            channels: activeChannels,
+            isPaused: isPaused,
+            revision: revision
         )
         return "\(deviceName) · \(status.modeSummary(displayName: displayName))"
     }
@@ -295,22 +482,95 @@ public struct TVHandoffPeer: Identifiable, Sendable, Equatable, Hashable {
             deviceId: id,
             deviceName: deviceName,
             mode: mode,
-            channels: activeChannels
+            channels: activeChannels,
+            isPaused: isPaused,
+            revision: revision
         ).modeSummary(displayName: displayName)
+    }
+}
+
+// MARK: - Bidirectional Remote Control Commands
+
+/// Action dispatched from iPhone/Mac to Apple TV over `POST /control`.
+public enum TVRemoteControlAction: Codable, Sendable, Equatable, Hashable {
+    case setPaused(Bool)
+    case setLayout(TVHandoffLayoutMode)
+    case focusChannel(String)
+    case setAudioFollowFocus
+    case setAudioMixAll
+    case setMuted(Bool)
+    case toggleChannelAudio(String)
+    case soloChannel(String)
+    case setChannelVolume(channel: String, volume: Float)
+    case setChannelVolumes([String: Float])
+    case setShowChat(Bool)
+    case setChatFilter(TVHandoffChatFilter)
+    case addChannel(String)
+    case removeChannel(String)
+    case jumpToLive
+    case stopAll
+    case wallpaper(TVWallpaperRemoteAction)
+    case switchMode(TVPresenceMode)
+}
+
+/// Envelope sent from iPhone/Mac to Apple TV (`POST /control`).
+public struct TVRemoteControlCommand: Codable, Sendable, Equatable, Hashable {
+    public var id: String
+    public var version: Int
+    public var action: TVRemoteControlAction
+    public var senderName: String?
+    public var sentAtMs: Int64
+
+    public init(
+        id: String = UUID().uuidString,
+        version: Int = TVHandoffConstants.protocolVersion,
+        action: TVRemoteControlAction,
+        senderName: String? = nil,
+        sentAt: Date = Date()
+    ) {
+        self.id = id
+        self.version = version
+        self.action = action
+        self.senderName = senderName
+        self.sentAtMs = Int64((sentAt.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    public func encodeJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    public static func decodeJSON(_ data: Data) throws -> TVRemoteControlCommand {
+        try JSONDecoder().decode(TVRemoteControlCommand.self, from: data)
+    }
+}
+
+/// Authoritative acknowledgment returned by Apple TV after applying a remote control command.
+public struct TVRemoteControlAck: Codable, Sendable, Equatable, Hashable {
+    public var ok: Bool
+    public var status: TVPresenceStatus
+
+    public init(ok: Bool = true, status: TVPresenceStatus) {
+        self.ok = ok
+        self.status = status
     }
 }
 
 // MARK: - Bonjour TXT Record Codec (Zero Secrets)
 
 /// Encodes and decodes Bonjour TXT record dictionaries for `_capystore-tv._tcp`.
-/// Security invariant: publishes only protocol version, device id/name, current mode, and active channel names;
-/// NEVER any auth tokens or secrets.
+/// Security invariant: publishes only protocol version, device id/name, current mode, active channel names,
+/// revision counter, and pause flag; NEVER any auth tokens or secrets.
 public enum TVHandoffTXTRecord {
     public static let keyVersion = "v"
     public static let keyDeviceID = "id"
     public static let keyDeviceName = "name"
     public static let keyMode = "mode"
     public static let keyChannels = "ch"
+    public static let keyRevision = "rev"
+    public static let keyPaused = "paused"
+    public static let keyWallpaperLayout = "wlay"
 
     public static func encode(_ status: TVPresenceStatus) -> [String: String] {
         let cleanID = truncateUTF8(status.deviceId.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: 32)
@@ -331,9 +591,14 @@ public enum TVHandoffTXTRecord {
             keyDeviceID: cleanID,
             keyDeviceName: cleanName,
             keyMode: status.mode.rawValue,
+            keyRevision: String(max(0, status.revision)),
+            keyPaused: (status.mode == .wallpaper ? (status.wallpaper?.isPaused ?? status.isPaused) : status.isPaused) ? "1" : "0",
         ]
         if !chList.isEmpty {
             dict[keyChannels] = chList
+        }
+        if status.mode == .wallpaper, let wp = status.wallpaper {
+            dict[keyWallpaperLayout] = truncateUTF8(wp.layout.rawValue, maxBytes: 24)
         }
         return dict
     }
@@ -356,6 +621,9 @@ public enum TVHandoffTXTRecord {
         } else {
             channels = []
         }
+        let revision = dictionary[keyRevision].flatMap(Int.init) ?? 0
+        let rawPaused = dictionary[keyPaused]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isPaused = rawPaused == "1" || rawPaused == "true"
 
         return TVHandoffPeer(
             id: id,
@@ -363,7 +631,9 @@ public enum TVHandoffTXTRecord {
             deviceName: deviceName,
             mode: mode,
             activeChannels: channels,
-            version: version
+            version: version,
+            revision: revision,
+            isPaused: isPaused
         )
     }
 

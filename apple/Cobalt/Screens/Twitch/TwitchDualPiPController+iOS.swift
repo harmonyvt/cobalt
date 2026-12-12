@@ -224,6 +224,58 @@ final class TwitchDualPiPContentViewController: AVPictureInPictureVideoCallViewC
                 if primaryView.frame != pFrame { primaryView.frame = pFrame }
                 if secondaryView.frame != sFrame { secondaryView.frame = sFrame }
             }
+
+        case .split7030:
+            insetBorderView.isHidden = true
+            primaryView.layer.cornerRadius = 0
+            secondaryView.layer.cornerRadius = 0
+            primaryView.clipsToBounds = true
+            secondaryView.clipsToBounds = true
+
+            let roles = TwitchDualLayout.heroAndInset(focused: focusedSlot)
+            let hero = roles.hero == .primary ? primaryView : secondaryView
+            let comp = roles.inset == .primary ? primaryView : secondaryView
+            let spacing: CGFloat = 2
+            let heroW = ((bounds.width - spacing) * 0.70).rounded()
+            let heroFrame = CGRect(x: 0, y: 0, width: heroW, height: bounds.height)
+            let compFrame = CGRect(x: heroW + spacing, y: 0, width: max(1, bounds.width - heroW - spacing), height: bounds.height)
+            if hero.frame != heroFrame { hero.frame = heroFrame }
+            if comp.frame != compFrame { comp.frame = compFrame }
+
+        case .stacked:
+            insetBorderView.isHidden = true
+            primaryView.layer.cornerRadius = 0
+            secondaryView.layer.cornerRadius = 0
+            primaryView.clipsToBounds = true
+            secondaryView.clipsToBounds = true
+
+            let spacing: CGFloat = 2
+            let halfH = (bounds.height - spacing) / 2
+            let pFrame = CGRect(x: 0, y: 0, width: bounds.width, height: halfH)
+            let sFrame = CGRect(x: 0, y: halfH + spacing, width: bounds.width, height: max(1, bounds.height - halfH - spacing))
+            if primaryView.frame != pFrame { primaryView.frame = pFrame }
+            if secondaryView.frame != sFrame { secondaryView.frame = sFrame }
+
+        case .theaterStrip:
+            insetBorderView.isHidden = true
+            primaryView.layer.cornerRadius = 0
+            secondaryView.layer.cornerRadius = 0
+            primaryView.clipsToBounds = true
+            secondaryView.clipsToBounds = true
+
+            let roles = TwitchDualLayout.heroAndInset(focused: focusedSlot)
+            let hero = roles.hero == .primary ? primaryView : secondaryView
+            let comp = roles.inset == .primary ? primaryView : secondaryView
+            let spacing: CGFloat = 2
+            let heroH = ((bounds.height - spacing) * 0.74).rounded()
+            let stripY = heroH + spacing
+            let stripH = max(1, bounds.height - stripY)
+            let compW = min(bounds.width, max(min(bounds.width, 96), (stripH * (16.0 / 9.0)).rounded()))
+            let compX = max(0, ((bounds.width - compW) / 2).rounded())
+            let heroFrame = CGRect(x: 0, y: 0, width: bounds.width, height: heroH)
+            let compFrame = CGRect(x: compX, y: stripY, width: compW, height: stripH)
+            if hero.frame != heroFrame { hero.frame = heroFrame }
+            if comp.frame != compFrame { comp.frame = compFrame }
         }
     }
 }

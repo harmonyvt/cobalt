@@ -12,6 +12,7 @@ struct TVWatchStageView: View {
     let appModel: AppModel
     let host: TVStreamHost
     let onClose: () -> Void
+    var onOpenChatEmotes: (() -> Void)? = nil
 
     @State private var showChat = true
     @State private var showHUD = false
@@ -20,16 +21,24 @@ struct TVWatchStageView: View {
     @FocusState private var focusedControl: ControlID?
 
     private enum ControlID: Hashable {
+        case resumeLive
+        case pauseStudio
         case slotFocus(TwitchStreamSlot)
         case slotAudio(TwitchStreamSlot)
+        case slotVolDown(TwitchStreamSlot)
+        case slotVolUp(TwitchStreamSlot)
         case slotSolo(TwitchStreamSlot)
+        case slotRemove(TwitchStreamSlot)
+        case layoutPreset(TVStageLayoutMode)
         case audioFocus
         case audioMixAll
+        case audio7525
         case audioMute
         case layout
         case chatToggle
         case chatFilter
         case addStream
+        case sevenTvEmotes
         case live
         case exit
     }
@@ -39,10 +48,13 @@ struct TVWatchStageView: View {
     private var streamCount: Int { host.activeChannels.count }
 
     private var defaultFocusControl: ControlID {
-        if streamCount >= 2 {
-            return .audioMixAll
+        if host.isPaused {
+            return .resumeLive
         }
-        return .audioMute
+        if streamCount >= 2 {
+            return .pauseStudio
+        }
+        return .pauseStudio
     }
 
     var body: some View {
@@ -61,27 +73,52 @@ struct TVWatchStageView: View {
             }
             .ignoresSafeArea()
             .animation(.easeInOut(duration: 0.25), value: showChat)
+
+            if host.isPaused {
+                pauseScrim
+                    .transition(.opacity)
+            }
         }
         .background {
-            // Zero-visual-chrome Siri Remote handler when HUD is hidden.
+            // Zero-visual-chrome Siri Remote handler when HUD and Pause Studio are hidden.
             // Never draws a tvOS focus highlight box over video or merged chat.
             TVRemotePressCatcher(
-                isCapturing: !showHUD && !showAddSheet,
+                isCapturing: !showHUD && !showAddSheet && !host.isPaused,
                 onRevealHUD: { revealHUD() }
             )
             .frame(width: 1, height: 1)
             .focusEffectDisabled()
         }
+        .overlay(alignment: .top) {
+            if host.isPaused {
+                pauseTopHeader
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .overlay(alignment: .bottom) {
-            if showHUD {
+            if host.isPaused {
+                pauseControlStudio
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if showHUD {
                 controlDock
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeInOut(duration: 0.24), value: host.isPaused)
         .animation(.easeInOut(duration: 0.22), value: showHUD)
         .onAppear {
             showChat = host.preferredShowChat
             store.setChatVisible(showChat)
+            if host.isPaused {
+                hudHideTask?.cancel()
+                focusedControl = .resumeLive
+            }
+        }
+        .onChange(of: host.preferredShowChat) { _, preferred in
+            if showChat != preferred {
+                showChat = preferred
+            }
+            store.setChatVisible(preferred)
         }
         .onChange(of: host.handoffRevision) { _, _ in
             showChat = host.preferredShowChat
@@ -89,17 +126,35 @@ struct TVWatchStageView: View {
         }
         .onChange(of: showChat) { _, visible in
             store.setChatVisible(visible)
+            if host.preferredShowChat != visible {
+                host.setShowChat(visible)
+            }
+        }
+        .onChange(of: host.isPaused) { _, paused in
+            hudHideTask?.cancel()
+            if paused {
+                showHUD = false
+                focusedControl = .resumeLive
+            } else {
+                showHUD = false
+                focusedControl = nil
+            }
         }
         .onDisappear {
             hudHideTask?.cancel()
         }
         .onPlayPauseCommand {
-            host.togglePlayPause()
-            revealHUD()
+            if host.isPaused {
+                host.setPaused(false)
+            } else {
+                host.setPaused(true)
+            }
         }
         .onExitCommand {
             if showAddSheet {
                 showAddSheet = false
+            } else if host.isPaused {
+                host.setPaused(false)
             } else if showHUD {
                 hideHUD()
             } else {
@@ -114,7 +169,9 @@ struct TVWatchStageView: View {
                 onPick: { channel in
                     host.addChannel(channel, store: store)
                     showAddSheet = false
-                    bumpHUDTimer()
+                    if !host.isPaused {
+                        bumpHUDTimer()
+                    }
                 },
                 onRemove: { channel in
                     host.removeChannel(channel, store: store)
@@ -139,7 +196,7 @@ struct TVWatchStageView: View {
                 Color.black
                 ForEach(slots) { slot in
                     if let rect = geometries[slot], rect.width > 1, rect.height > 1 {
-                        slotTile(slot: slot, isSpotlight: slot == host.spotlightSlot, compact: rect.width < 520)
+                        slotTile(slot: slot, isSpotlight: slot == host.spotlightSlot, compact: rect.width < 520 || rect.height < 360)
                             .frame(width: rect.width, height: rect.height)
                             .position(x: rect.midX, y: rect.midY)
                             .zIndex(tileZIndex(for: slot))
@@ -156,10 +213,17 @@ struct TVWatchStageView: View {
         let mode: TVStageLayoutMode
         let spotlight: TwitchStreamSlot
         let showHUD: Bool
+        let isPaused: Bool
     }
 
     private var layoutAnimationKey: LayoutAnimKey {
-        LayoutAnimKey(count: streamCount, mode: host.layoutMode, spotlight: host.spotlightSlot, showHUD: showHUD)
+        LayoutAnimKey(
+            count: streamCount,
+            mode: host.layoutMode,
+            spotlight: host.spotlightSlot,
+            showHUD: showHUD,
+            isPaused: host.isPaused
+        )
     }
 
     private func tileZIndex(for slot: TwitchStreamSlot) -> Double {
@@ -180,31 +244,51 @@ struct TVWatchStageView: View {
         case 1:
             out[.a] = CGRect(origin: .zero, size: size)
         case 2:
-            if host.layoutMode == .spotlight {
-                let hero = host.spotlightSlot == .b ? TwitchStreamSlot.b : .a
-                let inset: TwitchStreamSlot = hero == .a ? .b : .a
+            let hero = host.spotlightSlot == .b ? TwitchStreamSlot.b : .a
+            let companion: TwitchStreamSlot = hero == .a ? .b : .a
+            switch host.layoutMode {
+            case .spotlight:
+                // Focus + 16:9 corner inset PiP
                 out[hero] = CGRect(origin: .zero, size: size)
                 let insetW = min(max(360, size.width * 0.28), 520)
                 let insetH = (insetW * 9 / 16).rounded()
                 let margin: CGFloat = 28
-                let bottomOffset: CGFloat = showHUD ? 250 : 28
+                let bottomOffset: CGFloat = host.isPaused ? 360 : (showHUD ? 250 : 28)
                 let insetY = max(margin, size.height - insetH - bottomOffset)
-                out[inset] = CGRect(
+                out[companion] = CGRect(
                     x: max(margin, size.width - insetW - margin),
                     y: insetY,
                     width: insetW,
                     height: insetH
                 )
-            } else {
-                // 50/50 side-by-side on 16:9 TV
+            case .grid:
+                // 50/50 Side-by-Side
                 let w = max(1, (size.width - gap) / 2)
                 out[.a] = CGRect(x: 0, y: 0, width: w, height: size.height)
                 out[.b] = CGRect(x: w + gap, y: 0, width: w, height: size.height)
+            case .split7030:
+                // 70/30 Side-by-Side: 70% focused hero left + 30% companion right (zero overlap)
+                let heroW = max(1, (size.width * 0.70).rounded())
+                let sideW = max(1, size.width - heroW - gap)
+                out[hero] = CGRect(x: 0, y: 0, width: heroW, height: size.height)
+                out[companion] = CGRect(x: heroW + gap, y: 0, width: sideW, height: size.height)
+            case .stacked:
+                // 50/50 Stacked Top/Bottom
+                let h = max(1, (size.height - gap) / 2)
+                out[.a] = CGRect(x: 0, y: 0, width: size.width, height: h)
+                out[.b] = CGRect(x: 0, y: h + gap, width: size.width, height: h)
+            case .theaterStrip:
+                // 74% Cinema Top Hero + 26% Bottom Companion Strip
+                let heroH = max(1, (size.height * 0.74).rounded())
+                let stripH = max(1, size.height - heroH - gap)
+                out[hero] = CGRect(x: 0, y: 0, width: size.width, height: heroH)
+                out[companion] = CGRect(x: 0, y: heroH + gap, width: size.width, height: stripH)
             }
         case 3:
             let spot = slots.contains(host.spotlightSlot) ? host.spotlightSlot : .a
             let others = slots.filter { $0 != spot }
-            if host.layoutMode == .spotlight {
+            switch host.layoutMode {
+            case .spotlight:
                 // Hero ~73% width + 2 stacked live dock tiles on right ~27%
                 let dockW = max(320, (size.width * 0.27).rounded())
                 let heroW = max(1, size.width - dockW - gap)
@@ -218,8 +302,8 @@ struct TVWatchStageView: View {
                         height: tileH
                     )
                 }
-            } else {
-                // 1+2 Mosaic: big hero left (58%) + 2 stacked right (42%)
+            case .grid:
+                // 1+2 Mosaic: hero left (58%) + 2 stacked right (42%)
                 let leftW = max(1, (size.width * 0.58).rounded())
                 let rightW = max(1, size.width - leftW - gap)
                 let tileH = max(1, (size.height - gap) / 2)
@@ -232,12 +316,55 @@ struct TVWatchStageView: View {
                         height: tileH
                     )
                 }
+            case .split7030:
+                // 68% hero left + 32% stacked companions right
+                let heroW = max(1, (size.width * 0.68).rounded())
+                let sideW = max(1, size.width - heroW - gap)
+                let tileH = max(1, (size.height - gap) / 2)
+                out[spot] = CGRect(x: 0, y: 0, width: heroW, height: size.height)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: heroW + gap,
+                        y: CGFloat(idx) * (tileH + gap),
+                        width: sideW,
+                        height: tileH
+                    )
+                }
+            case .stacked:
+                // 60% Top Hero + 40% Bottom Horizontal Row
+                let topH = max(1, (size.height * 0.60).rounded())
+                let botH = max(1, size.height - topH - gap)
+                let tileW = max(1, (size.width - gap) / 2)
+                out[spot] = CGRect(x: 0, y: 0, width: size.width, height: topH)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: CGFloat(idx) * (tileW + gap),
+                        y: topH + gap,
+                        width: tileW,
+                        height: botH
+                    )
+                }
+            case .theaterStrip:
+                // 74% Cinema Top Hero + 26% Bottom Companion Strip
+                let topH = max(1, (size.height * 0.74).rounded())
+                let botH = max(1, size.height - topH - gap)
+                let tileW = max(1, (size.width - gap) / 2)
+                out[spot] = CGRect(x: 0, y: 0, width: size.width, height: topH)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: CGFloat(idx) * (tileW + gap),
+                        y: topH + gap,
+                        width: tileW,
+                        height: botH
+                    )
+                }
             }
         default:
             // 4 streams
             let spot = slots.contains(host.spotlightSlot) ? host.spotlightSlot : .a
             let others = slots.filter { $0 != spot }
-            if host.layoutMode == .spotlight {
+            switch host.layoutMode {
+            case .spotlight:
                 // Hero 75% width + 3 stacked dock tiles on right 25%
                 let dockW = max(300, (size.width * 0.25).rounded())
                 let heroW = max(1, size.width - dockW - gap)
@@ -251,13 +378,55 @@ struct TVWatchStageView: View {
                         height: tileH
                     )
                 }
-            } else {
+            case .grid:
                 // 2x2 Quad Grid
                 let w = max(1, (size.width - gap) / 2)
                 let h = max(1, (size.height - gap) / 2)
                 let coords: [(CGFloat, CGFloat)] = [(0, 0), (w + gap, 0), (0, h + gap), (w + gap, h + gap)]
                 for (idx, s) in slots.enumerated() where idx < coords.count {
                     out[s] = CGRect(x: coords[idx].0, y: coords[idx].1, width: w, height: h)
+                }
+            case .split7030:
+                // 68% hero left + 32% 3 stacked companions right
+                let heroW = max(1, (size.width * 0.68).rounded())
+                let sideW = max(1, size.width - heroW - gap)
+                let tileH = max(1, (size.height - gap * 2) / 3)
+                out[spot] = CGRect(x: 0, y: 0, width: heroW, height: size.height)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: heroW + gap,
+                        y: CGFloat(idx) * (tileH + gap),
+                        width: sideW,
+                        height: tileH
+                    )
+                }
+            case .stacked:
+                // 60% Top Hero + 40% Bottom Horizontal Row (3 across)
+                let topH = max(1, (size.height * 0.60).rounded())
+                let botH = max(1, size.height - topH - gap)
+                let tileW = max(1, (size.width - gap * 2) / 3)
+                out[spot] = CGRect(x: 0, y: 0, width: size.width, height: topH)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: CGFloat(idx) * (tileW + gap),
+                        y: topH + gap,
+                        width: tileW,
+                        height: botH
+                    )
+                }
+            case .theaterStrip:
+                // 74% Cinema Top Hero + 26% Bottom Companion Strip (3 across)
+                let topH = max(1, (size.height * 0.74).rounded())
+                let botH = max(1, size.height - topH - gap)
+                let tileW = max(1, (size.width - gap * 2) / 3)
+                out[spot] = CGRect(x: 0, y: 0, width: size.width, height: topH)
+                for (idx, s) in others.enumerated() {
+                    out[s] = CGRect(
+                        x: CGFloat(idx) * (tileW + gap),
+                        y: topH + gap,
+                        width: tileW,
+                        height: botH
+                    )
                 }
             }
         }
@@ -392,7 +561,7 @@ struct TVWatchStageView: View {
             if isInset {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(accent.opacity(0.9), lineWidth: 3)
-            } else if streamCount >= 2 && isSpotlight && showHUD {
+            } else if streamCount >= 2 && isSpotlight && (showHUD || host.isPaused) {
                 Rectangle()
                     .strokeBorder(accent, lineWidth: 4)
             }
@@ -400,7 +569,400 @@ struct TVWatchStageView: View {
         .shadow(color: isInset ? .black.opacity(0.75) : .clear, radius: 22, x: 0, y: 12)
     }
 
-    // MARK: - Siri Remote Control Dock
+    // MARK: - Refined Pause Mode Studio (Non-Auto-Hiding)
+
+    private var pauseScrim: some View {
+        ZStack {
+            Color.black.opacity(0.42)
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.55),
+                    Color.clear,
+                    Color.clear,
+                    Color.black.opacity(0.68),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+
+    private var pauseTopHeader: some View {
+        HStack(spacing: 18) {
+            HStack(spacing: 8) {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 16, weight: .bold))
+                Text("PAUSED")
+                    .font(TVFont.mono(17, weight: .bold))
+            }
+            .foregroundStyle(.black)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(TVColor.warning, in: Capsule())
+
+            Text("Live on pause — edit layout & mix freely")
+                .font(TVFont.mono(18, weight: .medium))
+                .foregroundStyle(TVColor.text)
+                .lineLimit(1)
+
+            Spacer(minLength: 16)
+
+            HStack(spacing: 10) {
+                headerMetaPill(
+                    symbol: "play.tv.fill",
+                    text: streamCount == 1
+                        ? store.displayName(for: host.activeChannels.first ?? "")
+                        : "\(streamCount) streams",
+                    tint: TVColor.text
+                )
+
+                if streamCount >= 2 {
+                    headerMetaPill(
+                        symbol: host.layoutMode.symbol,
+                        text: host.layoutMode.label(streamCount: streamCount),
+                        tint: TVColor.focus
+                    )
+                }
+
+                headerMetaPill(
+                    symbol: host.isMuted ? "speaker.slash.fill" : "waveform",
+                    text: host.audioModeLabel(),
+                    tint: host.isMuted ? TVColor.warning : TVColor.success
+                )
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 16)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .padding(.horizontal, 44)
+        .padding(.top, 28)
+    }
+
+    private func headerMetaPill(symbol: String, text: String, tint: Color) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(TVFont.mono(15, weight: .semibold))
+                .foregroundStyle(TVColor.text)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.08), in: Capsule())
+    }
+
+    private var pauseControlStudio: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Row 1: Prominent Resume Live + Audio Presets + Chat + Streams + 7TV + Exit
+            HStack(spacing: 10) {
+                dockButton(
+                    id: .resumeLive,
+                    title: "Resume Live",
+                    symbol: "play.fill",
+                    active: true,
+                    accent: TVColor.success
+                ) {
+                    host.setPaused(false)
+                }
+
+                dockDivider
+
+                if streamCount >= 2 {
+                    dockButton(
+                        id: .audioFocus,
+                        title: "Follow Focus",
+                        symbol: "scope",
+                        active: !host.isMuted && host.isFollowFocusAudio
+                    ) {
+                        host.setAudioFollowFocus()
+                    }
+
+                    dockButton(
+                        id: .audioMixAll,
+                        title: streamCount == 2 ? "50 / 50 Mix" : "Mix All",
+                        symbol: "speaker.wave.3.fill",
+                        active: !host.isMuted && host.isMixAllActive,
+                        accent: TVColor.success
+                    ) {
+                        host.setAudioMixAll()
+                    }
+
+                    dockButton(
+                        id: .audio7525,
+                        title: "75 / 25",
+                        symbol: "slider.horizontal.3",
+                        active: host.is7525Active,
+                        accent: TVColor.focus
+                    ) {
+                        host.setAudio7525()
+                    }
+                }
+
+                dockButton(
+                    id: .audioMute,
+                    title: host.isMuted ? "Unmute" : "Mute",
+                    symbol: host.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                    active: host.isMuted,
+                    accent: TVColor.warning
+                ) {
+                    host.toggleMute()
+                }
+
+                dockDivider
+
+                dockButton(
+                    id: .chatToggle,
+                    title: showChat ? "Chat On" : "Chat Off",
+                    symbol: showChat ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
+                    active: showChat
+                ) {
+                    showChat.toggle()
+                }
+
+                if streamCount >= 2 && showChat {
+                    dockButton(
+                        id: .chatFilter,
+                        title: currentChatFilterLabel,
+                        symbol: "line.3.horizontal.decrease.circle"
+                    ) {
+                        cycleChatFilter()
+                    }
+                }
+
+                dockButton(
+                    id: .addStream,
+                    title: "+ Streams (\(streamCount)/4)",
+                    symbol: "plus.rectangle.on.rectangle"
+                ) {
+                    showAddSheet = true
+                }
+
+                if let onOpenChatEmotes {
+                    dockButton(
+                        id: .sevenTvEmotes,
+                        title: "7TV",
+                        symbol: "face.smiling"
+                    ) {
+                        onOpenChatEmotes()
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                dockButton(id: .exit, title: "Exit", symbol: "xmark", accent: TVColor.error) {
+                    host.stopAll()
+                    onClose()
+                }
+            }
+
+            // Row 2: All 5 Multi-Stream Layout Mixes (instant live preview behind the scrim)
+            if streamCount >= 2 {
+                HStack(spacing: 10) {
+                    Text("LAYOUT")
+                        .font(TVFont.mono(13, weight: .bold))
+                        .foregroundStyle(TVColor.caption)
+                        .padding(.trailing, 4)
+
+                    ForEach(TVStageLayoutMode.allCases, id: \.self) { mode in
+                        dockButton(
+                            id: .layoutPreset(mode),
+                            title: mode.label(streamCount: streamCount),
+                            symbol: mode.symbol,
+                            active: host.layoutMode == mode,
+                            accent: TVColor.focus
+                        ) {
+                            host.setLayoutMode(mode)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+
+            // Row 3: Per-Stream Mixer Cards (granular volume control even for 2 streams!)
+            HStack(spacing: 12) {
+                ForEach(slots) { slot in
+                    pauseSlotMixerCard(for: slot)
+                }
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 22)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5)
+        )
+        .padding(.horizontal, 40)
+        .padding(.bottom, 28)
+        .onAppear {
+            hudHideTask?.cancel()
+            focusedControl = .resumeLive
+        }
+    }
+
+    private func pauseSlotMixerCard(for slot: TwitchStreamSlot) -> some View {
+        let ch = host.channel(for: slot) ?? ""
+        let name = store.displayName(for: ch)
+        let accent = TVColor.slotAccent(slot)
+        let isSpotlight = slot == host.spotlightSlot
+        let isAudible = host.isSlotAudible(slot)
+        let isSolo = host.isSlotSolo(slot)
+        let volume = host.slotVolume(for: slot)
+        let volumePct = Int((volume * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Card header: Slot badge + channel name + live percentage pill
+            HStack(spacing: 8) {
+                Text(slot.label)
+                    .font(TVFont.mono(13, weight: .bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accent, in: Capsule())
+
+                Text(name)
+                    .font(TVFont.mono(16, weight: .semibold))
+                    .foregroundStyle(TVColor.text)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Text(isSolo ? "SOLO" : (isAudible ? "\(volumePct)%" : "MUTED"))
+                    .font(TVFont.mono(13, weight: .bold))
+                    .foregroundStyle(isAudible ? accent : TVColor.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (isAudible ? accent : Color.white).opacity(0.14),
+                        in: Capsule()
+                    )
+            }
+
+            // Granular volume bar (0% - 100%)
+            GeometryReader { barGeo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                    Capsule()
+                        .fill(isAudible ? accent : TVColor.caption.opacity(0.4))
+                        .frame(width: max(0, barGeo.size.width * CGFloat(volume)))
+                }
+            }
+            .frame(height: 6)
+
+            // Quick action row: Focus + Vol - / + + Audio Toggle + Solo + Remove
+            HStack(spacing: 6) {
+                if streamCount >= 2 {
+                    Button {
+                        host.focus(slot)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isSpotlight ? "star.fill" : "scope")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(isSpotlight ? "Focus" : "Focus")
+                                .font(TVFont.mono(13, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(TVDockPillButtonStyle(active: isSpotlight, accent: accent))
+                    .focusEffectDisabled()
+                    .focused($focusedControl, equals: .slotFocus(slot))
+                }
+
+                Button {
+                    host.nudgeSlotVolume(slot, delta: -0.10)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 14, weight: .bold))
+                        .frame(width: 36, height: 34)
+                }
+                .buttonStyle(TVDockPillButtonStyle(active: false, accent: accent))
+                .focusEffectDisabled()
+                .focused($focusedControl, equals: .slotVolDown(slot))
+                .accessibilityLabel("Lower \(name) volume")
+
+                Button {
+                    host.nudgeSlotVolume(slot, delta: 0.10)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .bold))
+                        .frame(width: 36, height: 34)
+                }
+                .buttonStyle(TVDockPillButtonStyle(active: false, accent: accent))
+                .focusEffectDisabled()
+                .focused($focusedControl, equals: .slotVolUp(slot))
+                .accessibilityLabel("Raise \(name) volume")
+
+                Button {
+                    host.toggleSlotAudio(slot)
+                } label: {
+                    Image(systemName: isAudible ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 38, height: 34)
+                }
+                .buttonStyle(TVDockPillButtonStyle(active: isAudible, accent: accent))
+                .focusEffectDisabled()
+                .focused($focusedControl, equals: .slotAudio(slot))
+                .accessibilityLabel(isAudible ? "Mute \(name)" : "Unmute \(name)")
+
+                if streamCount >= 2 {
+                    Button {
+                        host.soloSlot(slot)
+                    } label: {
+                        Image(systemName: isSolo ? "pin.fill" : "pin")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 36, height: 34)
+                    }
+                    .buttonStyle(TVDockPillButtonStyle(active: isSolo, accent: accent))
+                    .focusEffectDisabled()
+                    .focused($focusedControl, equals: .slotSolo(slot))
+                    .accessibilityLabel(isSolo ? "Release solo on \(name)" : "Solo \(name)")
+
+                    Button {
+                        host.removeChannel(ch, store: store)
+                        if host.activeChannels.isEmpty {
+                            onClose()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(width: 36, height: 34)
+                    }
+                    .buttonStyle(TVDockPillButtonStyle(active: false, accent: TVColor.error))
+                    .focusEffectDisabled()
+                    .focused($focusedControl, equals: .slotRemove(slot))
+                    .accessibilityLabel("Remove \(name)")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isSpotlight ? accent.opacity(0.75) : Color.white.opacity(0.10), lineWidth: isSpotlight ? 2 : 1)
+        )
+    }
+
+    private var dockDivider: some View {
+        Divider()
+            .frame(height: 28)
+            .overlay(Color.white.opacity(0.18))
+            .padding(.horizontal, 2)
+    }
+
+    // MARK: - Siri Remote Quick Control Dock (While Playing)
 
     private var controlDock: some View {
         VStack(spacing: 16) {
@@ -413,15 +975,6 @@ struct TVWatchStageView: View {
                 Spacer(minLength: 12)
 
                 HStack(spacing: 10) {
-                    if host.isPaused {
-                        Text("PAUSED")
-                            .font(TVFont.mono(15, weight: .semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(TVColor.warning, in: Capsule())
-                    }
-
                     HStack(spacing: 7) {
                         Image(systemName: host.isMuted ? "speaker.slash.fill" : "waveform")
                             .font(.system(size: 15, weight: .semibold))
@@ -436,8 +989,20 @@ struct TVWatchStageView: View {
                 }
             }
 
-            // Row 2: Explicit Audio Modes (Follow Focus / Mix All / Mute) + Layout / Chat / Streams
+            // Row 2: Pause & Edit Studio + Quick Audio Modes + Layout / Chat / Streams / Live / Exit
             HStack(spacing: 12) {
+                dockButton(
+                    id: .pauseStudio,
+                    title: "Pause & Edit",
+                    symbol: "pause.fill",
+                    active: false,
+                    accent: TVColor.warning
+                ) {
+                    host.setPaused(true)
+                }
+
+                dockDivider
+
                 if streamCount >= 2 {
                     dockButton(
                         id: .audioFocus,
@@ -451,7 +1016,7 @@ struct TVWatchStageView: View {
 
                     dockButton(
                         id: .audioMixAll,
-                        title: "Mix All",
+                        title: streamCount == 2 ? "50 / 50 Mix" : "Mix All",
                         symbol: "speaker.wave.3.fill",
                         active: !host.isMuted && host.isMixAllActive,
                         accent: TVColor.success
@@ -472,10 +1037,7 @@ struct TVWatchStageView: View {
                     bumpHUDTimer()
                 }
 
-                Divider()
-                    .frame(height: 28)
-                    .overlay(Color.white.opacity(0.18))
-                    .padding(.horizontal, 4)
+                dockDivider
 
                 if streamCount >= 2 {
                     dockButton(
@@ -518,6 +1080,17 @@ struct TVWatchStageView: View {
                     showAddSheet = true
                 }
 
+                if let onOpenChatEmotes {
+                    dockButton(
+                        id: .sevenTvEmotes,
+                        title: "7TV",
+                        symbol: "face.smiling"
+                    ) {
+                        hudHideTask?.cancel()
+                        onOpenChatEmotes()
+                    }
+                }
+
                 dockButton(id: .live, title: "Live", symbol: "bolt.fill") {
                     host.jumpAllToLive()
                     bumpHUDTimer()
@@ -544,7 +1117,9 @@ struct TVWatchStageView: View {
             focusedControl = defaultFocusControl
         }
         .onChange(of: focusedControl) { _, _ in
-            bumpHUDTimer()
+            if !host.isPaused {
+                bumpHUDTimer()
+            }
         }
     }
 
@@ -651,19 +1226,22 @@ struct TVWatchStageView: View {
     private func cycleChatFilter() {
         let channels = host.activeChannels
         guard channels.count >= 2 else { return }
+        let next: TVHandoffChatFilter
         switch store.combinedChat.filter {
         case .all:
-            store.combinedChat.setFilter(.channel(channels[0]))
+            next = .channel(channels[0])
         case .channel(let current):
             if let idx = channels.firstIndex(of: current), idx + 1 < channels.count {
-                store.combinedChat.setFilter(.channel(channels[idx + 1]))
+                next = .channel(channels[idx + 1])
             } else {
-                store.combinedChat.setFilter(.all)
+                next = .all
             }
         }
+        host.setChatFilter(next, store: store)
     }
 
     private func revealHUD() {
+        guard !host.isPaused else { return }
         showHUD = true
         focusedControl = defaultFocusControl
         bumpHUDTimer()
@@ -677,9 +1255,10 @@ struct TVWatchStageView: View {
 
     private func bumpHUDTimer() {
         hudHideTask?.cancel()
+        guard !host.isPaused else { return }
         hudHideTask = Task {
-            try? await Task.sleep(for: .seconds(9))
-            guard !Task.isCancelled, !showAddSheet else { return }
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, !showAddSheet, !host.isPaused else { return }
             showHUD = false
             focusedControl = nil
         }

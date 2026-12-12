@@ -460,13 +460,20 @@ struct TVRemoteVideoStill: View {
     }
 }
 
-/// Renders a Twitch / 7TV / BTTV / FFZ emote or badge on tvOS using CobaltKit's shared off-main
-/// `EmoteCache` and `SharedEmoteAnimationHub` (full animated WebP/GIF support at 60fps).
+/// Renders a Twitch / 7TV / BTTV / FFZ emote, badge, or URL paint texture on tvOS using CobaltKit's shared off-main
+/// `EmoteCache` and `SharedEmoteAnimationHub` (full animated WebP/GIF support with off-screen slot release).
 struct TVEmotePicture: View {
     let url: URL?
     var animated: Bool
     var height: CGFloat = 40
     var maxPixelOverride: Int? = nil
+    var fill: Bool = false
+    /// Temporarily pauses animation without flipping view identity or destroying `@State` — holds the current frame
+    /// and releases the shared motion slot until resumed.
+    var paused: Bool = false
+    /// When `false`, skips pinning `.frame(height: height)` so wide emotes can clamp decode pixels while letting the
+    /// caller frame the display bounds (`width × height`) independently.
+    var fixedFrame: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
@@ -478,10 +485,25 @@ struct TVEmotePicture: View {
     }
 
     var body: some View {
+        // Static badges/emotes render `TVStillEmoteLeaf` directly with zero `MotionTicket` or scroll-visibility
+        // observers, matching iOS `EmotePicture`.
         if animated && !reduceMotion && lifecycle.isForeground && lifecycle.power.allowAnimatedEmotes, let url {
-            TVAnimatedEmoteLeaf(url: url, height: height, maxPixel: maxPixel)
+            TVAnimatedEmoteLeaf(
+                url: url,
+                height: height,
+                maxPixel: maxPixel,
+                fill: fill,
+                paused: paused,
+                fixedFrame: fixedFrame
+            )
         } else {
-            TVStillEmoteLeaf(url: url, height: height, maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel))
+            TVStillEmoteLeaf(
+                url: url,
+                height: height,
+                maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel),
+                fill: fill,
+                fixedFrame: fixedFrame
+            )
         }
     }
 }
@@ -490,36 +512,94 @@ private struct TVAnimatedEmoteLeaf: View {
     let url: URL
     let height: CGFloat
     let maxPixel: Int
+    var fill: Bool = false
+    var paused: Bool = false
+    var fixedFrame: Bool = true
 
     @State private var lease = EmoteAnimationLease()
+    @State private var onScreen = false
+    @State private var frozenFrame: ImageBox?
 
+    private var active: SharedEmoteAnimation? { lease.active }
+    private var liveFrame: ImageBox? {
+        guard let active, active.isGranted, active.hasFrame else { return nil }
+        return active.image
+    }
+    /// Synchronous lookup against `SharedEmoteAnimationHub` so newly mounted chat rows repeating an
+    /// already-playing emote render its live frame on Frame 1 with zero blank or Frame-0 flicker.
     private var displayFrame: ImageBox? {
-        if let active = lease.active, active.isGranted, active.hasFrame {
-            return active.image
-        }
-        return SharedEmoteAnimationHub.shared.cachedFrame(url: url, maxPixel: maxPixel)
+        liveFrame ?? frozenFrame ?? SharedEmoteAnimationHub.shared.cachedFrame(url: url, maxPixel: maxPixel)
     }
 
     var body: some View {
-        Group {
+        ZStack {
+            // The still leaves once a live animation frame is ready. Emote frames are transparent, so a first
+            // frame left underneath would show as a second frozen copy.
             if let frame = displayFrame {
-                Image(decorative: frame.image, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(height: height)
+                if fill {
+                    Color.clear
+                        .overlay {
+                            Image(decorative: frame.image, scale: 1)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        .clipped()
+                } else {
+                    Image(decorative: frame.image, scale: 1)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                }
             } else {
-                TVStillEmoteLeaf(url: url, height: height, maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel))
+                TVStillEmoteLeaf(
+                    url: url,
+                    height: height,
+                    maxPixel: EmoteAnimationKey.quantizedPixel(maxPixel),
+                    fill: fill,
+                    fixedFrame: fixedFrame
+                )
+            }
+        }
+        .frame(height: (fill || !fixedFrame) ? nil : height)
+        .onChange(of: url) { _, _ in
+            frozenFrame = nil
+            syncLease()
+        }
+        .onChange(of: maxPixel) { _, _ in
+            frozenFrame = nil
+            syncLease()
+        }
+        .onChange(of: paused) { _, isPaused in
+            if isPaused, let frame = liveFrame {
+                frozenFrame = frame
+            }
+            syncLease()
+        }
+        .onChange(of: active?.hasFrame ?? false) { _, hasFrame in
+            if hasFrame, !paused, frozenFrame != nil {
+                frozenFrame = nil
             }
         }
         .onAppear {
-            lease.update(url: url, maxPixel: maxPixel, want: true)
-        }
-        .onChange(of: url) { _, next in
-            lease.update(url: next, maxPixel: maxPixel, want: true)
+            onScreen = true
+            syncLease()
         }
         .onDisappear {
+            onScreen = false
+            frozenFrame = nil
             lease.release()
         }
+        // Release `MotionBudget.shared` slot immediately when scrolled past the viewport edge so newly arriving
+        // 7TV emotes at the bottom of live chat are never starved by off-screen rows.
+        .onScrollVisibilityChange(threshold: 0.1) { visible in
+            guard visible != onScreen else { return }
+            onScreen = visible
+            if !visible { frozenFrame = nil }
+            syncLease()
+        }
+    }
+
+    private func syncLease() {
+        lease.update(url: url, maxPixel: maxPixel, want: onScreen && !paused)
     }
 }
 
@@ -527,40 +607,62 @@ private struct TVStillEmoteLeaf: View {
     let url: URL?
     let height: CGFloat
     let maxPixel: Int
+    var fill: Bool = false
+    var fixedFrame: Bool = true
 
-    @State private var image: ImageBox?
+    @State private var still: ImageBox?
+    @State private var shown: Key?
 
+    private struct Key: Hashable {
+        let url: URL
+        let maxPixel: Int
+    }
+
+    private var key: Key? { url.map { Key(url: $0, maxPixel: maxPixel) } }
+
+    /// The still for this url/size: the one this view decoded, else one decoded before (no blank frame on scroll back).
     private var displayed: ImageBox? {
-        if let image { return image }
-        guard let url else { return nil }
-        return MediaPipeline.cachedEmoteStill(url, maxPixel: maxPixel)
+        if let still, shown == key { return still }
+        guard let key else { return nil }
+        return MediaPipeline.cachedEmoteStill(key.url, maxPixel: key.maxPixel)
     }
 
     var body: some View {
         Group {
-            if let displayed {
-                Image(decorative: displayed.image, scale: 1)
+            if fill {
+                Color.clear
+                    .overlay {
+                        if let frame = displayed {
+                            Image(decorative: frame.image, scale: 1)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                    }
+                    .clipped()
+            } else if let frame = displayed {
+                Image(decorative: frame.image, scale: 1)
                     .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(height: height)
-            } else {
+                    .scaledToFit()
+            } else if fixedFrame {
                 Color.clear
                     .frame(width: height, height: height)
+            } else {
+                Color.clear
             }
         }
-        .task(id: url) {
-            guard let url else {
-                image = nil
+        .frame(height: (fill || !fixedFrame) ? nil : height)
+        .task(id: key) {
+            guard let key else { still = nil; shown = nil; return }
+            if shown == key, still != nil { return }
+            if let hit = MediaPipeline.cachedEmoteStill(key.url, maxPixel: key.maxPixel) {
+                still = hit
+                shown = key
                 return
             }
-            if let hit = MediaPipeline.cachedEmoteStill(url, maxPixel: maxPixel) {
-                image = hit
-                return
-            }
-            let decoded = await MediaPipeline.emoteStill(url, maxPixel: maxPixel)
-            if !Task.isCancelled {
-                image = decoded
-            }
+            let decoded = await MediaPipeline.emoteStill(key.url, maxPixel: key.maxPixel)
+            guard !Task.isCancelled else { return }
+            still = decoded
+            shown = key
         }
     }
 }
