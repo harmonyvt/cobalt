@@ -159,12 +159,35 @@ public struct StreamAddress: Sendable, Hashable {
 
     // MARK: - Parsing & Canonicalization
 
+    /// Zero-allocation fast path matching already-canonical lowercase ASCII Twitch logins (`[a-z0-9_]{3,25}`).
+    /// No platform prefix (`kick:`, `yt:`), URL (`http://`, `/`, `.tv`), `@handle`, or whitespace can match this set.
+    @inline(__always)
+    private static func isCanonicalTwitchLogin(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        let count = utf8.count
+        guard count >= 3 && count <= 25 else { return false }
+        for b in utf8 {
+            let isLower = (b >= 0x61 && b <= 0x7A) // 'a'...'z'
+            let isDigit = (b >= 0x30 && b <= 0x39) // '0'...'9'
+            if !isLower && !isDigit && b != 0x5F { // '_'
+                return false
+            }
+        }
+        return true
+    }
+
     /// Parses a Twitch login/URL, Kick slug/URL (`kick:<slug>`, `kick.com/<slug>`),
     /// or YouTube Live URL/shorthand (`youtube.com/watch?v=...`, `youtube.com/live/...`, `youtu.be/...`,
     /// `youtube.com/@handle`, `yt:<videoId>`, `yt:@<handle>`, `yt:channel/<UC...>`).
     public static func parse(_ rawInput: String) -> StreamAddress? {
+        if isCanonicalTwitchLogin(rawInput) {
+            return StreamAddress(platform: .twitch, identifier: rawInput)
+        }
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+        if isCanonicalTwitchLogin(trimmed) {
+            return StreamAddress(platform: .twitch, identifier: trimmed)
+        }
         let lower = trimmed.lowercased()
 
         // 1. Explicit prefixes (`kick:`, `yt:`, `youtube:`, `twitch:`)
@@ -184,8 +207,9 @@ public struct StreamAddress: Sendable, Hashable {
             return StreamAddress(platform: .twitch, identifier: login)
         }
 
-        // 2. URL forms (with or without scheme)
-        if let urlAddress = parseURL(trimmed) {
+        // 2. URL forms (with or without scheme) — skip URL parsing altogether unless a URL delimiter is present.
+        let mayBeURL = trimmed.utf8.contains { $0 == 0x2F || $0 == 0x2E || $0 == 0x3A } // '/', '.', ':'
+        if mayBeURL, let urlAddress = parseURL(trimmed, lower: lower) {
             return urlAddress
         }
 
@@ -236,8 +260,14 @@ public struct StreamAddress: Sendable, Hashable {
     /// Canonicalizes an arbitrary channel key string, preserving case for YouTube video/channel IDs
     /// while lowercasing Twitch logins, Kick slugs, and YouTube `@handle` keys.
     public static func canonicalKey(for raw: String) -> String {
+        if isCanonicalTwitchLogin(raw) {
+            return raw
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
+        if isCanonicalTwitchLogin(trimmed) {
+            return trimmed
+        }
         if let parsed = parse(trimmed) {
             return parsed.canonicalKey
         }
@@ -246,12 +276,14 @@ public struct StreamAddress: Sendable, Hashable {
 
     /// Detects the platform for a canonical key or raw input (defaults to `.twitch`).
     public static func platform(for raw: String) -> StreamPlatform {
-        parse(raw)?.platform ?? .twitch
+        if isCanonicalTwitchLogin(raw) { return .twitch }
+        return parse(raw)?.platform ?? .twitch
     }
 
     /// Display label without internal prefixes (`kick:` / `yt:`) for a canonical key.
     public static func displayLabel(for raw: String) -> String {
-        parse(raw)?.displayLabel ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCanonicalTwitchLogin(raw) { return raw }
+        return parse(raw)?.displayLabel ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Web URL for a canonical key or raw input.
@@ -307,13 +339,12 @@ public struct StreamAddress: Sendable, Hashable {
         return url
     }
 
-    private static func parseURL(_ raw: String) -> StreamAddress? {
+    private static func parseURL(_ raw: String, lower: String) -> StreamAddress? {
         // Avoid interpreting bare logins with dots or invalid hosts as URLs unless a known host matches.
-        let lower = raw.lowercased()
         let candidateString: String
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             candidateString = raw
-        } else if raw.contains("/") || lower.contains(".tv") || lower.contains(".com") || lower.contains(".be") {
+        } else if raw.utf8.contains(0x2F) || lower.contains(".tv") || lower.contains(".com") || lower.contains(".be") {
             candidateString = "https://\(raw)"
         } else {
             return nil

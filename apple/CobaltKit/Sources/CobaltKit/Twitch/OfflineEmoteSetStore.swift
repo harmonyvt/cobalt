@@ -140,7 +140,15 @@ public struct EmoteSyncJob: Sendable, Equatable, Identifiable {
 
 /// Immutable, equality-gated snapshot of favourite streams and their offline 7TV emote cache state.
 public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
-    public var favorites: [FavoriteStream]
+    public var favorites: [FavoriteStream] {
+        didSet {
+            favoriteChannels = Set(favorites.map(\.channel))
+            favoritesByChannel = Dictionary(favorites.map { ($0.channel, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    /// Precomputed set of canonical favourited channel keys for O(1) view-body membership checks.
+    public private(set) var favoriteChannels: Set<String>
+    private var favoritesByChannel: [String: FavoriteStream]
     public var syncingChannels: Set<String>
     public var progressByChannel: [String: EmoteSyncProgress]
     public var syncJobs: [EmoteSyncJob]
@@ -183,6 +191,8 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
         totalDiskBytes: Int64 = 0
     ) {
         self.favorites = favorites
+        self.favoriteChannels = Set(favorites.map(\.channel))
+        self.favoritesByChannel = Dictionary(favorites.map { ($0.channel, $0) }, uniquingKeysWith: { first, _ in first })
         self.syncingChannels = syncingChannels
         self.progressByChannel = progressByChannel
         self.syncJobs = syncJobs
@@ -197,21 +207,23 @@ public struct OfflineEmoteSetsSnapshot: Sendable, Equatable {
     }
 
     public func isFavorite(_ channel: String) -> Bool {
-        let key = StreamAddress.canonicalKey(for: channel)
-        return favorites.contains { $0.channel == key }
+        if favoriteChannels.contains(channel) { return true }
+        return favoriteChannels.contains(StreamAddress.canonicalKey(for: channel))
     }
 
     public func favorite(for channel: String) -> FavoriteStream? {
-        let key = StreamAddress.canonicalKey(for: channel)
-        return favorites.first { $0.channel == key }
+        if let direct = favoritesByChannel[channel] { return direct }
+        return favoritesByChannel[StreamAddress.canonicalKey(for: channel)]
     }
 
     public func isSyncing(_ channel: String) -> Bool {
-        syncingChannels.contains(StreamAddress.canonicalKey(for: channel))
+        if syncingChannels.contains(channel) { return true }
+        return syncingChannels.contains(StreamAddress.canonicalKey(for: channel))
     }
 
     public func progress(for channel: String) -> EmoteSyncProgress? {
-        progressByChannel[StreamAddress.canonicalKey(for: channel)]
+        if let direct = progressByChannel[channel] { return direct }
+        return progressByChannel[StreamAddress.canonicalKey(for: channel)]
     }
 
     public var isAnySyncing: Bool { !syncingChannels.isEmpty || isSyncingGlobal }

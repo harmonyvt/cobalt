@@ -18,7 +18,15 @@ public final class TwitchStore {
     public private(set) var session: TwitchSession?
     /// `GET /stage/twitch/session` has answered (or failed) once.
     public private(set) var sessionLoaded = false
-    public private(set) var following: [TwitchStreamInfo] = []
+    public private(set) var following: [TwitchStreamInfo] = [] {
+        didSet {
+            followingByKey = Dictionary(
+                following.map { (StreamAddress.canonicalKey(for: $0.login), $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+    }
+    @ObservationIgnored private var followingByKey: [String: TwitchStreamInfo] = [:]
     public private(set) var followingLoaded = false
     /// Ordered open channel logins (1 in single mode, 2...4 in dual/multi mode).
     public private(set) var activeChannels: [String] = []
@@ -515,7 +523,7 @@ public final class TwitchStore {
         var nextStreamInfos: [String: TwitchStreamInfo] = [:]
         for login in normalized {
             if let info = knownInfo[login] { nextChannelInfos[login] = info }
-            if let live = knownStream[login] ?? following.first(where: { StreamAddress.canonicalKey(for: $0.login) == login }) {
+            if let live = knownStream[login] ?? followingByKey[login] {
                 nextStreamInfos[login] = live
             }
         }
@@ -609,16 +617,16 @@ public final class TwitchStore {
         combinedChat.setFocusedChannel(login)
     }
 
-    /// Live stream info for `login` (checks active streams and followed live directory).
+    /// Live stream info for `login` (checks active streams and followed live directory in O(1)).
     public func streamInfo(for login: String) -> TwitchStreamInfo? {
+        if let live = streamInfos[login] ?? followingByKey[login] { return live }
         let key = StreamAddress.canonicalKey(for: login)
-        if let live = streamInfos[key] { return live }
-        return following.first { StreamAddress.canonicalKey(for: $0.login) == key }
+        return streamInfos[key] ?? followingByKey[key]
     }
 
     /// Channel profile info for `login`.
     public func channelInfo(for login: String) -> TwitchChannelInfo? {
-        channelInfos[StreamAddress.canonicalKey(for: login)]
+        channelInfos[login] ?? channelInfos[StreamAddress.canonicalKey(for: login)]
     }
 
     /// Best display name for `login` (falling back to the platform-free display label).

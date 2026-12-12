@@ -71,6 +71,11 @@ extension Copy {
         static let pipEnter = "picture in picture"
         static let pipExit = "exit picture in picture"
         static let inPiP = "playing in picture in picture"
+        static let fullscreenEnter = "fullscreen"
+        static let fullscreenExit = "exit fullscreen"
+        static let showButtons = "show buttons"
+        static let hideButtons = "hide buttons"
+        static let fullscreenButtonsMenu = "fullscreen buttons"
 
         // MARK: on a tv (70.5)
 

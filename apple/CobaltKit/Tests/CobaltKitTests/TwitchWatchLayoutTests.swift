@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import CobaltKit
 
@@ -25,6 +26,89 @@ struct TwitchWatchLayoutTests {
         }
         // 433 * 0.38 = 165 < 226.125 -> caps video so chat stays visible
         #expect(maxH == 165)
+
+        // Explicit keyboardOpen on folded iPhone (< sideBySideMinWidth) stays stacked with keyboard cap
+        let typingLayout = TwitchWatchLayout.resolve(
+            isWideShape: false,
+            size: CGSize(width: 402, height: 433),
+            keyboardOpen: true
+        )
+        #expect(typingLayout == .stacked(videoMaxHeight: 147))
+    }
+
+    @Test("Duo unfolded portrait defaults to full-width 16:9 stacked layout when keyboard is closed")
+    func duoUnfoldedPortraitKeyboardClosed() {
+        for height in [CGFloat(951), CGFloat(860)] {
+            let layout = TwitchWatchLayout.resolve(
+                isWideShape: false,
+                size: CGSize(width: 669, height: height),
+                keyboardOpen: false
+            )
+            guard case .stacked(let maxH) = layout else {
+                Issue.record("expected stacked on Duo unfolded portrait 669x\(height), got \(layout)")
+                return
+            }
+            // Full-width 16:9 (669 * 9 / 16 = 376.3125) without pillarboxing
+            #expect(maxH == CGFloat(669) * 9 / 16)
+        }
+    }
+
+    @Test("Duo unfolded portrait transitions to side-by-side when keyboard or emote picker opens")
+    func duoUnfoldedPortraitKeyboardOpen() {
+        // Inline emote picker open (full portrait container height)
+        let emotePickerLayout = TwitchWatchLayout.resolve(
+            isWideShape: false,
+            size: CGSize(width: 669, height: 951),
+            keyboardOpen: true
+        )
+        #expect(emotePickerLayout == .sideBySide(chatWidth: 281))
+
+        // Software keyboard open (container shrunk vertically to ~600 pt or ~560 pt)
+        for shrunkHeight in [CGFloat(600), CGFloat(560)] {
+            let keyboardLayout = TwitchWatchLayout.resolve(
+                isWideShape: false,
+                size: CGSize(width: 669, height: shrunkHeight),
+                keyboardOpen: true
+            )
+            #expect(keyboardLayout == .sideBySide(chatWidth: 281))
+        }
+    }
+
+    @Test("Duo unfolded landscape stays side-by-side regardless of keyboard state")
+    func duoUnfoldedLandscape() {
+        for keyboardOpen in [false, true] {
+            let wideShapeLayout = TwitchWatchLayout.resolve(
+                isWideShape: true,
+                size: CGSize(width: 951, height: 669),
+                keyboardOpen: keyboardOpen
+            )
+            #expect(wideShapeLayout == .sideBySide(chatWidth: 399))
+
+            // Even with isWideShape == false, landscape aspect ratio keeps side-by-side
+            let aspectLayout = TwitchWatchLayout.resolve(
+                isWideShape: false,
+                size: CGSize(width: 951, height: 669),
+                keyboardOpen: keyboardOpen
+            )
+            #expect(aspectLayout == .sideBySide(chatWidth: 399))
+        }
+    }
+
+    @Test("iPad portrait stacks full-width 16:9 at rest and shifts side-by-side while typing")
+    func padPortraitAndKeyboard() {
+        let resting = TwitchWatchLayout.resolve(
+            isWideShape: false,
+            size: CGSize(width: 768, height: 1024),
+            keyboardOpen: false
+        )
+        #expect(resting == .stacked(videoMaxHeight: CGFloat(768) * 9 / 16))
+
+        let typing = TwitchWatchLayout.resolve(
+            isWideShape: false,
+            size: CGSize(width: 768, height: 680),
+            keyboardOpen: true
+        )
+        #expect(typing == .sideBySide(chatWidth: 323))
     }
 
     @Test("landscape single-screen iPhone sheet automatically uses side-by-side layout")
@@ -143,5 +227,54 @@ struct TwitchWatchLayoutTests {
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: true, emotePickerOpen: false))
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: false, emotePickerOpen: true))
         #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: false, keyboardOpen: false, emotePickerOpen: false))
+    }
+
+    @Test("fullscreen hides pane chrome, system toolbar, and chat while optionally showing floating buttons")
+    func fullscreenLayoutAndOverlayRules() {
+        // Chrome header: hidden whenever single-focus glass HUD owns the screen OR stream is fullscreen.
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: false, isFullscreen: true))
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: true, isFullscreen: true))
+        #expect(TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: true, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldHideChromeHeader(ownsGlassHUD: false, isFullscreen: false))
+
+        // System toolbar: visible for glass HUD only when NOT in fullscreen.
+        #expect(TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: true, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: true, isFullscreen: true))
+        #expect(!TwitchWatchLayout.shouldShowSystemToolbar(ownsGlassHUD: false, isFullscreen: false))
+
+        // Chat visibility pauses while fullscreen, minimized to bar, or hidden.
+        #expect(TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: true))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: true, isPaneHidden: false, isFullscreen: false))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: true, isFullscreen: false))
+
+        // Optional fullscreen buttons + system overlay hiding (status bar / home indicator).
+        #expect(TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: true, buttonsVisible: true))
+        #expect(!TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: true, buttonsVisible: false))
+        #expect(!TwitchWatchLayout.shouldShowFullscreenButtons(isFullscreen: false, buttonsVisible: true))
+
+        #expect(TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: true, buttonsVisible: false))
+        #expect(!TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: true, buttonsVisible: true))
+        #expect(!TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: false, buttonsVisible: false))
+    }
+
+    @MainActor
+    @Test("twitchFullscreenShowButtons defaults to true and persists across toggles")
+    func fullscreenShowButtonsSettingPersists() {
+        let suiteName = "TwitchWatchLayoutTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults, keychain: .memory())
+        #expect(settings.twitchFullscreenShowButtons == true)
+
+        settings.twitchFullscreenShowButtons = false
+        #expect(settings.twitchFullscreenShowButtons == false)
+
+        let reloaded = Settings(defaults: defaults, keychain: .memory())
+        #expect(reloaded.twitchFullscreenShowButtons == false)
+
+        reloaded.twitchFullscreenShowButtons = true
+        #expect(reloaded.twitchFullscreenShowButtons == true)
     }
 }
