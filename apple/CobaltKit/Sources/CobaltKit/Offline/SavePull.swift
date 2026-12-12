@@ -729,9 +729,14 @@ extension AppModel {
 
     /// Free bytes on the volume `url` is on (what the system would let an app use: purgeable space counts); nil when unknown.
     nonisolated static func freeBytes(at url: URL) -> Int64? {
+        #if !os(tvOS)
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
         return values?.volumeAvailableCapacity.map { Int64($0) }
+        #else
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map { Int64($0) }
+        #endif
     }
 
     /// Notes the uploads this Mac makes as they are accepted, so the pull never brings one back (an image upload leaves no

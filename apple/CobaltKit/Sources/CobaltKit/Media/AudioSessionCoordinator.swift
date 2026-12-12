@@ -42,7 +42,7 @@ public protocol AudioSessionBackend: Sendable {
 
 private struct SystemAudioSessionBackend: AudioSessionBackend {
     func setAmbientCategory() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let session = AVAudioSession.sharedInstance()
         if session.category != .ambient {
             try? session.setCategory(.ambient, mode: .default)
@@ -51,7 +51,7 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
     }
 
     func setPlaybackCategoryAndActivate() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback, options: [])
         try? session.setActive(true)
@@ -59,7 +59,7 @@ private struct SystemAudioSessionBackend: AudioSessionBackend {
     }
 
     func deactivateToAmbient(notifyOthers: Bool) {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.ambient, mode: .default)
         try? session.setActive(false, options: notifyOthers ? .notifyOthersOnDeactivation : [])
@@ -239,7 +239,7 @@ public final class AudioSessionCoordinator: @unchecked Sendable {
     }
 
     private func registerSystemNotifications() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let nc = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
 

@@ -1,5 +1,7 @@
 import Foundation
+#if !os(tvOS)
 import Photos
+#endif
 
 #if canImport(UIKit)
 import UIKit
@@ -17,7 +19,7 @@ protocol Clipboard: AnyObject {
 @MainActor
 final class SystemClipboard: Clipboard {
     func copy(_ text: String) {
-        #if canImport(UIKit)
+        #if canImport(UIKit) && !os(tvOS)
         UIPasteboard.general.string = text
         #elseif canImport(AppKit)
         NSPasteboard.general.clearContents()
@@ -142,6 +144,14 @@ private final class AssetIDBox: @unchecked Sendable {
     func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+#if os(tvOS)
+struct SystemPhotoLibrary: PhotoLibrary {
+    func status() -> PhotosAccess { .denied }
+    func requestAccess() async -> PhotosAccess { .denied }
+    @discardableResult
+    func add(fileURL: URL, isImage: Bool) async throws -> String? { throw PhotosError.denied }
+}
+#else
 struct SystemPhotoLibrary: PhotoLibrary {
     private static func access(_ s: PHAuthorizationStatus) -> PhotosAccess {
         switch s {
@@ -246,6 +256,7 @@ struct SystemPhotoLibrary: PhotoLibrary {
         }
     }
 }
+#endif
 
 /// "save to photos". The old version asked for permission with `requestAuthorization` and treated any
 /// answer but "authorized" as a refusal; inside a share extension that call can answer
@@ -269,8 +280,10 @@ struct SystemPhotosSaver: PhotosSaver {
             // Photos says "not authorized" with a PHPhotosError of its own when the answer it was
             // asked for was "no".
             let code = (error as NSError).code
+            #if !os(tvOS)
             if (error as NSError).domain == PHPhotosErrorDomain, code == PHPhotosError.accessUserDenied.rawValue
                 || code == PHPhotosError.accessRestricted.rawValue { throw PhotosError.denied }
+            #endif
             throw PhotosError.failed(code: code)
         }
     }
@@ -279,6 +292,10 @@ struct SystemPhotosSaver: PhotosSaver {
 /// The PHPhotosError number inside whatever a PhotoKit call threw.
 func photosErrorCode(_ error: any Error) -> Int? {
     if let e = error as? PhotosError, case .failed(let code) = e { return code }
+    #if !os(tvOS)
     let ns = error as NSError
     return ns.domain == PHPhotosErrorDomain ? ns.code : nil
+    #else
+    return nil
+    #endif
 }

@@ -217,7 +217,7 @@ public final class AppLifecycle {
                 MainActor.assumeIsolated { self?.feed(event) }
             })
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         watch("UIApplicationDidBecomeActiveNotification", .becameActive)
         watch("UIApplicationWillResignActiveNotification", .willResignActive)
         watch("UIApplicationWillEnterForegroundNotification", .willEnterForeground)

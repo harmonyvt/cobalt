@@ -14,6 +14,7 @@ options:
   deploymentTarget:
     iOS: "26.0"
     macOS: "26.0"
+    tvOS: "26.0"
 
 configFiles:
   Debug: Config/Signing.xcconfig
@@ -413,3 +414,42 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         TEST_TARGET_NAME: Cobalt
         GENERATE_INFOPLIST_FILE: YES
+
+  # Native Apple TV app (tvOS): Stage Ambient Wallpaper + Multi-Stream Watch (1-4 streams) with merged read-only chat
+  # and full 7TV/BTTV/FFZ/Twitch emotes & 7TV name paints. Reuses CobaltKit directly with zero WebKit dependencies.
+  CobaltTV:
+    type: application
+    supportedDestinations: [tvOS]
+    sources:
+      - path: CobaltTV
+      - path: Cobalt/Resources/Fonts
+        buildPhase: resources
+      - path: Cobalt/Screens/Twitch/SevenTvPaintShader.metal
+      - path: Cobalt/Shared/LifecycleValue.swift
+    dependencies:
+      - package: CobaltKit
+    info:
+      path: Config/CobaltTV-Info.plist
+      properties:
+        CFBundleDisplayName: capystore
+        CFBundleName: capystore
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIAppFonts:
+          - IBMPlexMono-Regular.ttf
+          - IBMPlexMono-Medium.ttf
+          - IBMPlexMono-SemiBold.ttf
+        UILaunchScreen: {}
+    settings:
+      base:
+        PRODUCT_NAME: CobaltTV
+        PRODUCT_MODULE_NAME: CobaltTV
+        PRODUCT_BUNDLE_IDENTIFIER: com.capybaraharmony.cobalt
+        TARGETED_DEVICE_FAMILY: "3"
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        CODE_SIGN_ENTITLEMENTS: Config/CobaltTV.entitlements
+        ENABLE_PREVIEWS: YES

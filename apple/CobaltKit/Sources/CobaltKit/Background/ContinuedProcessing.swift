@@ -189,6 +189,7 @@ protocol WaitingNoticePosting: Sendable {
 
 extension SystemNotifier: WaitingNoticePosting {
     func postWaiting(_ notice: WaitingNotice) async {
+        #if !os(tvOS)
         guard Notifications.runsInApp else { return }
         let content = UNMutableNotificationContent()
         content.title = notice.title
@@ -199,12 +200,17 @@ extension SystemNotifier: WaitingNoticePosting {
         // one at a time: a second one replaces the first
         try? await UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: WaitingNotice.identifier, content: content, trigger: nil))
+        #else
+        _ = notice
+        #endif
     }
 
     func clearWaiting() async {
+        #if !os(tvOS)
         guard Notifications.runsInApp else { return }
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [WaitingNotice.identifier])
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [WaitingNotice.identifier])
+        #endif
     }
 }
 

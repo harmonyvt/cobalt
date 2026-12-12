@@ -1,3 +1,4 @@
+#if canImport(WebKit)
 import Foundation
 
 /// Production `UnkernelRuntime` backed by ONE off-screen `WKWebView` (`WebKitUnkernelHost`) and
@@ -911,3 +912,4 @@ private struct SmokeReportWire: Decodable {
         )
     }
 }
+#endif

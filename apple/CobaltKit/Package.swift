@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "CobaltKit",
-    platforms: [.iOS(.v26), .macOS(.v26)],
+    platforms: [.iOS(.v26), .macOS(.v26), .tvOS(.v26)],
     products: [
         .library(name: "CobaltKit", targets: ["CobaltKit"]),
     ],

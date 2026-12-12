@@ -19,6 +19,9 @@
 #   mac testflight [testflight.sh options] [--commit <ref>]
 #                      archive the sandboxed Mac app for App Store Connect and upload it to TestFlight
 #                      (deploy/apple/testflight.sh --mac; --dry-run exports a signed pkg and uploads nothing)
+#   tvos testflight [testflight.sh options] [--commit <ref>]
+#                      archive the Apple TV app (CobaltTV) for App Store Connect and upload it to TestFlight
+#                      (deploy/apple/testflight.sh --tvos; --dry-run exports a signed ipa and uploads nothing)
 #   api [--dry-run]    deploy the API Worker + container (prepare-git-info.sh, then cf deploy)
 #   web [--dry-run]    build the web app and deploy the web Worker (build-web.sh, then cf deploy)
 #
@@ -165,6 +168,12 @@ case "$target" in
         case "${1:-}" in
             testflight) shift; ios_release testflight.sh --mac "$@" ;;
             *) exec "$HERE/apple/mac-install.sh" "$@" ;;
+        esac
+        ;;
+    tvos)
+        case "${1:-}" in
+            testflight) shift; ios_release testflight.sh --tvos "$@" ;;
+            *) die "tvos only supports: deploy/cobalt-deploy tvos testflight [--dry-run]" ;;
         esac
         ;;
     api)

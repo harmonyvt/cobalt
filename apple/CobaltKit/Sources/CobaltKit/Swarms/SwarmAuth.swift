@@ -18,7 +18,7 @@ public struct LocalOwnerCheck: OwnerCheck {
     public init() {}
 
     public func confirm(reason: String) async -> Bool {
-        #if canImport(LocalAuthentication)
+        #if canImport(LocalAuthentication) && !os(tvOS)
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {

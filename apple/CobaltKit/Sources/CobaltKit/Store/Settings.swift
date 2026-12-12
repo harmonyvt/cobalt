@@ -16,7 +16,7 @@ enum AppGroup {
     static let id = "group.com.capybaraharmony.cobalt"
 
     static func containerURL() -> URL? {
-        #if os(macOS)
+        #if os(macOS) || os(tvOS)
         return nil
         #else
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id)
@@ -32,7 +32,7 @@ enum AppGroup {
             return UserDefaults(suiteName: "cobalt.sandbox.\(String(hash, radix: 16))") ?? .standard
         }
         #endif
-        #if os(macOS)
+        #if os(macOS) || os(tvOS)
         return .standard
         #else
         return UserDefaults(suiteName: id) ?? .standard
@@ -123,7 +123,7 @@ enum AppGroup {
     /// The Mac has no extension and never opens the group container (that triggers the "access data
     /// from other apps" prompt).
     static var usesGroup: Bool {
-        #if os(macOS)
+        #if os(macOS) || os(tvOS)
         return false
         #else
         return true

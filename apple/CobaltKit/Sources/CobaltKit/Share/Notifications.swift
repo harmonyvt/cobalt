@@ -56,10 +56,12 @@ enum Notifications {
     /// without a notification center, which does not exist outside an app bundle).
     static func request(_ kind: Kind, jobID: UUID, session: String? = nil) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
+        #if !os(tvOS)
         content.title = kind.title
         content.sound = .default
         content.threadIdentifier = "cobalt-jobs"
         content.userInfo = ["url": url(for: kind, jobID: jobID, session: session)]
+        #endif
         // one notification per job and kind: posting it again replaces the first
         return UNNotificationRequest(identifier: identifier(kind, jobID: jobID), content: content, trigger: nil)
     }
@@ -67,9 +69,13 @@ enum Notifications {
     /// The app took the job over: its notifications have nothing left to say. (Never called in
     /// previews or tests: there is no notification center outside an app bundle.)
     static func clear(jobID: UUID) {
+        #if !os(tvOS)
         let ids = Kind.allCases.map { identifier($0, jobID: jobID) }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+        #else
+        _ = jobID
+        #endif
     }
 
     static func identifier(_ kind: Kind, jobID: UUID) -> String { "job-\(jobID.uuidString)-\(kind.rawValue)" }
@@ -93,11 +99,15 @@ enum Notifications {
     /// `making a slideshow webp · <label>` under it (CONTRACT-GALLERY.md 1.12).
     static func instantSavingRequest(job: UUID, title: String, body: String) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
+        #if !os(tvOS)
         content.title = title
         content.body = body
         content.threadIdentifier = "cobalt-saves"
         content.interruptionLevel = .passive
         content.userInfo = ["url": openURL]
+        #else
+        _ = (title, body)
+        #endif
         return UNNotificationRequest(identifier: instantIdentifier(job), content: content, trigger: nil)
     }
 
@@ -105,6 +115,7 @@ enum Notifications {
     /// session exists, so the server will not say). Opens capystore.
     static func instantFailedRequest(link: URL?, status: Int?) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
+        #if !os(tvOS)
         content.title = "capystore couldn't start that save"
         var parts: [String] = []
         if let link, let info = LinkInfo(link) { parts.append("\(info.service) · \(info.ref)") }
@@ -113,6 +124,9 @@ enum Notifications {
         content.sound = .default
         content.threadIdentifier = "cobalt-saves"
         content.userInfo = ["url": openURL]
+        #else
+        _ = (link, status)
+        #endif
         return UNNotificationRequest(identifier: "instant-failed-\(UUID().uuidString.lowercased())", content: content, trigger: nil)
     }
 
@@ -126,11 +140,15 @@ enum Notifications {
 
     static func uploadFailedRequest(name: String, status: Int?) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
+        #if !os(tvOS)
         content.title = "capystore couldn't upload \(name)"
         content.body = uploadFailedReason(status: status)
         content.sound = .default
         content.threadIdentifier = "cobalt-saves"
         content.userInfo = ["url": openURL]
+        #else
+        _ = (name, status)
+        #endif
         return UNNotificationRequest(identifier: "instant-failed-\(UUID().uuidString.lowercased())", content: content, trigger: nil)
     }
 
@@ -178,20 +196,26 @@ enum Notifications {
     }
 
     static func removeInstantSaving(job: UUID) {
+        #if !os(tvOS)
         guard runsInApp || Bundle.main.bundleURL.pathExtension == "appex" else { return }
         let id = instantIdentifier(job)
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        #else
+        _ = job
+        #endif
     }
 
     /// The app is in front: every "saving to capystore" the extension left has said what it had to say.
     static func clearInstantSaving() {
+        #if !os(tvOS)
         guard runsInApp else { return }
         let center = UNUserNotificationCenter.current()
         Task {
             let ids = await center.deliveredNotifications().map(\.request.identifier).filter { $0.hasPrefix(instantPrefix) && !$0.hasPrefix("instant-failed-") }
             if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
         }
+        #endif
     }
 
     static func postInstantFailed(link: URL?, status: Int?) async {
@@ -206,9 +230,11 @@ enum Notifications {
     /// its prompt once, and a later call after "don't allow" does nothing. The app's `AlertsPromptSheet` can also ask
     /// shortly after launch, but only from its "turn on" button, never by itself.
     static func requestAuthorizationIfNeeded() async {
+        #if !os(tvOS)
         let center = UNUserNotificationCenter.current()
         guard await center.notificationSettings().authorizationStatus == .notDetermined else { return }
         _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        #endif
     }
 
     /// `userInfo["url"]` is the `cobalt-apple://job/<uuid>` link the app opens on tap.

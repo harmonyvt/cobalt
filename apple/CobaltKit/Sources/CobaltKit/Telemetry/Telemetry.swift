@@ -1,6 +1,6 @@
 import Foundation
 import Synchronization
-#if canImport(MetricKit)
+#if canImport(MetricKit) && !os(tvOS)
 import MetricKit
 #endif
 
@@ -159,7 +159,7 @@ final class TelemetryRuntime: Sendable {
     func armCrashCapture() {
         collectUncleanExit()
         installExceptionBreadcrumb()
-        #if canImport(MetricKit)
+        #if canImport(MetricKit) && !os(tvOS)
         let subscriber = MetricKitSubscriber(runtime: self)
         Self.subscriber.withLock { $0 = subscriber }
         MXMetricManager.shared.add(subscriber)
@@ -210,7 +210,7 @@ final class TelemetryRuntime: Sendable {
     }
 }
 
-#if canImport(MetricKit)
+#if canImport(MetricKit) && !os(tvOS)
 /// MetricKit hands over the diagnostics of earlier runs (a day late at worst): crashes, hangs, CPU and
 /// disk-write exceptions, slow launches. Each goes into the crash store as its own record with its JSON
 /// untouched.

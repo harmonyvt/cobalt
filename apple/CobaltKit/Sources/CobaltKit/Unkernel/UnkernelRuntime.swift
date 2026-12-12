@@ -947,6 +947,7 @@ public enum UnkernelRuntimeFactory {
         allowLanEgress: Bool = false
     ) -> any UnkernelRuntime {
         let resolvedRoot = resourcesRoot ?? defaultResourcesRoot()
+        #if canImport(WebKit)
         if #available(iOS 27, macOS 27, *) {
             return WebKitUnkernelRuntime(
                 resourcesRoot: resolvedRoot,
@@ -954,8 +955,9 @@ public enum UnkernelRuntimeFactory {
                 blockSearchDirectories: blockSearchDirectories,
                 allowLanEgress: allowLanEgress
             )
-        } else {
-            return UnsupportedUnkernelRuntime()
         }
+        #endif
+        _ = (resolvedRoot, nineP, blockSearchDirectories, allowLanEgress)
+        return UnsupportedUnkernelRuntime()
     }
 }

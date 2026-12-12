@@ -424,7 +424,7 @@ public struct SystemShortcutClipboard: ShortcutClipboard {
     public init() {}
 
     public func text() -> String? {
-        #if canImport(UIKit)
+        #if canImport(UIKit) && !os(tvOS)
         return UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString
         #elseif canImport(AppKit)
         return NSPasteboard.general.string(forType: .string)

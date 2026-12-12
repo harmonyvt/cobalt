@@ -77,7 +77,12 @@ extension ShareInbox {
             guard let type = uploadTypeIdentifier(for: provider),
                   let copied = await copyFile(provider, type: type, into: dir, stem: "\(UploadLabel.storedPrefix)\(job.uuidString.lowercased())-\(index)")
             else { unsupported += 1; continue }
-            if let file = finish(copied.url, suggested: provider.suggestedName, systemName: copied.systemName) {
+            #if os(tvOS)
+            let suggestedName: String? = nil
+            #else
+            let suggestedName = provider.suggestedName
+            #endif
+            if let file = finish(copied.url, suggested: suggestedName, systemName: copied.systemName) {
                 files.append(file)
             } else {
                 try? FileManager.default.removeItem(at: copied.url)

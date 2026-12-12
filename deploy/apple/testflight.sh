@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Archive the capystore app signed for App Store Connect and upload it to TestFlight (iOS, or the Mac with --mac).
+# Archive the capystore app signed for App Store Connect and upload it to TestFlight (iOS, Mac with --mac, or Apple TV with --tvos).
 #
-# Usage: deploy/apple/testflight.sh [--mac] [--dry-run] [--build <n>] [--keep-archive] [--no-launch-gate]
+# Usage: deploy/apple/testflight.sh [--mac|--tvos] [--dry-run] [--build <n>] [--keep-archive] [--no-launch-gate]
 #
 #   --mac            the Mac app (sandboxed, a signed .pkg) instead of the iOS app; same app record (universal purchase)
+#   --tvos           the Apple TV app (CobaltTV, a signed .ipa) instead of the iOS app; same app record (universal purchase)
 #   --dry-run        archive and export a signed App Store ipa (or pkg) into apple/.build/testflight/; upload nothing
 #   --build <n>      use this build number (default: one past the newest build of the Feather source, the TestFlight
 #                    log and apple/project.yml, so both channels share one rising build number)
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
         --mac|--macos) PLATFORM=mac ;;
+        --tvos|--appletv) PLATFORM=tvos ;;
         --keep-archive) KEEP_ARCHIVE=1 ;;
         --no-launch-gate) LAUNCH_GATE=0 ;;
         --build)
@@ -138,9 +140,11 @@ else
 fi
 
 if [ "$PLATFORM" = mac ]; then
-    DESTINATION='generic/platform=macOS'; LABEL="Mac"; KIND=pkg; TAG="mac-"
+    DESTINATION='generic/platform=macOS'; SCHEME="Cobalt"; APP_NAME="cobalt.app"; LABEL="Mac"; KIND=pkg; TAG="mac-"
+elif [ "$PLATFORM" = tvos ]; then
+    DESTINATION='generic/platform=tvOS'; SCHEME="CobaltTV"; APP_NAME="CobaltTV.app"; LABEL="Apple TV"; KIND=ipa; TAG="tvos-"
 else
-    DESTINATION='generic/platform=iOS'; LABEL="iOS"; KIND=ipa; TAG=""
+    DESTINATION='generic/platform=iOS'; SCHEME="Cobalt"; APP_NAME="cobalt.app"; LABEL="iOS"; KIND=ipa; TAG=""
 fi
 
 OUT="$APPLE/.build/testflight"
@@ -159,8 +163,24 @@ step "xcodegen generate"
 
 # The gate builds and launches the Release app from the project xcodegen just wrote; a launch crash stops the upload.
 if [ "$LAUNCH_GATE" -eq 1 ]; then
-    step "launch gate ($PLATFORM)"
-    "$ROOT/deploy/apple/launch-gate.sh" "$PLATFORM" || die "the launch gate failed; nothing was archived (--no-launch-gate skips it)"
+    if [ "$PLATFORM" = tvos ]; then
+        step "Release build check (tvOS Simulator)"
+        if ! xcodebuild \
+            -project "$APPLE/Cobalt.xcodeproj" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=tvOS Simulator' \
+            -derivedDataPath "$APPLE/.build/gate-tvos" \
+            CODE_SIGNING_ALLOWED=NO \
+            build >"$OUT/gate-tvos.log" 2>&1; then
+            tail -n 40 "$OUT/gate-tvos.log" >&2
+            die "Release tvOS Simulator build check failed; full log: $OUT/gate-tvos.log"
+        fi
+        tail -n 2 "$OUT/gate-tvos.log"
+    else
+        step "launch gate ($PLATFORM)"
+        "$ROOT/deploy/apple/launch-gate.sh" "$PLATFORM" || die "the launch gate failed; nothing was archived (--no-launch-gate skips it)"
+    fi
 else
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
     echo "WARNING: --no-launch-gate: this build was NOT launched before archiving." >&2
@@ -168,24 +188,30 @@ else
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
 fi
 
+ARCHIVE_SIGN_ARGS=(DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic)
+if [ "$PLATFORM" = tvos ]; then
+    # Archive unsigned so tvOS builds don't require a registered Apple TV UDID for a Development profile;
+    # xcodebuild -exportArchive applies automatic App Store Connect Distribution signing cleanly.
+    ARCHIVE_SIGN_ARGS+=(CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO)
+fi
+
 step "xcodebuild archive (Release, signed by team $TEAM_ID)"
 if ! xcodebuild \
     -project "$APPLE/Cobalt.xcodeproj" \
-    -scheme Cobalt \
+    -scheme "$SCHEME" \
     -configuration Release \
     -destination "$DESTINATION" \
     -archivePath "$ARCHIVE" \
     "${AUTH[@]}" \
-    DEVELOPMENT_TEAM="$TEAM_ID" \
-    CODE_SIGN_STYLE=Automatic \
+    "${ARCHIVE_SIGN_ARGS[@]}" \
     CURRENT_PROJECT_VERSION="$BUILD" \
     archive >"$LOG" 2>&1; then
     tail -n 40 "$LOG" >&2
     die "archive failed; full log: $LOG"
 fi
 tail -n 2 "$LOG"
-APP="$ARCHIVE/Products/Applications/cobalt.app"
-[ -d "$APP" ] || die "archive finished but cobalt.app is missing from it"
+APP="$ARCHIVE/Products/Applications/$APP_NAME"
+[ -d "$APP" ] || die "archive finished but $APP_NAME is missing from it"
 
 if [ "$PLATFORM" = mac ]; then
     # DEBUG-only launch switches must not ship, and a Mac App Store build must be sandboxed (TestFlight refuses it

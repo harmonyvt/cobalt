@@ -1,3 +1,4 @@
+#if canImport(WebKit)
 import Foundation
 import WebKit
 #if os(iOS)
@@ -210,3 +211,4 @@ final class WebKitUnkernelHost: NSObject, WKNavigationDelegate {
         onWebContentTerminated("WKWebView WebContent process terminated (Jetsam / OOM)")
     }
 }
+#endif

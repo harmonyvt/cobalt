@@ -545,7 +545,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
     init() {
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
         synchronizer.addRenderer(audioRenderer)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         #endif
         registerNotifications()

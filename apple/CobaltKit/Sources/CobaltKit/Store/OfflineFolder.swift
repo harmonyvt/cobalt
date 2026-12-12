@@ -276,12 +276,16 @@ struct SystemFileOps: OfflineFileOps {
     func remove(_ url: URL) throws { try FileManager.default.removeItem(at: url) }
 
     func removeVisible(_ url: URL) throws {
+        #if os(tvOS)
+        return try FileManager.default.removeItem(at: url)
+        #else
         guard mode == .macFolder else { return try FileManager.default.removeItem(at: url) }
         do {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         } catch let error as CocoaError where error.code == .featureUnsupported {
             throw OfflineTrashUnavailable()                           // a volume with no Trash: the file stays, and the owner is told
         }
+        #endif
     }
 
     func checkpoint(_ step: OfflineMoveStep) throws {}

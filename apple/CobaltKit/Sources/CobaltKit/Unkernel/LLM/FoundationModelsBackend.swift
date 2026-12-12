@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(FoundationModels)
+#if canImport(FoundationModels) && !os(tvOS)
 import FoundationModels
 #endif
 #if canImport(ImageIO)
@@ -32,7 +32,7 @@ public struct UnavailableAppleModelBackend: UnkernelAppleModelBackend {
 /// Constructs the platform-appropriate default `UnkernelAppleModelBackend`.
 public enum UnkernelAppleModelBackendFactory {
     public static func makeDefault() -> any UnkernelAppleModelBackend {
-        #if canImport(FoundationModels)
+        #if canImport(FoundationModels) && !os(tvOS)
         if #available(iOS 27.0, macOS 27.0, *) {
             return FoundationModelsBackend()
         }
@@ -43,7 +43,7 @@ public enum UnkernelAppleModelBackendFactory {
 
 // MARK: - FoundationModels 27.0+ Implementation
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels) && !os(tvOS)
 
 /// Converts OpenAI tool / response JSON Schemas into Apple `DynamicGenerationSchema` and `GenerationSchema`.
 @available(iOS 26.0, macOS 26.0, *)

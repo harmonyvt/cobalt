@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(MetricKit)
+#if canImport(MetricKit) && !os(tvOS)
 import MetricKit
 
 /// MetricKit's daily metric payload, flattened to the numbers worth a chart: how smooth scrolling was, how slow

@@ -408,7 +408,11 @@ enum ShareInbox {
     /// Copies with `FileManager` inside the handler (the system deletes its temp file right after);
     /// never through `Data`, the extension has ~120 MB.
     private static func copyMovie(_ provider: NSItemProvider, into dir: URL) async -> URL? {
+        #if os(tvOS)
+        let suggested: String? = nil
+        #else
         let suggested = provider.suggestedName
+        #endif
         return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
             _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { source, _ in
                 guard let source else { continuation.resume(returning: nil); return }

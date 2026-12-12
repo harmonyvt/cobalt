@@ -709,11 +709,13 @@ public enum LocalModelDiskHelper: Sendable {
     }
 
     public static func availableDiskBytes(at directory: URL) -> Int64? {
+        #if !os(tvOS)
         if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let bytes = values.volumeAvailableCapacityForImportantUsage,
            bytes > 0 {
             return bytes
         }
+        #endif
         if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
            let bytes = values.volumeAvailableCapacity {
             return Int64(bytes)
