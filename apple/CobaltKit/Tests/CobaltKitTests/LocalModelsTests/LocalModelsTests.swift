@@ -852,4 +852,371 @@ struct LocalModelsTests {
         #expect(root["providers"]?.objectValue?["anthropic"]?.objectValue?["api_key"]?.stringValue == "sk-ant-secret")
         #expect(root["providers"]?.objectValue?["on-device-mlx"]?.objectValue?["base_url"]?.stringValue == "http://127.0.0.1:11435/mlx/v1")
     }
+
+    @Test("LocalModelPromptFormatter normalizes developer/extra system roles, tool_call args, and user query for Qwen3.5/Bonsai")
+    func promptNormalizationForQwen35AndBonsai() throws {
+        let messages: [OpenAIMessage] = [
+            OpenAIMessage(role: "developer", content: .text("Primary fx instructions.")),
+            OpenAIMessage(role: "system", content: .text("Workspace is /mnt/io.")),
+            OpenAIMessage(role: "user", content: .parts([
+                OpenAIMessageContentPart(type: "text", text: "List files"),
+                OpenAIMessageContentPart(type: "image_url", imageUrl: OpenAIImageURL(url: "data:image/png;base64,AAA")),
+            ])),
+            OpenAIMessage(role: "system", content: .text("Late system reminder.")),
+            OpenAIMessage(
+                role: "assistant",
+                content: .text(""),
+                toolCalls: [
+                    OpenAIToolCall(
+                        id: "call_1",
+                        type: "function",
+                        function: OpenAIFunctionCall(name: "bash", arguments: #"{"cmd":"ls -la","unused":null}"#)
+                    ),
+                ]
+            ),
+            OpenAIMessage(role: "function", content: .text("file.txt"), name: "bash", toolCallId: "call_1"),
+        ]
+
+        let normalized = LocalModelPromptFormatter.normalizeMessages(messages)
+        // Single leading system message containing all developer + system parts in order.
+        #expect(normalized.first?.role == "system")
+        #expect(normalized.first?.content == "Primary fx instructions.\n\nWorkspace is /mnt/io.\n\nLate system reminder.")
+        #expect(normalized.filter { $0.role == "system" }.count == 1)
+        #expect(normalized.filter { $0.role == "developer" }.isEmpty)
+
+        // User message flattens multimodal parts.
+        #expect(normalized[1].role == "user")
+        #expect(normalized[1].content == "List files\n[image attached]")
+
+        // Assistant tool_calls arguments parsed into sanitized dictionary (no null, not a raw string).
+        #expect(normalized[2].role == "assistant")
+        let call = try #require(normalized[2].toolCalls?.first)
+        #expect(call.name == "bash")
+        #expect(call.arguments["cmd"] == .string("ls -la"))
+        #expect(call.arguments["unused"] == nil)
+        let dict = normalized[2].toTemplateDictionary()
+        let rawCalls = try #require(dict["tool_calls"] as? [[String: any Sendable]])
+        let rawFn = try #require(rawCalls.first?["function"] as? [String: any Sendable])
+        let rawArgs = try #require(rawFn["arguments"] as? [String: any Sendable])
+        #expect(rawArgs["cmd"] as? String == "ls -la")
+
+        // Legacy `function` role mapped to `tool`.
+        #expect(normalized[3].role == "tool")
+        #expect(normalized[3].toolCallId == "call_1")
+
+        // System-only or tool-response-only messages still produce a qualifying user query.
+        let systemOnly = LocalModelPromptFormatter.normalizeMessages([
+            OpenAIMessage(role: "developer", content: .text("Only instructions.")),
+        ])
+        #expect(systemOnly.map(\.role) == ["system", "user"])
+        #expect(!systemOnly[1].content.isEmpty)
+
+        let toolResponseOnly = LocalModelPromptFormatter.normalizeMessages([
+            OpenAIMessage(role: "user", content: .text("<tool_response>\n42\n</tool_response>")),
+        ])
+        #expect(toolResponseOnly.count == 1)
+        #expect(toolResponseOnly[0].role == "user")
+        #expect(!(toolResponseOnly[0].content.hasPrefix("<tool_response>") && toolResponseOnly[0].content.hasSuffix("</tool_response>")))
+    }
+
+    @Test("LocalModelPromptFormatter sanitizes NSNull/nulls out of tool schemas and builds ChatML fallback")
+    func toolSanitizationAndChatMLFallback() throws {
+        let tools: [OpenAITool] = [
+            OpenAITool(
+                type: "function",
+                function: OpenAIFunctionDefinition(
+                    name: "run_shell",
+                    description: "Run a shell command",
+                    parameters: [
+                        "type": .string("object"),
+                        "additionalProperties": .null,
+                        "properties": .object([
+                            "cmd": .object([
+                                "type": .string("string"),
+                                "default": .null,
+                                "enum": .array([.string("ls"), .null, .string("pwd")]),
+                            ]),
+                            "timeout": .double(.infinity),
+                        ]),
+                        "required": .array([.string("cmd")]),
+                    ]
+                )
+            ),
+        ]
+
+        let sanitized = try #require(LocalModelPromptFormatter.sanitizeTools(tools))
+        #expect(sanitized.count == 1)
+        let fn = try #require(sanitized[0]["function"] as? [String: any Sendable])
+        let params = try #require(fn["parameters"] as? [String: any Sendable])
+        #expect(params["additionalProperties"] == nil)
+        let props = try #require(params["properties"] as? [String: any Sendable])
+        let cmdProp = try #require(props["cmd"] as? [String: any Sendable])
+        #expect(cmdProp["default"] == nil)
+        let enumVals = try #require(cmdProp["enum"] as? [any Sendable])
+        #expect(enumVals.count == 2)
+        #expect(props["timeout"] as? Double == 0.0)
+        // Must serialize cleanly via JSONSerialization with zero NSNull.
+        #expect(JSONSerialization.isValidJSONObject(sanitized))
+
+        // ChatML fallback renders tools, system, user, and non-thinking prefix.
+        let msgs = LocalModelPromptFormatter.templateMessages(from: [
+            OpenAIMessage(role: "developer", content: .text("Be concise.")),
+            OpenAIMessage(role: "user", content: .text("Hi")),
+        ])
+        let chatML = LocalModelPromptFormatter.formatFallbackPrompt(
+            messages: msgs,
+            tools: sanitized,
+            additionalContext: ["enable_thinking": false],
+            supportsChatML: true
+        )
+        #expect(chatML.contains("<|im_start|>system\n# Tools"))
+        #expect(chatML.contains("run_shell"))
+        #expect(chatML.contains("Be concise."))
+        #expect(chatML.contains("<|im_start|>user\nHi<|im_end|>\n"))
+        #expect(chatML.hasSuffix("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+
+        // Strict alternation merges consecutive user turns and folds tool turns.
+        let strict = LocalModelPromptFormatter.normalizeForStrictAlternation([
+            ["role": "system", "content": "sys"],
+            ["role": "user", "content": "first"],
+            ["role": "user", "content": "second"],
+            ["role": "assistant", "content": "ok"],
+            ["role": "tool", "content": "result"],
+        ])
+        #expect(strict.map { $0["role"] as? String } == ["system", "user", "assistant", "user"])
+        #expect((strict[1]["content"] as? String) == "first\n\nsecond")
+    }
+
+    @Test("Jinja TemplateException extraction and fast-fail HTTP 422/400 status codes + live MLX phases")
+    func jinjaErrorClassificationFastFailHTTPAndLivePhases() async throws {
+        // Mirror `swift-jinja`'s `TemplateException` whose `message` property is internal (no LocalizedError).
+        struct TemplateException: Error {
+            var message: String?
+        }
+
+        let extracted = LocalModelPromptFormatter.extractReadableErrorMessage(
+            TemplateException(message: "Unexpected message role.")
+        )
+        #expect(extracted == "Chat template error: Unexpected message role.")
+        let classified = LocalModelPromptFormatter.classifyError(
+            TemplateException(message: "System message must be at the beginning.")
+        )
+        #expect(classified == .templateError("Chat template error: System message must be at the beginning."))
+        #expect(classified.httpStatus == 422)
+
+        let oomClassified = LocalModelPromptFormatter.classifyError(
+            NSError(domain: "MLX", code: 12, userInfo: [NSLocalizedDescriptionKey: "Not enough free process memory for model"])
+        )
+        #expect(oomClassified.httpStatus == 422)
+
+        // End-to-end UnkernelLLMServer test with failing Jinja backend -> must return HTTP 422 (non-retryable!), not 500.
+        struct FailingJinjaMLXBackend: LocalModelRuntimeBackend {
+            var isRuntimeSupported: Bool { true }
+            func loadedModelID() async -> String? { "ternary-bonsai-2-9b" }
+            func loadModel(descriptor: LocalModelDescriptor, directory: URL, options: LocalModelInferenceOptions) async throws {}
+            func unloadModel() async {}
+            func streamCompletion(
+                _ request: OpenAIChatCompletionRequest,
+                descriptor: LocalModelDescriptor,
+                directory: URL,
+                options: LocalModelInferenceOptions
+            ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.yield(.statusPhase(.preparingPrompt))
+                    continuation.finish(throwing: TemplateException(message: "Unexpected message role."))
+                }
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-mlx-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let descriptor = try #require(LocalModelCatalog.descriptor(for: "ternary-bonsai-2-9b"))
+        let server = UnkernelLLMServer(mlxBackend: FailingJinjaMLXBackend())
+        await server.configureMLX(descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions())
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // 1. Jinja failure returns HTTP 422 with real extracted message and sets phase == .failed.
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mlx/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(
+                model: "ternary-bonsai-2-9b",
+                messages: [OpenAIMessage(role: "user", content: .text("Hi"))],
+                stream: true
+            )
+        )
+        let (errData, errResp) = try await URLSession.shared.data(for: req)
+        let httpErr = try #require(errResp as? HTTPURLResponse)
+        #expect(httpErr.statusCode == 422)
+        let envelope = try JSONDecoder().decode(OpenAIErrorEnvelope.self, from: errData)
+        #expect(envelope.error.code == "chat_template_error")
+        #expect(envelope.error.message.contains("Unexpected message role."))
+
+        let failedStatus = await server.currentStatus()
+        #expect(failedStatus.mlxStatus.phase == .failed)
+        #expect(failedStatus.lastError?.contains("Unexpected message role.") == true)
+
+        // 2. Empty messages returns HTTP 400.
+        var emptyReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mlx/v1/chat/completions")!)
+        emptyReq.httpMethod = "POST"
+        emptyReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        emptyReq.httpBody = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(model: "ternary-bonsai-2-9b", messages: [], stream: true)
+        )
+        let (_, emptyResp) = try await URLSession.shared.data(for: emptyReq)
+        #expect((emptyResp as? HTTPURLResponse)?.statusCode == 400)
+
+        // 3. Successful phased MLX backend publishes loadingWeights -> preparingPrompt -> generating -> idle and clears lastError.
+        struct PhasedMLXBackend: LocalModelRuntimeBackend {
+            var isRuntimeSupported: Bool { true }
+            func loadedModelID() async -> String? { "ternary-bonsai-2-9b" }
+            func loadModel(descriptor: LocalModelDescriptor, directory: URL, options: LocalModelInferenceOptions) async throws {}
+            func unloadModel() async {}
+            func streamCompletion(
+                _ request: OpenAIChatCompletionRequest,
+                descriptor: LocalModelDescriptor,
+                directory: URL,
+                options: LocalModelInferenceOptions
+            ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    Task {
+                        continuation.yield(.statusPhase(.loadingWeights))
+                        try? await Task.sleep(for: .milliseconds(15))
+                        continuation.yield(.statusPhase(.preparingPrompt))
+                        try? await Task.sleep(for: .milliseconds(15))
+                        continuation.yield(.statusPhase(.generating))
+                        continuation.yield(.contentDelta("Hello!"))
+                        continuation.yield(.finish(reason: "stop"))
+                        continuation.finish()
+                    }
+                }
+            }
+        }
+
+        await server.setMLXBackend(PhasedMLXBackend())
+        let statusStream = await server.statusStream()
+        let observedPhases = Mutex<[LocalModelInferencePhase]>([])
+        let collector = Task {
+            for await snap in statusStream {
+                observedPhases.withLock { list in
+                    if list.last != snap.mlxStatus.phase {
+                        list.append(snap.mlxStatus.phase)
+                    }
+                }
+            }
+        }
+        defer { collector.cancel() }
+
+        let (okData, okResp) = try await URLSession.shared.data(for: req)
+        #expect((okResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: okData, as: UTF8.self).contains("Hello!"))
+
+        for _ in 0..<20 {
+            let finalSt = await server.currentStatus()
+            if finalSt.mlxStatus.phase == .idle && finalSt.lastError == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let okStatus = await server.currentStatus()
+        #expect(okStatus.mlxStatus.phase == .idle)
+        #expect(okStatus.lastError == nil)
+        let phases = observedPhases.withLock { $0 }
+        #expect(phases.contains(.loadingWeights))
+        #expect(phases.contains(.preparingPrompt))
+        #expect(phases.contains(.generating))
+        #expect(phases.last == .idle)
+    }
+
+    @Test("UnkernelACPClient surfaces real UnkernelLLMServer error when prompt times out")
+    func acpClientSurfacesLLMServerErrorOnTimeout() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-acp-llmerr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct FailingOOMBackend: LocalModelRuntimeBackend {
+            var isRuntimeSupported: Bool { true }
+            func loadedModelID() async -> String? { nil }
+            func loadModel(descriptor: LocalModelDescriptor, directory: URL, options: LocalModelInferenceOptions) async throws {}
+            func unloadModel() async {}
+            func streamCompletion(
+                _ request: OpenAIChatCompletionRequest,
+                descriptor: LocalModelDescriptor,
+                directory: URL,
+                options: LocalModelInferenceOptions
+            ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.finish(throwing: UnkernelLLMError.insufficientMemory("Not enough free process memory for Ternary Bonsai 2 (9B)."))
+                }
+            }
+        }
+
+        let descriptor = try #require(LocalModelCatalog.descriptor(for: "ternary-bonsai-2-9b"))
+        let server = UnkernelLLMServer(mlxBackend: FailingOOMBackend())
+        await server.configureMLX(descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions())
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // Trigger the server error so `server.currentLastError()` is populated.
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mlx/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(model: "ternary-bonsai-2-9b", messages: [OpenAIMessage.user("Hi")], stream: true)
+        )
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 422)
+
+        let bridge = try UnkernelNinePBridge(
+            ioRootURL: dir.appendingPathComponent("io", isDirectory: true),
+            libraryRootURL: dir.appendingPathComponent("library", isDirectory: true)
+        )
+        let runtime = PreviewUnkernelRuntime()
+        let engine = UnkernelEngine(runtime: runtime, nineP: bridge, autoRegisterLifecycle: false)
+        let client = UnkernelACPClient(
+            engine: engine,
+            llmServer: server,
+            requestTimeoutSeconds: 5,
+            promptTimeoutSeconds: 10,
+            firstActivityTimeoutSeconds: 0.15
+        )
+
+        await runtime.setACPSendHandler { [weak runtime] sessionId, line in
+            guard let runtime,
+                  let data = line.data(using: .utf8),
+                  let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = frame["method"] as? String
+            else { return }
+            func send(_ obj: [String: Any]) async {
+                guard let d = try? JSONSerialization.data(withJSONObject: obj),
+                      let s = String(data: d, encoding: .utf8)
+                else { return }
+                await runtime.simulateACPMessage(sessionId: sessionId, line: s)
+            }
+            switch method {
+            case "initialize":
+                await send(["jsonrpc": "2.0", "id": frame["id"] as Any, "result": ["protocolVersion": 1, "agentInfo": ["name": "fx", "version": "0.0.20"]]])
+            case "session/new":
+                await send(["jsonrpc": "2.0", "id": frame["id"] as Any, "result": ["sessionId": "oom-sess"]])
+            case "session/prompt":
+                break
+            default:
+                break
+            }
+        }
+
+        _ = try await client.connect()
+        do {
+            _ = try await client.sendPrompt("Hi")
+            Issue.record("Expected timeout carrying LLM server error")
+        } catch let err as UnkernelACPError {
+            #expect(err.localizedDescription.contains("Not enough free process memory"))
+        }
+        let snap = await client.currentSnapshot()
+        #expect(snap.lastError?.contains("Not enough free process memory") == true)
+    }
 }

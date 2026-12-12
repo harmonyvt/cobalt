@@ -776,7 +776,7 @@ public struct OpenAIErrorBody: Sendable, Equatable, Codable {
 
 // MARK: - Streaming Events, Errors & Backend Protocol
 
-/// Incremental events emitted by an `UnkernelAppleModelBackend`.
+/// Incremental events emitted by an `UnkernelAppleModelBackend` or `LocalModelRuntimeBackend`.
 public enum OpenAIStreamEvent: Sendable, Equatable {
     case contentDelta(String)
     case reasoningDelta(String)
@@ -786,6 +786,7 @@ public enum OpenAIStreamEvent: Sendable, Equatable {
     case contextTrimmed(Int)
     case prepMetrics(prepMs: Int, toolsDropped: Int)
     case usageStats(promptTokens: Int, cachedPromptTokens: Int, completionTokens: Int)
+    case statusPhase(LocalModelInferencePhase)
 }
 
 /// Structured errors mapped directly to HTTP status codes and OpenAI error envelopes.
@@ -793,6 +794,9 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
     case modelUnavailable(String)
     case contextLengthExceeded(tokenCount: Int, contextSize: Int, message: String)
     case invalidRequest(String)
+    case templateError(String)
+    case insufficientMemory(String)
+    case localModelError(String)
     case guardrailViolation(String)
     case rateLimited(String)
     case timeout(String)
@@ -806,6 +810,8 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
             return 503
         case .contextLengthExceeded, .invalidRequest, .guardrailViolation:
             return 400
+        case .templateError, .insufficientMemory, .localModelError:
+            return 422
         case .rateLimited:
             return 429
         case .timeout:
@@ -844,6 +850,25 @@ public enum UnkernelLLMError: Error, LocalizedError, Sendable, Equatable {
                 message: message,
                 type: "invalid_request_error",
                 code: "invalid_request_error"
+            )
+        case let .templateError(message):
+            return OpenAIErrorEnvelope(
+                message: message,
+                type: "invalid_request_error",
+                param: "messages",
+                code: "chat_template_error"
+            )
+        case let .insufficientMemory(message):
+            return OpenAIErrorEnvelope(
+                message: message,
+                type: "insufficient_memory_error",
+                code: "insufficient_memory"
+            )
+        case let .localModelError(message):
+            return OpenAIErrorEnvelope(
+                message: message,
+                type: "invalid_request_error",
+                code: "local_model_error"
             )
         case let .guardrailViolation(message):
             return OpenAIErrorEnvelope(

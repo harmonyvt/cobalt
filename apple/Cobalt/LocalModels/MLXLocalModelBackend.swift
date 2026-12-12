@@ -62,8 +62,42 @@ private struct SwiftTransformersTokenizerBridge: MLXLMCommon.Tokenizer {
                 tools: tools,
                 additionalContext: additionalContext
             )
-        } catch Tokenizers.TokenizerError.missingChatTemplate {
-            throw MLXLMCommon.TokenizerError.missingChatTemplate
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let primaryError {
+            let reason = LocalModelPromptFormatter.extractReadableErrorMessage(primaryError)
+            Telemetry.log(.warn, .app, "mlx chat template primary render failed; attempting resilient fallback", data: [
+                "error": .string(reason),
+                "messages_count": .int(messages.count),
+                "tools_count": .int(tools?.count ?? 0),
+            ])
+
+            // Tier 2a: retry native template with strict user/assistant alternation (handles Mistral/Llama templates).
+            if !(primaryError is Tokenizers.TokenizerError) {
+                let strictMessages = LocalModelPromptFormatter.normalizeForStrictAlternation(messages)
+                if let retried = try? upstream.applyChatTemplate(
+                    messages: strictMessages,
+                    tools: tools,
+                    additionalContext: additionalContext
+                ), !retried.isEmpty {
+                    return retried
+                }
+            }
+
+            // Tier 2b: deterministic ChatML / plain-text fallback so downloaded MLX models always respond.
+            let supportsChatML = upstream.convertTokenToId("<|im_start|>") != nil
+                && upstream.convertTokenToId("<|im_end|>") != nil
+            let rendered = LocalModelPromptFormatter.formatFallbackPrompt(
+                messages: messages,
+                tools: tools,
+                additionalContext: additionalContext,
+                supportsChatML: supportsChatML
+            )
+            let tokens = upstream.encode(text: rendered, addSpecialTokens: !supportsChatML)
+            if !tokens.isEmpty {
+                return tokens
+            }
+            throw LocalModelPromptFormatter.classifyError(primaryError, defaultToNonRetryableLocalError: true)
         }
     }
 }
@@ -118,7 +152,7 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         if availableBytes > 0, neededBytes > 0, availableBytes < neededBytes {
             let availGB = String(format: "%.2f", Double(availableBytes) / 1_073_741_824.0)
             let needGB = String(format: "%.2f", Double(neededBytes) / 1_073_741_824.0)
-            throw UnkernelLLMError.modelUnavailable(
+            throw UnkernelLLMError.insufficientMemory(
                 "Not enough free process memory for \(descriptor.displayName) (\(availGB) GB available, needs ~\(needGB) GB). Switch to a smaller model or close Unkernel."
             )
         }
@@ -127,24 +161,32 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         MLX.Memory.cacheLimit = Self.metalCacheLimitBytes
         let tokenizerLoader: any MLXLMCommon.TokenizerLoader = SwiftTransformersTokenizerLoader()
         let container: ModelContainer
-        if descriptor.isVLM {
-            do {
-                container = try await VLMModelFactory.shared.loadContainer(
-                    from: directory,
-                    using: tokenizerLoader
-                )
-            } catch {
-                // Fallback to LLM factory if a custom/text-only checkpoint lacks vision config.
+        do {
+            if descriptor.isVLM {
+                do {
+                    container = try await VLMModelFactory.shared.loadContainer(
+                        from: directory,
+                        using: tokenizerLoader
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fallback to LLM factory if a custom/text-only checkpoint lacks vision config.
+                    container = try await LLMModelFactory.shared.loadContainer(
+                        from: directory,
+                        using: tokenizerLoader
+                    )
+                }
+            } else {
                 container = try await LLMModelFactory.shared.loadContainer(
                     from: directory,
                     using: tokenizerLoader
                 )
             }
-        } else {
-            container = try await LLMModelFactory.shared.loadContainer(
-                from: directory,
-                using: tokenizerLoader
-            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw LocalModelPromptFormatter.classifyError(error, defaultToNonRetryableLocalError: true)
         }
 
         activeModelID = descriptor.id
@@ -193,52 +235,23 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         options: LocalModelInferenceOptions,
         continuation: AsyncThrowingStream<OpenAIStreamEvent, Error>.Continuation
     ) async throws {
+        let needsLoad = activeModelID != descriptor.id
+            || activeDirectoryPath != directory.path
+            || activeContainer == nil
+        if needsLoad {
+            continuation.yield(.statusPhase(.loadingWeights))
+        }
         try await loadModel(descriptor: descriptor, directory: directory, options: options)
         guard let container = activeContainer else {
-            throw UnkernelLLMError.modelUnavailable("Failed to initialize MLX container for \(descriptor.displayName).")
+            throw UnkernelLLMError.localModelError("Failed to initialize MLX container for \(descriptor.displayName).")
         }
 
-        let rawMessages: [[String: any Sendable]] = request.messages.map { msg in
-            var dict: [String: any Sendable] = [
-                "role": msg.role,
-                "content": Self.flattenMessageContent(msg.content),
-            ]
-            if let name = msg.name, !name.isEmpty {
-                dict["name"] = name
-            }
-            if let toolCallID = msg.toolCallId, !toolCallID.isEmpty {
-                dict["tool_call_id"] = toolCallID
-            }
-            if let toolCalls = msg.toolCalls, !toolCalls.isEmpty {
-                dict["tool_calls"] = toolCalls.map { tc -> [String: any Sendable] in
-                    [
-                        "id": tc.id,
-                        "type": tc.type,
-                        "function": [
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        ] as [String: any Sendable],
-                    ]
-                }
-            }
-            return dict
-        }
+        continuation.yield(.statusPhase(.preparingPrompt))
 
-        let toolSpecs: [[String: any Sendable]]? = request.tools?.map { tool in
-            var fn: [String: any Sendable] = ["name": tool.function.name]
-            if let desc = tool.function.description {
-                fn["description"] = desc
-            }
-            if let params = tool.function.parameters {
-                fn["parameters"] = Self.sendableValue(.object(params))
-            }
-            return [
-                "type": tool.type,
-                "function": fn,
-            ]
-        }
+        let rawMessages = LocalModelPromptFormatter.templateMessages(from: request.messages)
+        let toolSpecs = LocalModelPromptFormatter.sanitizeTools(request.tools)
 
-        let hasTools = !(request.tools ?? []).isEmpty
+        let hasTools = !(toolSpecs ?? []).isEmpty
         let disableThinking = options.disableThinkingForFx && (hasTools || descriptor.supportsThinking)
         var additionalContext: [String: any Sendable] = [:]
         if descriptor.supportsThinking {
@@ -254,19 +267,28 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             temperature: effectiveTemp
         )
 
-        let stream: AsyncStream<Generation> = try await container.perform { context in
-            let userInput = UserInput(
-                messages: rawMessages,
-                tools: toolSpecs,
-                additionalContext: immutableContext
-            )
-            let lmInput = try await context.processor.prepare(input: userInput)
-            return try MLXLMCommon.generate(
-                input: lmInput,
-                parameters: params,
-                context: context
-            )
+        let stream: AsyncStream<Generation>
+        do {
+            stream = try await container.perform { context in
+                let userInput = UserInput(
+                    messages: rawMessages,
+                    tools: toolSpecs,
+                    additionalContext: immutableContext
+                )
+                let lmInput = try await context.processor.prepare(input: userInput)
+                return try MLXLMCommon.generate(
+                    input: lmInput,
+                    parameters: params,
+                    context: context
+                )
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw LocalModelPromptFormatter.classifyError(error, defaultToNonRetryableLocalError: true)
         }
+
+        continuation.yield(.statusPhase(.generating))
 
         var toolIndex = 0
         var sawToolCall = false
@@ -312,43 +334,6 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         }
 
         continuation.yield(.finish(reason: sawToolCall ? "tool_calls" : "stop"))
-    }
-
-    private static func flattenMessageContent(_ content: OpenAIMessageContent?) -> String {
-        guard let content else { return "" }
-        switch content {
-        case let .text(str):
-            return str
-        case let .parts(parts):
-            return parts.compactMap { part in
-                if let text = part.text, !text.isEmpty {
-                    return text
-                }
-                if part.imageUrl != nil {
-                    return "[image attached]"
-                }
-                return nil
-            }.joined(separator: "\n")
-        }
-    }
-
-    private static func sendableValue(_ value: OpenAIJSONValue) -> any Sendable {
-        switch value {
-        case .null:
-            return NSNull()
-        case let .bool(b):
-            return b
-        case let .int(i):
-            return i
-        case let .double(d):
-            return d
-        case let .string(s):
-            return s
-        case let .array(arr):
-            return arr.map(sendableValue)
-        case let .object(dict):
-            return dict.mapValues(sendableValue)
-        }
     }
 
     private static func encodeToolArguments(_ args: [String: MLXLMCommon.JSONValue]) -> String {

@@ -43,6 +43,43 @@ struct TerminalFxChatView: View {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var activeMLXPhase: LocalModelInferencePhase? {
+        guard model.settings.unkernelLLMPreset == .onDeviceMLX else { return nil }
+        let phase = store.llmStatus.mlxStatus.phase
+        return phase == .idle ? nil : phase
+    }
+
+    private var displayedError: String? {
+        let preset = model.settings.unkernelLLMPreset
+        let llmErr: String? = (preset == .onDeviceMLX || preset == .appleLocal || preset == .macLan)
+            ? store.llmStatus.lastError
+            : nil
+        if let local = localError, !local.isEmpty {
+            if let llmErr, !llmErr.isEmpty,
+               local.localizedCaseInsensitiveContains("timed out"),
+               !local.localizedCaseInsensitiveContains(llmErr)
+            {
+                return llmErr
+            }
+            return local
+        }
+        if let acpErr = acpSnap.lastError, !acpErr.isEmpty {
+            if let llmErr, !llmErr.isEmpty,
+               acpErr.localizedCaseInsensitiveContains("timed out"),
+               !acpErr.localizedCaseInsensitiveContains(llmErr)
+            {
+                return llmErr
+            }
+            return acpErr
+        }
+        if let llmErr, !llmErr.isEmpty,
+           (store.llmStatus.mlxStatus.phase == .failed || isStreaming || !acpSnap.messages.isEmpty)
+        {
+            return llmErr
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             contextPillBar
@@ -75,6 +112,9 @@ struct TerminalFxChatView: View {
         let llmStatus = store.llmStatus
         let llmBadge = TerminalLLMStatusFormatter.shortBadge(preset: preset, status: llmStatus)
         let llmReady = TerminalLLMStatusFormatter.isReady(preset: preset, status: llmStatus)
+        let llmFailed = (preset == .onDeviceMLX && llmStatus.mlxStatus.phase == .failed)
+            || ((preset == .onDeviceMLX || preset == .appleLocal) && llmStatus.lastError?.isEmpty == false)
+        let dotColor: Color = llmFailed ? CobaltColor.errorText : (llmReady ? CobaltColor.success : CobaltColor.collection)
 
         return MediaGlassGroup(spacing: 6) {
             HStack(spacing: 6) {
@@ -83,7 +123,7 @@ struct TerminalFxChatView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(llmReady ? CobaltColor.success : CobaltColor.collection)
+                            .fill(dotColor)
                             .frame(width: 6, height: 6)
                         Text(llmBadge)
                             .font(CobaltType.badge)
@@ -196,6 +236,7 @@ struct TerminalFxChatView: View {
                         ForEach(acpSnap.messages) { message in
                             FxMessageRow(
                                 message: message,
+                                livePhaseLabel: message.isStreaming ? activeMLXPhase?.displayLabel : nil,
                                 store: store,
                                 onOpenInShell: onOpenInShell,
                                 onOpenInFiles: onOpenInFiles,
@@ -220,7 +261,7 @@ struct TerminalFxChatView: View {
                         .id("permission-\(permission.id)")
                     }
 
-                    if let err = localError ?? acpSnap.lastError, !err.isEmpty {
+                    if let err = displayedError, !err.isEmpty {
                         errorBanner(err)
                     }
 
@@ -400,6 +441,7 @@ struct TerminalFxChatView: View {
         guard !prompt.isEmpty, !sending else { return }
         sending = true
         localError = nil
+        await store.clearLLMError()
         defer { sending = false }
 
         do {
@@ -424,6 +466,7 @@ struct TerminalFxChatView: View {
 
     private func reconnect() async {
         localError = nil
+        await store.clearLLMError()
         do {
             if !store.snapshot.state.isReady {
                 _ = try await store.boot(
@@ -439,6 +482,7 @@ struct TerminalFxChatView: View {
 
     private func resetConversation() async {
         localError = nil
+        await store.clearLLMError()
         do {
             if acp.snapshot.state == .idle || acp.snapshot.state == .closed || acp.snapshot.state == .errored {
                 await acp.disconnect()
@@ -474,6 +518,7 @@ struct TerminalFxChatView: View {
 
 private struct FxMessageRow: View, Equatable {
     let message: UnkernelACPMessage
+    let livePhaseLabel: String?
     let store: UnkernelStore
     let onOpenInShell: () -> Void
     let onOpenInFiles: () -> Void
@@ -483,7 +528,7 @@ private struct FxMessageRow: View, Equatable {
     @State private var showThought = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message == rhs.message
+        lhs.message == rhs.message && lhs.livePhaseLabel == rhs.livePhaseLabel
     }
 
     private var allArtifactPaths: [String] {
@@ -563,7 +608,15 @@ private struct FxMessageRow: View, Equatable {
                         }
                     }
             } else if message.isStreaming && !message.toolCalls.contains(where: { $0.status == .inProgress }) {
-                ChatWorkingDots()
+                HStack(spacing: 8) {
+                    ChatWorkingDots()
+                    if let livePhaseLabel, !livePhaseLabel.isEmpty {
+                        Text(livePhaseLabel)
+                            .font(CobaltType.badge)
+                            .foregroundStyle(CobaltColor.caption)
+                            .transition(.opacity)
+                    }
+                }
             }
 
             if !allArtifactPaths.isEmpty {

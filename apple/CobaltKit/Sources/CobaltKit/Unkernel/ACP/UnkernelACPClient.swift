@@ -39,6 +39,7 @@ public actor UnkernelACPClient {
     private static let maxActivityTailBytes = 4096
 
     public let engine: UnkernelEngine
+    private let llmServer: UnkernelLLMServer?
     public let defaultCommand: String
     public let defaultArgs: [String]
     public let defaultCwd: String
@@ -77,6 +78,7 @@ public actor UnkernelACPClient {
 
     public init(
         engine: UnkernelEngine,
+        llmServer: UnkernelLLMServer? = nil,
         defaultCommand: String = "/usr/local/bin/fx",
         defaultArgs: [String] = ["acp"],
         defaultCwd: String = "/mnt/io",
@@ -86,6 +88,7 @@ public actor UnkernelACPClient {
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.engine = engine
+        self.llmServer = llmServer
         self.defaultCommand = defaultCommand
         self.defaultArgs = defaultArgs
         self.defaultCwd = defaultCwd
@@ -426,7 +429,15 @@ public actor UnkernelACPClient {
                     setState(.closed)
                 }
             } else {
-                snapshot.lastError = error.localizedDescription
+                let rawDescription = error.localizedDescription
+                if let llmErr = await llmServer?.currentLastError(),
+                   !llmErr.isEmpty,
+                   !rawDescription.localizedCaseInsensitiveContains(llmErr)
+                {
+                    snapshot.lastError = "\(rawDescription) — \(llmErr)"
+                } else {
+                    snapshot.lastError = rawDescription
+                }
                 setState(.errored)
             }
             publishSnapshot()
@@ -514,7 +525,13 @@ public actor UnkernelACPClient {
         snapshot.acpSessionId = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
-        cont.resume(throwing: UnkernelACPError.timeout("session/prompt (no initial activity)"))
+        let timeoutDetail: String
+        if let llmErr = await llmServer?.currentLastError(), !llmErr.isEmpty {
+            timeoutDetail = "session/prompt (\(llmErr))"
+        } else {
+            timeoutDetail = "session/prompt (no initial activity)"
+        }
+        cont.resume(throwing: UnkernelACPError.timeout(timeoutDetail))
         if let stalePipe {
             try? await engine.closeACP(sessionId: stalePipe)
         }

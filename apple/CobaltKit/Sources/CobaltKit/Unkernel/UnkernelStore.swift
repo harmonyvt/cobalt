@@ -123,9 +123,10 @@ public final class UnkernelStore {
         self.deviceId = resolvedDeviceId
         self.localMcp = localMcp ?? UnkernelMcpServer(engine: engine, deviceId: resolvedDeviceId)
         self.relay = relay ?? KernelRelayClient(engine: engine, autoRegisterLifecycle: false)
-        self.llmServer = llmServer ?? UnkernelLLMServer()
+        let resolvedLLM = llmServer ?? UnkernelLLMServer()
+        self.llmServer = resolvedLLM
         self.downloader = downloader
-        self.acp = acp ?? UnkernelACPStore(engine: engine)
+        self.acp = acp ?? UnkernelACPStore(engine: engine, llmServer: resolvedLLM)
         self.snapshot = initialSnapshot
         self.activities = initialActivities
         self.latestRunningMCPActivity = initialActivities.first(where: { $0.running && $0.caller.isMCP })
@@ -337,6 +338,15 @@ public final class UnkernelStore {
     /// Replays startup LLM availability telemetry once analytics becomes active.
     public func replayStartupTelemetryIfNeeded() async {
         _ = await llmServer.currentStatus()
+    }
+
+    /// Clears the sticky last error on `UnkernelLLMServer` and resets any `.failed` MLX phase.
+    public func clearLLMError() async {
+        await llmServer.clearLastError()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus {
+            llmStatus = next
+        }
     }
 
     public func exec(
