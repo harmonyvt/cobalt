@@ -789,6 +789,9 @@ struct TwitchChatComposerDock: View {
     var combined: TwitchCombinedChatModel? = nil
     var pendingInsert: TwitchEmoteInsertToken? = nil
     let onAddEmote: (ChatEmote) -> Void
+    /// Optional notification when the inline emote picker opens or closes so surrounding posture chrome
+    /// (such as the iPhone Duo tabletop bottom control pill) can collapse cleanly to preserve chat height.
+    var onEmotePickerChange: ((Bool) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var text = ""
@@ -1012,10 +1015,16 @@ struct TwitchChatComposerDock: View {
             }
         }
         .onChange(of: picking) { _, now in
+            onEmotePickerChange?(now)
             if now {
                 combined?.composerDidOpen()
             } else if !focused {
                 combined?.composerDidClose(hasDraft: !preparedMessage.isEmpty)
+            }
+        }
+        .onDisappear {
+            if picking {
+                onEmotePickerChange?(false)
             }
         }
         .onChange(of: activeReply?.id) { _, nextID in

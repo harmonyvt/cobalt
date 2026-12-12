@@ -65,6 +65,7 @@ struct TwitchStreamPage: View {
     @State private var addingEmoteToSet: SevenTvAddToSetModel?
     @State private var inspectedEmote: TwitchInspectedEmote?
     @State private var pendingComposerEmote: TwitchEmoteInsertToken?
+    @State private var emotePickerOpen = false
     @State private var containerSize: CGSize = .zero
 
     private var store: TwitchStore { model.twitch }
@@ -107,7 +108,7 @@ struct TwitchStreamPage: View {
     /// custom SwiftUI views pushed into `y < safeArea.top` via `.ignoresSafeArea(.top)` (which iOS 27.3 drops).
     private var showsHorizontalDualToolbar: Bool {
         #if os(iOS)
-        guard ownsGlassHUD, isDualStream else { return false }
+        guard ownsGlassHUD, isDualStream, !usesTabletopBottomDeck else { return false }
         let resolvedSize = hostSize.width > 0 ? hostSize : containerSize
         let hasVerticalRail = paneSafeAreaInsets.trailing >= DuoStatusAdjacentBarLayout.verticalRailSafeAreaThreshold
         return !hasVerticalRail && resolvedSize.width >= 500
@@ -116,9 +117,33 @@ struct TwitchStreamPage: View {
         #endif
     }
 
-    /// True on iOS when the system toolbar (horizontal `UINavigationBar` in portrait or iPhone Duo's trailing
-    /// Vertical Controls rail in landscape) already presents Play/Pause, Clip, Record, PiP, Add Stream, Drafts,
-    /// and More, so we avoid rendering a duplicate bottom-left `TwitchStreamBar` or floating control pill.
+    /// True on iOS in Half-Closed Tabletop posture (horizontal crease, video above / chat below) when watch
+    /// action controls relocate off the top navigation bar into a centered bottom Liquid Glass pill below
+    /// the chat composer, keeping the angled upper video half clean and controls within desk-resting reach.
+    private var usesTabletopBottomDeck: Bool {
+        #if os(iOS)
+        return TwitchWatchLayout.usesTabletopBottomControlDeck(
+            ownsGlassHUD: ownsGlassHUD,
+            isVerticalFold: activeFoldAxis == .vertical
+        )
+        #else
+        return false
+        #endif
+    }
+
+    /// True while the tabletop bottom Liquid Glass control pill should be shown beneath the chat composer
+    /// (collapses smoothly whenever the software keyboard or emote picker opens).
+    private var showsTabletopBottomDeck: Bool {
+        TwitchWatchLayout.showsTabletopBottomControlDeck(
+            usesDeck: usesTabletopBottomDeck,
+            keyboardOpen: keyboardOpen,
+            emotePickerOpen: emotePickerOpen
+        )
+    }
+
+    /// True on iOS when the system toolbar (horizontal `UINavigationBar` in portrait, iPhone Duo's trailing
+    /// Vertical Controls rail in landscape, or the tabletop bottom Liquid Glass deck) already presents
+    /// Play/Pause, Clip, Record, PiP, Add Stream, Drafts, and More, so we avoid rendering duplicate video overlays.
     private var toolbarOwnsWatchControls: Bool {
         #if os(iOS)
         return ownsGlassHUD
@@ -343,327 +368,577 @@ struct TwitchStreamPage: View {
             pane.close()
         }
 
-        #if os(iOS)
-        if showsHorizontalDualToolbar, secondaryLogin != nil {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 4) {
-                    dualToolbarFocusButton(
-                        slot: .primary,
-                        name: primaryDisplayName,
-                        accent: Color(dualRGB: TwitchChannelAccent.primaryDarkRGB),
-                        accessibilityID: "twitch.dual.statusFocusPrimary"
-                    )
-                    dualToolbarFocusButton(
-                        slot: .secondary,
-                        name: secondaryDisplayName,
-                        accent: Color(dualRGB: TwitchChannelAccent.secondaryDarkRGB),
-                        accessibilityID: "twitch.dual.statusFocusSecondary"
-                    )
-                    if host.isThermalThrottled || host.powerPolicy.isConserving {
-                        Image(systemName: host.powerPolicy.isConserving ? "battery.25" : "thermometer.medium")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(host.powerPolicy.isExtreme ? .orange : .yellow)
-                            .padding(.trailing, 4)
-                            .accessibilityLabel(host.powerPolicy.isConserving ? host.powerPolicy.tier.label : Copy.Twitch.thermalSteppedDown)
-                    }
+        if !usesTabletopBottomDeck {
+            #if os(iOS)
+            if showsHorizontalDualToolbar, secondaryLogin != nil {
+                ToolbarItem(placement: .principal) {
+                    dualFocusToolbarCapsule
                 }
-                .padding(3)
-                .fixedSize(horizontal: true, vertical: false)
-                .glassEffect(.regular.interactive(), in: .capsule)
             }
-        }
-        #endif
+            #endif
 
-        if isDualStream {
-            ToolbarItem(placement: .primaryAction) {
-                DuoToolbarButton(
-                    title: Copy.Twitch.swapFocus,
-                    systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus
-                ) {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                        if isMultiStream {
-                            host.cycleSpotlight(forward: true)
-                        } else {
-                            host.swapDualFocus()
+            if isDualStream {
+                ToolbarItem(placement: .primaryAction) {
+                    DuoToolbarButton(
+                        title: Copy.Twitch.swapFocus,
+                        systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus
+                    ) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                            if isMultiStream {
+                                host.cycleSpotlight(forward: true)
+                            } else {
+                                host.swapDualFocus()
+                            }
                         }
                     }
+                    .accessibilityIdentifier("twitch.dual.statusSwap")
                 }
-                .accessibilityIdentifier("twitch.dual.statusSwap")
-            }
-            .duoVisibilityPriority(.high)
+                .duoVisibilityPriority(.high)
 
-            ToolbarItem(placement: .primaryAction) {
-                let nextIsSplit = isMultiStream ? (host.multiStageMode == .spotlight) : (host.dualStageMode == .focusInset)
-                DuoToolbarButton(
-                    title: isMultiStream
-                        ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
-                        : (nextIsSplit ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset),
-                    systemImage: nextIsSplit ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout
-                ) {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                        if isMultiStream {
-                            host.toggleMultiStageMode()
-                        } else {
-                            host.toggleDualStageMode()
+                ToolbarItem(placement: .primaryAction) {
+                    let nextIsSplit = isMultiStream ? (host.multiStageMode == .spotlight) : (host.dualStageMode == .focusInset)
+                    DuoToolbarButton(
+                        title: isMultiStream
+                            ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
+                            : (nextIsSplit ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset),
+                        systemImage: nextIsSplit ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout
+                    ) {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                            if isMultiStream {
+                                host.toggleMultiStageMode()
+                            } else {
+                                host.toggleDualStageMode()
+                            }
                         }
                     }
+                    .accessibilityIdentifier("twitch.dual.statusLayout")
                 }
-                .accessibilityIdentifier("twitch.dual.statusLayout")
-            }
-            .duoVisibilityPriority(.high)
+                .duoVisibilityPriority(.high)
 
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(
-                    title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
-                    systemImage: showsPauseGlyph ? "pause.fill" : "play.fill"
-                ) {
-                    host.setPaused(showsPauseGlyph)
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                        systemImage: showsPauseGlyph ? "pause.fill" : "play.fill"
+                    ) {
+                        host.setPaused(showsPauseGlyph)
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.playpause")
                 }
-                .accessibilityIdentifier("twitch.toolbar.playpause")
-            }
-            .duoVisibilityPriority(.automatic)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                DuoToolbarButton(
-                    title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
-                    systemImage: showsPauseGlyph ? "pause.fill" : "play.fill"
-                ) {
-                    host.setPaused(showsPauseGlyph)
+                .duoVisibilityPriority(.automatic)
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    DuoToolbarButton(
+                        title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                        systemImage: showsPauseGlyph ? "pause.fill" : "play.fill"
+                    ) {
+                        host.setPaused(showsPauseGlyph)
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.playpause")
                 }
-                .accessibilityIdentifier("twitch.toolbar.playpause")
-            }
-            .duoVisibilityPriority(.high)
+                .duoVisibilityPriority(.high)
 
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(
-                    title: Copy.Twitch.clipLast(clipStore.selectedClipDuration),
-                    systemImage: Symbol.Twitch.clip
-                ) {
-                    saveLocalClip()
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: Copy.Twitch.clipLast(clipStore.selectedClipDuration),
+                        systemImage: Symbol.Twitch.clip
+                    ) {
+                        saveLocalClip()
+                    }
+                    .disabled(!host.canCaptureLocally || host.clipCapture.bufferedSeconds < 1 || host.clipCapture.isSaving)
+                    .accessibilityIdentifier("twitch.toolbar.localClip")
                 }
-                .disabled(!host.canCaptureLocally || host.clipCapture.bufferedSeconds < 1 || host.clipCapture.isSaving)
-                .accessibilityIdentifier("twitch.toolbar.localClip")
-            }
-            .duoVisibilityPriority(.high)
+                .duoVisibilityPriority(.high)
 
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(
-                    title: host.clipCapture.isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat,
-                    systemImage: host.clipCapture.isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record
-                ) {
-                    toggleLocalRecording()
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: host.clipCapture.isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat,
+                        systemImage: host.clipCapture.isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record
+                    ) {
+                        toggleLocalRecording()
+                    }
+                    .disabled(!host.canCaptureLocally || host.clipCapture.isSaving)
+                    .accessibilityIdentifier("twitch.toolbar.record")
                 }
-                .disabled(!host.canCaptureLocally || host.clipCapture.isSaving)
-                .accessibilityIdentifier("twitch.toolbar.record")
+                .duoVisibilityPriority(.automatic)
             }
-            .duoVisibilityPriority(.automatic)
-        }
 
-        if host.canTogglePiP {
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(
-                    title: host.isPiPActive
-                        ? Copy.Twitch.pipExit
-                        : (isMultiStream ? Copy.Twitch.spotlightPiP : (isDualStream ? Copy.Twitch.dualPiP : Copy.Twitch.pipEnter)),
-                    systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter
-                ) {
-                    host.togglePiP()
+            if host.canTogglePiP {
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: host.isPiPActive
+                            ? Copy.Twitch.pipExit
+                            : (isMultiStream ? Copy.Twitch.spotlightPiP : (isDualStream ? Copy.Twitch.dualPiP : Copy.Twitch.pipEnter)),
+                        systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter
+                    ) {
+                        host.togglePiP()
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.pip")
                 }
-                .accessibilityIdentifier("twitch.toolbar.pip")
+                .duoVisibilityPriority(isDualStream ? .low : .automatic)
             }
-            .duoVisibilityPriority(isDualStream ? .low : .automatic)
-        }
 
-        if canAddMoreStreams {
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(
-                    title: isDualStream
-                        ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
-                        : Copy.Twitch.addSecondStream,
-                    systemImage: Symbol.Twitch.addStream
-                ) {
-                    streamPickerMode = .add
+            if canAddMoreStreams {
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: isDualStream
+                            ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
+                            : Copy.Twitch.addSecondStream,
+                        systemImage: Symbol.Twitch.addStream
+                    ) {
+                        streamPickerMode = .add
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.addSecondStream")
                 }
-                .accessibilityIdentifier("twitch.toolbar.addSecondStream")
+                .duoVisibilityPriority(isDualStream ? .low : .automatic)
             }
-            .duoVisibilityPriority(isDualStream ? .low : .automatic)
-        }
 
-        if !isDualStream {
-            ToolbarItem(placement: .automatic) {
-                let fav = store.isFavorite(login)
-                DuoToolbarButton(
-                    title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
-                    systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
-                ) {
-                    toggleFavorite(login)
-                }
-                .accessibilityIdentifier("twitch.toolbar.favourite")
-            }
-            .duoVisibilityPriority(.low)
-        }
-
-        ToolbarItem(placement: .automatic) {
-            let draftsTitle = clipStore.drafts.isEmpty
-                ? Copy.Twitch.drafts
-                : "\(Copy.Twitch.drafts) (\(clipStore.drafts.count))"
-            DuoToolbarButton(
-                title: draftsTitle,
-                systemImage: Symbol.Twitch.drafts
-            ) {
-                showingDrafts = true
-            }
-            .badge(clipStore.unreadCount > 0 ? clipStore.unreadCount : clipStore.drafts.count)
-            .accessibilityIdentifier("twitch.toolbar.drafts")
-        }
-        .duoVisibilityPriority(.low)
-
-        if (isDualStream || !host.canCaptureLocally) && store.canClip {
-            ToolbarItem(placement: .automatic) {
-                DuoToolbarButton(title: Copy.Twitch.clip, systemImage: Symbol.Twitch.clip) {
-                    makeClip()
-                }
-                .disabled(offline || store.clipState == .making)
-                .accessibilityIdentifier("twitch.toolbar.clip")
-            }
-            .duoVisibilityPriority(.low)
-        }
-
-        DuoOverflowToolbarMenu(Copy.Media.more) {
             if !isDualStream {
-                Button(
-                    clipStore.selectedClipDuration == 30 ? Copy.Twitch.clipLast(60) : Copy.Twitch.clipLast(30),
-                    systemImage: Symbol.Twitch.clip
-                ) {
-                    clipStore.selectedClipDuration = clipStore.selectedClipDuration == 30 ? 60 : 30
+                ToolbarItem(placement: .automatic) {
+                    let fav = store.isFavorite(login)
+                    DuoToolbarButton(
+                        title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                        systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                    ) {
+                        toggleFavorite(login)
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.favourite")
                 }
-                if store.canClip {
-                    Button(Copy.Twitch.clipTwitchServer, systemImage: Symbol.Twitch.clip) {
+                .duoVisibilityPriority(.low)
+            }
+
+            ToolbarItem(placement: .automatic) {
+                let draftsTitle = clipStore.drafts.isEmpty
+                    ? Copy.Twitch.drafts
+                    : "\(Copy.Twitch.drafts) (\(clipStore.drafts.count))"
+                DuoToolbarButton(
+                    title: draftsTitle,
+                    systemImage: Symbol.Twitch.drafts
+                ) {
+                    showingDrafts = true
+                }
+                .badge(clipStore.unreadCount > 0 ? clipStore.unreadCount : clipStore.drafts.count)
+                .accessibilityIdentifier("twitch.toolbar.drafts")
+            }
+            .duoVisibilityPriority(.low)
+
+            if (isDualStream || !host.canCaptureLocally) && store.canClip {
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(title: Copy.Twitch.clip, systemImage: Symbol.Twitch.clip) {
                         makeClip()
                     }
                     .disabled(offline || store.clipState == .making)
+                    .accessibilityIdentifier("twitch.toolbar.clip")
                 }
-                Divider()
+                .duoVisibilityPriority(.low)
             }
-            if isDualStream {
-                Button(Copy.Twitch.swapFocus, systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus) {
-                    if isMultiStream {
-                        host.cycleSpotlight(forward: true)
-                    } else {
-                        host.swapDualFocus()
-                    }
-                }
-                if isMultiStream {
-                    Button(
-                        host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout,
-                        systemImage: host.multiStageMode == .spotlight
-                            ? (channels.count == 4 ? Symbol.Twitch.quadGrid : Symbol.Twitch.mosaicGrid)
-                            : Symbol.Twitch.spotlightStrip
-                    ) {
-                        host.toggleMultiStageMode()
-                    }
-                } else {
-                    Button(
-                        host.dualStageMode == .focusInset ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset,
-                        systemImage: host.dualStageMode == .focusInset ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout
-                    ) {
-                        host.toggleDualStageMode()
-                    }
-                    Button(Copy.Twitch.swapSecondStream, systemImage: Symbol.Twitch.addStream) {
-                        streamPickerMode = .replaceSecond
-                    }
-                }
-                Divider()
-                if isMultiStream {
-                    ForEach(channels, id: \.self) { ch in
-                        Button(Copy.Twitch.dropStream(store.displayName(for: ch)), systemImage: Symbol.Twitch.dropStream) {
-                            removeStream(ch)
-                        }
-                    }
-                    Divider()
-                }
-                ForEach(channels, id: \.self) { ch in
-                    Button(Copy.Twitch.keepOnly(store.displayName(for: ch)), systemImage: Symbol.Twitch.focusLayout) {
-                        keepOnly(ch)
-                    }
-                }
-                Divider()
-                ForEach(channels, id: \.self) { ch in
-                    let fav = store.isFavorite(ch)
-                    Button(
-                        "\(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favouriteShort) (\(store.displayName(for: ch)))",
-                        systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
-                    ) {
-                        toggleFavorite(ch)
-                    }
-                }
-                Divider()
-                ForEach(channels, id: \.self) { ch in
-                    let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
-                    Button("\(openLabel) (\(store.displayName(for: ch)))", systemImage: Symbol.Twitch.open) {
-                        openChannelOnTwitch(ch)
-                    }
-                }
-            } else {
-                let fav = store.isFavorite(login)
-                Button(
-                    fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
-                    systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
-                ) {
-                    toggleFavorite(login)
-                }
-                if fav {
-                    Button(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
-                        store.syncFavoriteEmotes(channel: login, force: true)
-                    }
-                    .disabled(store.offlineEmotes.isSyncing(login))
-                }
-                Divider()
-                #if os(iOS)
-                Button(Copy.Twitch.watchOnTV, systemImage: Symbol.Twitch.tv) {
-                    choosingTV = true
-                }
-                #endif
-                if StreamAddress.platform(for: login).supportsEmbedFallback {
-                    Button(
-                        host.activeMode == .lowLatency ? Copy.Twitch.playerEmbed : Copy.Twitch.playerLowLatency,
-                        systemImage: host.activeMode == .lowLatency ? Symbol.Twitch.embed : Symbol.Twitch.lowLatency
-                    ) {
-                        host.setMode(host.activeMode == .lowLatency ? .embed : .lowLatency)
-                    }
-                }
-                TwitchJumpToLiveMenuButton(host: host)
-                Button(Copy.Twitch.openOnPlatform(StreamAddress.platform(for: login).lowercaseName), systemImage: Symbol.Twitch.open) {
-                    openChannelOnTwitch(login)
-                }
-            }
-            Divider()
-            Menu {
-                ForEach(PowerPreference.allCases, id: \.self) { pref in
-                    Button {
-                        model.settings.powerPreference = pref
-                    } label: {
-                        if pref == model.settings.powerPreference {
-                            Label(Copy.Power.option(pref), systemImage: "checkmark")
-                        } else {
-                            Text(Copy.Power.option(pref))
-                        }
-                    }
-                }
-            } label: {
-                Label(
-                    "\(Copy.Twitch.powerModeMenu) · \(lifecycle.power.tier.label.lowercased())",
-                    systemImage: model.settings.powerPreference == .fullPower
-                        ? Symbol.Twitch.powerOverride
-                        : Symbol.Twitch.powerGauge
-                )
-            }
-            Divider()
-            Button(Copy.Twitch.stop, systemImage: "stop.fill", role: .destructive) {
-                stop()
+
+            DuoOverflowToolbarMenu(Copy.Media.more) {
+                watchOverflowMenuContent(includeDrafts: false)
             }
         }
     }
+
+    @ViewBuilder
+    private func watchOverflowMenuContent(includeDrafts: Bool) -> some View {
+        if includeDrafts {
+            let draftsTitle = clipStore.drafts.isEmpty
+                ? Copy.Twitch.drafts
+                : "\(Copy.Twitch.drafts) (\(clipStore.drafts.count))"
+            Button(draftsTitle, systemImage: Symbol.Twitch.drafts) {
+                showingDrafts = true
+            }
+            if isDualStream && store.canClip {
+                Button(Copy.Twitch.clip, systemImage: Symbol.Twitch.clip) {
+                    makeClip()
+                }
+                .disabled(offline || store.clipState == .making)
+            }
+            Divider()
+        }
+        if !isDualStream {
+            Button(
+                clipStore.selectedClipDuration == 30 ? Copy.Twitch.clipLast(60) : Copy.Twitch.clipLast(30),
+                systemImage: Symbol.Twitch.clip
+            ) {
+                clipStore.selectedClipDuration = clipStore.selectedClipDuration == 30 ? 60 : 30
+            }
+            if store.canClip {
+                Button(Copy.Twitch.clipTwitchServer, systemImage: Symbol.Twitch.clip) {
+                    makeClip()
+                }
+                .disabled(offline || store.clipState == .making)
+            }
+            Divider()
+        }
+        if isDualStream {
+            Button(Copy.Twitch.swapFocus, systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus) {
+                if isMultiStream {
+                    host.cycleSpotlight(forward: true)
+                } else {
+                    host.swapDualFocus()
+                }
+            }
+            if isMultiStream {
+                Button(
+                    host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout,
+                    systemImage: host.multiStageMode == .spotlight
+                        ? (channels.count == 4 ? Symbol.Twitch.quadGrid : Symbol.Twitch.mosaicGrid)
+                        : Symbol.Twitch.spotlightStrip
+                ) {
+                    host.toggleMultiStageMode()
+                }
+            } else {
+                Button(
+                    host.dualStageMode == .focusInset ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset,
+                    systemImage: host.dualStageMode == .focusInset ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout
+                ) {
+                    host.toggleDualStageMode()
+                }
+                Button(Copy.Twitch.swapSecondStream, systemImage: Symbol.Twitch.addStream) {
+                    streamPickerMode = .replaceSecond
+                }
+            }
+            Divider()
+            if isMultiStream {
+                ForEach(channels, id: \.self) { ch in
+                    Button(Copy.Twitch.dropStream(store.displayName(for: ch)), systemImage: Symbol.Twitch.dropStream) {
+                        removeStream(ch)
+                    }
+                }
+                Divider()
+            }
+            ForEach(channels, id: \.self) { ch in
+                Button(Copy.Twitch.keepOnly(store.displayName(for: ch)), systemImage: Symbol.Twitch.focusLayout) {
+                    keepOnly(ch)
+                }
+            }
+            Divider()
+            ForEach(channels, id: \.self) { ch in
+                let fav = store.isFavorite(ch)
+                Button(
+                    "\(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favouriteShort) (\(store.displayName(for: ch)))",
+                    systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(ch)
+                }
+            }
+            Divider()
+            ForEach(channels, id: \.self) { ch in
+                let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
+                Button("\(openLabel) (\(store.displayName(for: ch)))", systemImage: Symbol.Twitch.open) {
+                    openChannelOnTwitch(ch)
+                }
+            }
+        } else {
+            let fav = store.isFavorite(login)
+            Button(
+                fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+            ) {
+                toggleFavorite(login)
+            }
+            if fav {
+                Button(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
+                    store.syncFavoriteEmotes(channel: login, force: true)
+                }
+                .disabled(store.offlineEmotes.isSyncing(login))
+            }
+            Divider()
+            #if os(iOS)
+            Button(Copy.Twitch.watchOnTV, systemImage: Symbol.Twitch.tv) {
+                choosingTV = true
+            }
+            #endif
+            if StreamAddress.platform(for: login).supportsEmbedFallback {
+                Button(
+                    host.activeMode == .lowLatency ? Copy.Twitch.playerEmbed : Copy.Twitch.playerLowLatency,
+                    systemImage: host.activeMode == .lowLatency ? Symbol.Twitch.embed : Symbol.Twitch.lowLatency
+                ) {
+                    host.setMode(host.activeMode == .lowLatency ? .embed : .lowLatency)
+                }
+            }
+            TwitchJumpToLiveMenuButton(host: host)
+            Button(Copy.Twitch.openOnPlatform(StreamAddress.platform(for: login).lowercaseName), systemImage: Symbol.Twitch.open) {
+                openChannelOnTwitch(login)
+            }
+        }
+        Divider()
+        Menu {
+            ForEach(PowerPreference.allCases, id: \.self) { pref in
+                Button {
+                    model.settings.powerPreference = pref
+                } label: {
+                    if pref == model.settings.powerPreference {
+                        Label(Copy.Power.option(pref), systemImage: "checkmark")
+                    } else {
+                        Text(Copy.Power.option(pref))
+                    }
+                }
+            }
+        } label: {
+            Label(
+                "\(Copy.Twitch.powerModeMenu) · \(lifecycle.power.tier.label.lowercased())",
+                systemImage: model.settings.powerPreference == .fullPower
+                    ? Symbol.Twitch.powerOverride
+                    : Symbol.Twitch.powerGauge
+            )
+        }
+        Divider()
+        Button(Copy.Twitch.stop, systemImage: "stop.fill", role: .destructive) {
+            stop()
+        }
+    }
+
+    #if os(iOS)
+    /// Shared Liquid Glass dual-stream focus switcher pill hosted either in `UINavigationBar` (flat portrait)
+    /// or beside the tabletop bottom control pill below the chat composer.
+    private var dualFocusToolbarCapsule: some View {
+        HStack(spacing: 4) {
+            dualToolbarFocusButton(
+                slot: .primary,
+                name: primaryDisplayName,
+                accent: Color(dualRGB: TwitchChannelAccent.primaryDarkRGB),
+                accessibilityID: "twitch.dual.statusFocusPrimary"
+            )
+            dualToolbarFocusButton(
+                slot: .secondary,
+                name: secondaryDisplayName,
+                accent: Color(dualRGB: TwitchChannelAccent.secondaryDarkRGB),
+                accessibilityID: "twitch.dual.statusFocusSecondary"
+            )
+            if host.isThermalThrottled || host.powerPolicy.isConserving {
+                Image(systemName: host.powerPolicy.isConserving ? "battery.25" : "thermometer.medium")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(host.powerPolicy.isExtreme ? .orange : .yellow)
+                    .padding(.trailing, 4)
+                    .accessibilityLabel(host.powerPolicy.isConserving ? host.powerPolicy.tier.label : Copy.Twitch.thermalSteppedDown)
+            }
+        }
+        .padding(3)
+        .fixedSize(horizontal: true, vertical: false)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    /// Dedicated bottom Liquid Glass control pill for iPhone Duo Half-Closed Tabletop posture (Option A):
+    /// sits centered along the lower bezel below the chat composer so watch controls stay within desk-resting
+    /// reach while keeping the angled upper video display clean and unobstructed.
+    private var tabletopBottomControlDeck: some View {
+        MediaGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                if isDualStream, secondaryLogin != nil {
+                    dualFocusToolbarCapsule
+                }
+
+                HStack(spacing: 2) {
+                    if isDualStream {
+                        tabletopDeckIconButton(
+                            title: Copy.Twitch.swapFocus,
+                            systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus,
+                            accessibilityID: "twitch.dual.statusSwap"
+                        ) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                                if isMultiStream {
+                                    host.cycleSpotlight(forward: true)
+                                } else {
+                                    host.swapDualFocus()
+                                }
+                            }
+                        }
+
+                        let nextIsSplit = isMultiStream ? (host.multiStageMode == .spotlight) : (host.dualStageMode == .focusInset)
+                        tabletopDeckIconButton(
+                            title: isMultiStream
+                                ? (host.multiStageMode == .spotlight ? Copy.Twitch.gridLayout : Copy.Twitch.spotlightLayout)
+                                : (nextIsSplit ? Copy.Twitch.dualSplit5050 : Copy.Twitch.dualFocusInset),
+                            systemImage: nextIsSplit ? Symbol.Twitch.splitLayoutHorizontal : Symbol.Twitch.focusLayout,
+                            accessibilityID: "twitch.dual.statusLayout"
+                        ) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                                if isMultiStream {
+                                    host.toggleMultiStageMode()
+                                } else {
+                                    host.toggleDualStageMode()
+                                }
+                            }
+                        }
+
+                        tabletopDeckIconButton(
+                            title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                            systemImage: showsPauseGlyph ? "pause.fill" : "play.fill",
+                            accessibilityID: "twitch.toolbar.playpause"
+                        ) {
+                            host.setPaused(showsPauseGlyph)
+                        }
+
+                        if host.canTogglePiP {
+                            tabletopDeckIconButton(
+                                title: host.isPiPActive
+                                    ? Copy.Twitch.pipExit
+                                    : (isMultiStream ? Copy.Twitch.spotlightPiP : Copy.Twitch.dualPiP),
+                                systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter,
+                                accessibilityID: "twitch.toolbar.pip"
+                            ) {
+                                host.togglePiP()
+                            }
+                        }
+
+                        if canAddMoreStreams {
+                            tabletopDeckIconButton(
+                                title: Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams),
+                                systemImage: Symbol.Twitch.addStream,
+                                accessibilityID: "twitch.toolbar.addSecondStream"
+                            ) {
+                                streamPickerMode = .add
+                            }
+                        }
+                    } else {
+                        if host.canCaptureLocally {
+                            let clipDisabled = host.clipCapture.bufferedSeconds < 1 || host.clipCapture.isSaving
+                            tabletopDeckIconButton(
+                                title: Copy.Twitch.clipLast(clipStore.selectedClipDuration),
+                                systemImage: Symbol.Twitch.clip,
+                                disabled: clipDisabled,
+                                accessibilityID: "twitch.toolbar.localClip"
+                            ) {
+                                saveLocalClip()
+                            }
+
+                            tabletopDeckRecordButton
+                        } else if store.canClip {
+                            tabletopDeckIconButton(
+                                title: Copy.Twitch.clip,
+                                systemImage: Symbol.Twitch.clip,
+                                disabled: offline || store.clipState == .making,
+                                accessibilityID: "twitch.toolbar.clip"
+                            ) {
+                                makeClip()
+                            }
+                        }
+
+                        if host.canTogglePiP {
+                            tabletopDeckIconButton(
+                                title: host.isPiPActive ? Copy.Twitch.pipExit : Copy.Twitch.pipEnter,
+                                systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter,
+                                accessibilityID: "twitch.toolbar.pip"
+                            ) {
+                                host.togglePiP()
+                            }
+                        }
+
+                        if canAddMoreStreams {
+                            tabletopDeckIconButton(
+                                title: Copy.Twitch.addSecondStream,
+                                systemImage: Symbol.Twitch.addStream,
+                                accessibilityID: "twitch.toolbar.addSecondStream"
+                            ) {
+                                streamPickerMode = .add
+                            }
+                        }
+
+                        tabletopDeckIconButton(
+                            title: showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                            systemImage: showsPauseGlyph ? "pause.fill" : "play.fill",
+                            accessibilityID: "twitch.toolbar.playpause"
+                        ) {
+                            host.setPaused(showsPauseGlyph)
+                        }
+                    }
+
+                    Menu {
+                        watchOverflowMenuContent(includeDrafts: true)
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(CobaltColor.text)
+                            if clipStore.unreadCount > 0 {
+                                Circle()
+                                    .fill(TwitchClipPalette.chatPurple)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 5, y: -4)
+                            }
+                        }
+                        .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Copy.Media.more)
+                    .accessibilityIdentifier("twitch.toolbar.more")
+                }
+                .padding(.horizontal, 6)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+        .background(CobaltColor.bg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("twitch.tabletop.deck")
+    }
+
+    private func tabletopDeckIconButton(
+        title: String,
+        systemImage: String,
+        tint: Color? = nil,
+        disabled: Bool = false,
+        accessibilityID: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(disabled ? CobaltColor.text.opacity(0.35) : (tint ?? CobaltColor.text))
+                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(accessibilityID)
+    }
+
+    private var tabletopDeckRecordButton: some View {
+        let isRecording = host.clipCapture.isRecording
+        let disabled = !host.canCaptureLocally || host.clipCapture.isSaving
+        return Button(action: toggleLocalRecording) {
+            HStack(spacing: 5) {
+                Image(systemName: isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record)
+                    .font(.system(size: 16, weight: .semibold))
+                if isRecording {
+                    Text(TwitchClipDraftsSheet.clock(host.clipCapture.recordingSeconds))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(
+                disabled
+                    ? CobaltColor.text.opacity(0.35)
+                    : (isRecording ? TwitchClipPalette.recRed : CobaltColor.text)
+            )
+            .padding(.horizontal, isRecording ? 10 : 0)
+            .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+            .background {
+                if isRecording {
+                    Capsule()
+                        .fill(TwitchClipPalette.recRed.opacity(0.18))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(TwitchClipPalette.recRed.opacity(0.55), lineWidth: 0.75)
+                        }
+                        .padding(.vertical, 6)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat)
+        .accessibilityIdentifier("twitch.toolbar.record")
+    }
+    #endif
 
     #if os(iOS)
     /// Native `UINavigationBar` 1-tap dual-stream focus button rendered inside `ToolbarItem(placement: .principal)`
@@ -729,14 +1004,23 @@ struct TwitchStreamPage: View {
     private var adaptiveWatch: some View {
         Group {
             if activeFoldAxis == .vertical {
-                // Half-Closed Tabletop: video stage above the crease, chat + full-width composer + keyboard strictly below the crease.
+                // Half-Closed Tabletop: video stage above the crease, chat + full-width composer + dedicated bottom
+                // Liquid Glass watch control pill (Option A) strictly below the crease.
                 DuoSplit(ratio: keyboardOpen ? 0.42 : 0.5, axes: .vertical) {
                     videoStage(compactControls: true, maxHeight: nil)
                 } secondary: {
                     VStack(spacing: 0) {
                         chatPanel
                         fullWidthComposerDock
+                        #if os(iOS)
+                        if showsTabletopBottomDeck {
+                            tabletopBottomControlDeck
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        #endif
                     }
+                    .background(CobaltColor.bg)
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: showsTabletopBottomDeck)
                 }
             } else if activeFoldAxis == .horizontal {
                 // Book Crease: video + controls on the leading half, live chat on the trailing half, full-width composer docked below both.
@@ -1250,7 +1534,8 @@ struct TwitchStreamPage: View {
             model: model,
             combined: isDualStream ? store.combinedChat : nil,
             pendingInsert: pendingComposerEmote,
-            onAddEmote: presentAddEmote
+            onAddEmote: presentAddEmote,
+            onEmotePickerChange: { emotePickerOpen = $0 }
         )
         .frame(maxWidth: .infinity)
     }
@@ -2371,6 +2656,12 @@ private struct TwitchPageHost: View {
 }
 #Preview("twitch · duo split", traits: .fixedLayout(width: 900, height: 760)) {
     TwitchPageHost(shape: .split(.media), hinge: PaneHinge(axis: .vertical, position: 450))
+}
+#Preview("twitch · duo tabletop", traits: .fixedLayout(width: 669, height: 951)) {
+    TwitchPageHost(shape: .split(.media), hinge: PaneHinge(axis: .horizontal, position: 475))
+}
+#Preview("twitch · duo tabletop dual", traits: .fixedLayout(width: 669, height: 951)) {
+    TwitchPageHost(shape: .split(.media), hinge: PaneHinge(axis: .horizontal, position: 475), channels: ["ninja", "shroud"])
 }
 #Preview("twitch · mini bar", traits: .fixedLayout(width: 402, height: 72)) {
     TwitchPageHost(shape: .bar)

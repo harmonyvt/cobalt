@@ -131,4 +131,17 @@ struct TwitchWatchLayoutTests {
         // Smaller landscape width -> floored at 280 pt
         #expect(TwitchWatchLayout.singleFocusChatWidth(for: 669) == 280)
     }
+
+    @Test("tabletop bottom control deck activates only for single-focus vertical fold and collapses for keyboard or emote picker")
+    func tabletopBottomControlDeckRules() {
+        #expect(TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: true, isVerticalFold: true))
+        #expect(!TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: false, isVerticalFold: true))
+        #expect(!TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: true, isVerticalFold: false))
+        #expect(!TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: false, isVerticalFold: false))
+
+        #expect(TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: false, emotePickerOpen: false))
+        #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: true, emotePickerOpen: false))
+        #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: true, keyboardOpen: false, emotePickerOpen: true))
+        #expect(!TwitchWatchLayout.showsTabletopBottomControlDeck(usesDeck: false, keyboardOpen: false, emotePickerOpen: false))
+    }
 }

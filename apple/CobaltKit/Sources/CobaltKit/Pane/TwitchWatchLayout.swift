@@ -92,4 +92,24 @@ public enum TwitchWatchLayout: Equatable, Sendable {
     public static func isInlineStreamBar(width: CGFloat, accessibilityText: Bool) -> Bool {
         !accessibilityText && width >= inlineBarMinWidth
     }
+
+    /// Whether iPhone Duo Half-Closed Tabletop posture (horizontal crease, video above / chat below)
+    /// should relocate watch controls off the top navigation bar into a dedicated bottom Liquid Glass pill
+    /// below the chat composer so the angled upper display stays unobstructed.
+    public static func usesTabletopBottomControlDeck(
+        ownsGlassHUD: Bool,
+        isVerticalFold: Bool
+    ) -> Bool {
+        ownsGlassHUD && isVerticalFold
+    }
+
+    /// Whether the tabletop bottom Liquid Glass control pill should currently be rendered below the composer.
+    /// Collapses while the software keyboard or emote picker is active so chat and typing keep full height.
+    public static func showsTabletopBottomControlDeck(
+        usesDeck: Bool,
+        keyboardOpen: Bool,
+        emotePickerOpen: Bool
+    ) -> Bool {
+        usesDeck && !keyboardOpen && !emotePickerOpen
+    }
 }
