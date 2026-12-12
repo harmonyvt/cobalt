@@ -449,10 +449,74 @@ public enum OpenAITranscriptBuilder {
         public let trimmedEntryCount: Int
     }
 
+    private static let shellToolNames: Set<String> = ["shell", "bash", "run_shell"]
+    private static let writeToolNames: Set<String> = ["write", "write_file"]
+    private static let brokenWebFetchToolName = "web_fetch"
+
+    /// Selects tools exposed to Apple On-Device models, honoring `toolChoice`.
+    ///
+    /// When `toolChoice` does not explicitly pin a single function, drops `fx` v0.0.20's built-in
+    /// `web_fetch` tool whenever a shell tool (`shell`, `bash`, `run_shell`) is available, because
+    /// `fx`'s `web_fetch` fails with `unsupported content encoding` on Brotli/zstd responses while
+    /// `shell` (`web-fetch` / `curl --compressed`) handles all modern encodings reliably.
+    public static func selectOnDeviceTools(
+        from requestedTools: [OpenAITool],
+        toolChoice: OpenAIToolChoice?
+    ) -> (tools: [OpenAITool], mode: GenerationOptions.ToolCallingMode?, droppedBrokenWebFetch: Bool) {
+        switch toolChoice ?? .auto {
+        case .none:
+            return ([], .disallowed, false)
+        case let .function(targetName):
+            let matched = requestedTools.filter { $0.function.name == targetName }
+            return (matched, matched.isEmpty ? nil : .required, false)
+        case .required:
+            let (filtered, dropped) = filterBrokenWebFetchIfShellAvailable(requestedTools)
+            return (filtered, filtered.isEmpty ? nil : .required, dropped)
+        case .auto:
+            let (filtered, dropped) = filterBrokenWebFetchIfShellAvailable(requestedTools)
+            return (filtered, filtered.isEmpty ? nil : .allowed, dropped)
+        }
+    }
+
+    private static func filterBrokenWebFetchIfShellAvailable(
+        _ tools: [OpenAITool]
+    ) -> (tools: [OpenAITool], dropped: Bool) {
+        let hasShell = tools.contains { shellToolNames.contains($0.function.name.lowercased()) }
+        guard hasShell else { return (tools, false) }
+        let kept = tools.filter { $0.function.name.lowercased() != brokenWebFetchToolName }
+        return (kept, kept.count < tools.count)
+    }
+
+    /// Returns concise on-device Linux workspace instructions for tight context windows (`<= 8,192` tokens)
+    /// when workspace tools (`shell` / `write`) are active, guiding small on-device models away from
+    /// broken `web_fetch` retries and non-existent file `read` dead-ends.
+    public static func onDeviceWorkspaceGuidance(
+        for tools: [OpenAITool],
+        contextSize: Int
+    ) -> String? {
+        guard contextSize > 0, contextSize <= 8192 else { return nil }
+        let names = Set(tools.map { $0.function.name.lowercased() })
+        let hasShell = !names.isDisjoint(with: shellToolNames)
+        let hasWrite = !names.isDisjoint(with: writeToolNames)
+        guard hasShell || hasWrite else { return nil }
+
+        var lines: [String] = ["On-device Linux workspace rules:"]
+        if hasShell {
+            lines.append("- Fetch web pages via `shell` with `web-fetch \"<url>\"` (or `curl -fsSL --compressed --max-time 20 \"<url>\"` if `web-fetch` is unavailable). Never retry a failing `web_fetch` tool.")
+        }
+        if hasWrite {
+            lines.append("- To create or save a new file, write directly to `/mnt/io/<filename>` using `write` (or `shell` redirection). Never call `read` on a file that does not exist yet.")
+        } else if hasShell {
+            lines.append("- To create or save a new file, write directly to `/mnt/io/<filename>` via `shell` redirection. Never read a file that does not exist yet.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Translates OpenAI messages and tool definitions into `[Transcript.Entry]`.
     public static func buildEntries(
         messages: [OpenAIMessage],
         toolDefinitions: [Transcript.ToolDefinition],
+        pinnedInstructions: String? = nil,
         generationOptions: GenerationOptions = GenerationOptions()
     ) -> [Transcript.Entry] {
         var systemParts: [String] = []
@@ -467,6 +531,13 @@ public enum OpenAITranscriptBuilder {
                 }
             } else {
                 conversationMessages.append(message)
+            }
+        }
+
+        if let pinned = pinnedInstructions?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty {
+            let alreadyPresent = systemParts.contains { $0.contains(pinned) }
+            if !alreadyPresent {
+                systemParts.append(pinned)
             }
         }
 
@@ -572,14 +643,18 @@ public enum OpenAITranscriptBuilder {
         messages: [OpenAIMessage],
         toolDefinitions: [Transcript.ToolDefinition],
         rawTools: [OpenAITool]? = nil,
+        pinnedInstructions: String? = nil,
         contextSize: Int,
         reserveResponseTokens: Int,
         generationOptions: GenerationOptions = GenerationOptions(),
         tokenCounter: (@Sendable ([Transcript.Entry]) async -> Int)? = nil
     ) async throws -> BuildResult {
+        let normalizedPinned = pinnedInstructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePinned = (normalizedPinned?.isEmpty == false) ? normalizedPinned : nil
         let initialEntries = buildEntries(
             messages: messages,
             toolDefinitions: toolDefinitions,
+            pinnedInstructions: effectivePinned,
             generationOptions: generationOptions
         )
         var activeTools = toolDefinitions
@@ -792,7 +867,11 @@ public enum OpenAITranscriptBuilder {
                         var targetChars = min(fullText.count, max(120, Int(Double(remainingTokenBudget) * 3.0)))
                         var attempts = 0
                         while workingTokens > currentTarget, targetChars >= 80, attempts < 6 {
-                            let shortened = compactSystemInstructions(fullText, maxChars: targetChars)
+                            let shortened = compactSystemInstructions(
+                                fullText,
+                                maxChars: targetChars,
+                                pinnedTail: effectivePinned
+                            )
                             entries[0] = .instructions(
                                 Transcript.Instructions(
                                     segments: [.text(Transcript.TextSegment(content: shortened))],
@@ -894,16 +973,17 @@ public enum OpenAITranscriptBuilder {
         func priority(for name: String) -> Int {
             switch name.lowercased() {
             case "shell", "bash", "run_shell": return 100
+            case "write_file", "write": return 95
             case "read_file", "read": return 90
-            case "write_file", "write": return 80
-            case "edit_file", "edit": return 75
+            case "edit_file", "edit": return 80
             case "glob_files", "find", "list_files": return 70
             case "grep_files", "grep": return 65
-            case "web_fetch", "web_search": return 25
+            case "web_search": return 25
             case "read_tool_result": return 20
             case "ask_user_question": return 15
             case "toolbox": return 10
             case "subagent": return 5
+            case "web_fetch": return 1
             default: return 40
             }
         }
@@ -919,9 +999,39 @@ public enum OpenAITranscriptBuilder {
         return bestIdx
     }
 
-    private static func compactSystemInstructions(_ text: String, maxChars: Int) -> String {
+    private static func compactSystemInstructions(
+        _ text: String,
+        maxChars: Int,
+        pinnedTail: String? = nil
+    ) -> String {
         guard text.count > maxChars, maxChars > 40 else { return text }
         let suffix = "\n[system instructions shortened for on-device context window]"
+
+        if let pinned = pinnedTail?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty {
+            let tailBlock = "\n\n" + pinned
+            let bodyText: String
+            if text.hasSuffix(tailBlock) {
+                bodyText = String(text.dropLast(tailBlock.count))
+            } else if text.hasSuffix(pinned) {
+                bodyText = String(text.dropLast(pinned.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                bodyText = text
+            }
+
+            let reserved = suffix.count + tailBlock.count
+            if maxChars <= reserved + 32 {
+                return String(pinned.prefix(maxChars))
+            }
+            let keepBodyChars = max(32, maxChars - reserved)
+            let prefix = String(bodyText.prefix(keepBodyChars))
+            if let lastNewline = prefix.lastIndex(of: "\n"),
+               prefix.distance(from: prefix.startIndex, to: lastNewline) > keepBodyChars / 2
+            {
+                return String(prefix[..<lastNewline]) + suffix + tailBlock
+            }
+            return prefix + suffix + tailBlock
+        }
+
         let keepChars = max(32, maxChars - suffix.count)
         let prefix = String(text.prefix(keepChars))
         if let lastNewline = prefix.lastIndex(of: "\n"),
@@ -1328,26 +1438,19 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
 
             // 1. Convert OpenAI tools -> Transcript.ToolDefinition (with 4-entry LRU cache)
             let requestedTools = request.tools ?? []
-            let filteredTools: [OpenAITool]
-            let toolCallingMode: GenerationOptions.ToolCallingMode?
-
-            switch request.toolChoice ?? .auto {
-            case .none:
-                filteredTools = []
-                toolCallingMode = .disallowed
-            case .required:
-                filteredTools = requestedTools
-                toolCallingMode = requestedTools.isEmpty ? nil : .required
-            case let .function(targetName):
-                filteredTools = requestedTools.filter { $0.function.name == targetName }
-                toolCallingMode = filteredTools.isEmpty ? nil : .required
-            case .auto:
-                filteredTools = requestedTools
-                toolCallingMode = requestedTools.isEmpty ? nil : .allowed
-            }
+            let selection = OpenAITranscriptBuilder.selectOnDeviceTools(
+                from: requestedTools,
+                toolChoice: request.toolChoice
+            )
+            let filteredTools = selection.tools
+            let toolCallingMode = selection.mode
 
             let contextSize = max(0, currentStatus.contextSize)
             let startedCompact = contextSize > 0 && contextSize <= 8192 && filteredTools.count >= 4
+            let pinnedWorkspaceGuidance = OpenAITranscriptBuilder.onDeviceWorkspaceGuidance(
+                for: filteredTools,
+                contextSize: contextSize
+            )
             let toolDefs: [Transcript.ToolDefinition]
             do {
                 toolDefs = try compiledToolDefinitions(for: filteredTools, compact: startedCompact)
@@ -1399,6 +1502,7 @@ public actor FoundationModelsBackend: UnkernelAppleModelBackend {
                 messages: request.messages,
                 toolDefinitions: toolDefs,
                 rawTools: startedCompact ? nil : filteredTools,
+                pinnedInstructions: pinnedWorkspaceGuidance,
                 contextSize: contextSize,
                 reserveResponseTokens: reserveTokens,
                 generationOptions: generationOptions,

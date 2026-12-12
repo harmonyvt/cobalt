@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+web-fetch: Reliable HTTP/HTTPS text & HTML fetcher for Unkernel Linux.
+
+Works around fx v0.0.20's built-in `web_fetch` failing with
+"unsupported content encoding" on Brotli (`br`) and `zstd` responses by
+delegating transport/decompression to `curl --compressed` and extracting
+clean readable text from HTML with Python's standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html.parser
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+DEFAULT_MAX_CHARS = 8_000
+MIN_MAX_CHARS = 200
+MAX_MAX_CHARS = 200_000
+
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
+MIN_MAX_BYTES = 1_024
+MAX_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+DEFAULT_TIMEOUT = 20
+MIN_TIMEOUT = 1
+MAX_TIMEOUT = 120
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+)
+
+BLOCKED_HOSTS = frozenset({"cobalt-llm.internal"})
+
+BINARY_PREFIXES = ("image/", "video/", "audio/", "font/")
+BINARY_EXACT = frozenset(
+    {
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-tar",
+        "application/x-xz",
+        "application/wasm",
+    }
+)
+
+
+class ReadableHTMLParser(html.parser.HTMLParser):
+    """Lightweight stdlib HTML-to-readable-text extractor."""
+
+    SKIP_TAGS = frozenset(
+        {
+            "script",
+            "style",
+            "noscript",
+            "svg",
+            "template",
+            "iframe",
+            "canvas",
+            "object",
+            "embed",
+            "math",
+        }
+    )
+    HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+    BLOCK_TAGS = frozenset(
+        {
+            "p",
+            "div",
+            "section",
+            "article",
+            "main",
+            "aside",
+            "header",
+            "footer",
+            "nav",
+            "blockquote",
+            "pre",
+            "ul",
+            "ol",
+            "dl",
+            "dt",
+            "dd",
+            "tr",
+            "table",
+            "figure",
+            "figcaption",
+            "address",
+            "hr",
+            "br",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self.parts: list[str] = []
+        self._skip_depth = 0
+        self._in_head = False
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        tag = tag.lower()
+        if tag == "head":
+            self._in_head = True
+            return
+        if tag == "title":
+            self._in_title = True
+            return
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        if tag in self.HEADING_TAGS:
+            self.parts.append("\n\n")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag in ("td", "th"):
+            self.parts.append(" | ")
+        elif tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag == "head":
+            self._in_head = False
+            return
+        if tag == "title":
+            self._in_title = False
+            return
+        if tag in self.SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        if tag in self.HEADING_TAGS or tag in self.BLOCK_TAGS or tag == "li":
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if self._skip_depth > 0 or self._in_head:
+            return
+        self.parts.append(data)
+
+    def extracted_text(self) -> str:
+        title = re.sub(r"\s+", " ", "".join(self.title_parts)).strip()
+        raw = "".join(self.parts)
+        lines: list[str] = []
+        blank_run = 0
+        for raw_line in raw.splitlines():
+            cleaned = re.sub(r"[ \t\r\f\v]+", " ", raw_line).strip()
+            if not cleaned or cleaned == "|":
+                blank_run += 1
+                if blank_run == 1 and lines:
+                    lines.append("")
+            else:
+                blank_run = 0
+                lines.append(cleaned)
+        body = "\n".join(lines).strip()
+        if title and not body.lower().startswith(title.lower()):
+            return f"Title: {title}\n\n{body}" if body else f"Title: {title}"
+        return body
+
+
+def validate_url(url: str) -> str:
+    trimmed = url.strip()
+    parsed = urllib.parse.urlsplit(trimmed)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL scheme '{parsed.scheme or ''}' (only http and https are allowed)")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL is missing a hostname")
+    if host in BLOCKED_HOSTS or any(host.endswith(f".{b}") for b in BLOCKED_HOSTS):
+        raise ValueError(f"blocked internal host '{host}'")
+    return trimmed
+
+
+def parse_final_headers(header_bytes: bytes) -> tuple[int, str, str, str]:
+    """Parses the final HTTP response block from `curl -D` output."""
+    text = header_bytes.decode("iso-8859-1", errors="replace")
+    blocks = [b for b in re.split(r"\r?\n\r?\n", text.strip()) if b.strip()]
+    if not blocks:
+        return 0, "", "", "utf-8"
+
+    last_block = blocks[-1]
+    lines = last_block.splitlines()
+    status_code = 0
+    reason = ""
+    if lines:
+        m = re.match(r"^HTTP/\S+\s+(\d{3})(?:\s+(.*))?$", lines[0].strip(), re.IGNORECASE)
+        if m:
+            status_code = int(m.group(1))
+            reason = (m.group(2) or "").strip()
+
+    content_type = ""
+    charset = "utf-8"
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        if k.strip().lower() == "content-type":
+            raw_ct = v.strip()
+            content_type = raw_ct.split(";", 1)[0].strip().lower()
+            cm = re.search(r"charset=([^\s;\"']+)", raw_ct, re.IGNORECASE)
+            if cm:
+                charset = cm.group(1).strip().strip("\"'")
+    return status_code, reason, content_type, charset
+
+
+def is_binary_content_type(content_type: str) -> bool:
+    if not content_type:
+        return False
+    return content_type in BINARY_EXACT or content_type.startswith(BINARY_PREFIXES)
+
+
+def looks_like_html(content_type: str, sample_text: str) -> bool:
+    if content_type in ("text/html", "application/xhtml+xml"):
+        return True
+    if content_type and not content_type.startswith("text/"):
+        return False
+    head = sample_text.lstrip()[:256].lower()
+    return head.startswith("<!doctype html") or head.startswith("<html") or "<body" in head
+
+
+def truncate_text(text: str, max_chars: int, byte_capped: bool, max_bytes: int) -> str:
+    total_chars = len(text)
+    suffix_parts: list[str] = []
+    out = text
+    if total_chars > max_chars:
+        cut = out[:max_chars]
+        # Prefer a clean newline or space boundary near the end
+        nl = cut.rfind("\n")
+        if nl > int(max_chars * 0.75):
+            cut = cut[:nl]
+        else:
+            sp = cut.rfind(" ")
+            if sp > int(max_chars * 0.85):
+                cut = cut[:sp]
+        out = cut.rstrip()
+        suffix_parts.append(f"truncated at {len(out)} chars of {total_chars} chars")
+    if byte_capped:
+        suffix_parts.append(f"response body capped at {max_bytes} bytes")
+    if suffix_parts:
+        out = f"{out}\n\n[{'; '.join(suffix_parts)}]"
+    return out
+
+
+def fetch_url(
+    url: str,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    timeout: int = DEFAULT_TIMEOUT,
+    raw: bool = False,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> str:
+    safe_url = validate_url(url)
+    max_chars = max(MIN_MAX_CHARS, min(MAX_MAX_CHARS, int(max_chars)))
+    max_bytes = max(MIN_MAX_BYTES, min(MAX_MAX_BYTES, int(max_bytes)))
+    timeout = max(MIN_TIMEOUT, min(MAX_TIMEOUT, int(timeout)))
+
+    with tempfile.TemporaryDirectory(prefix="web-fetch-") as tmpdir:
+        headers_path = os.path.join(tmpdir, "headers.txt")
+        cmd = [
+            "curl",
+            "-sS",
+            "-L",
+            "--compressed",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "5",
+            "--connect-timeout",
+            str(min(10, timeout)),
+            "--max-time",
+            str(timeout),
+            "-A",
+            user_agent,
+            "-H",
+            "Accept: text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
+            "-H",
+            "Accept-Language: en-US,en;q=0.9",
+            "-D",
+            headers_path,
+            "--",
+            safe_url,
+        ]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+
+        chunks: list[bytes] = []
+        total_read = 0
+        byte_capped = False
+        try:
+            while True:
+                chunk = proc.stdout.read(32_768)
+                if not chunk:
+                    break
+                remaining = max_bytes - total_read
+                if len(chunk) > remaining:
+                    if remaining > 0:
+                        chunks.append(chunk[:remaining])
+                        total_read += remaining
+                    byte_capped = True
+                    proc.terminate()
+                    break
+                chunks.append(chunk)
+                total_read += len(chunk)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+        try:
+            stderr_bytes = proc.stderr.read()
+            proc.stderr.close()
+        except Exception:
+            stderr_bytes = b""
+
+        try:
+            exit_code = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            exit_code = proc.wait()
+
+        header_bytes = b""
+        if os.path.exists(headers_path):
+            with open(headers_path, "rb") as hf:
+                header_bytes = hf.read()
+
+    if exit_code != 0 and not byte_capped:
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err_msg or f"curl exited with status {exit_code}")
+
+    status_code, reason, content_type, charset = parse_final_headers(header_bytes)
+    if status_code >= 400:
+        detail = f"HTTP {status_code}" + (f" {reason}" if reason else "")
+        raise RuntimeError(f"{detail} for {safe_url}")
+
+    body_bytes = b"".join(chunks)
+    if not raw and is_binary_content_type(content_type):
+        raise RuntimeError(
+            f"binary content ({content_type}, {len(body_bytes)} bytes); "
+            f'download directly with: curl -fsSL -o /mnt/io/<file> "{safe_url}"'
+        )
+
+    try:
+        decoded = body_bytes.decode(charset, errors="replace")
+    except LookupError:
+        decoded = body_bytes.decode("utf-8", errors="replace")
+
+    if not raw and looks_like_html(content_type, decoded):
+        parser = ReadableHTMLParser()
+        parser.feed(decoded)
+        parser.close()
+        text = parser.extracted_text()
+    else:
+        text = decoded.strip()
+
+    return truncate_text(text, max_chars=max_chars, byte_capped=byte_capped, max_bytes=max_bytes)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="web-fetch",
+        description="Fetch an http(s) URL with full gzip/br/zstd decompression and readable text extraction.",
+    )
+    p.add_argument("url", help="HTTP or HTTPS URL to fetch")
+    p.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help=f"Maximum output characters (default: {DEFAULT_MAX_CHARS})",
+    )
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help=f"Maximum response bytes to download (default: {DEFAULT_MAX_BYTES})",
+    )
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"Request timeout in seconds (default: {DEFAULT_TIMEOUT})",
+    )
+    p.add_argument(
+        "--raw",
+        action="store_true",
+        help="Output decoded body without HTML-to-text extraction",
+    )
+    p.add_argument(
+        "--user-agent",
+        default=DEFAULT_USER_AGENT,
+        help="Override User-Agent header",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        output = fetch_url(
+            url=args.url,
+            max_chars=args.max_chars,
+            max_bytes=args.max_bytes,
+            timeout=args.timeout,
+            raw=args.raw,
+            user_agent=args.user_agent,
+        )
+    except ValueError as exc:
+        print(f"web-fetch: invalid URL: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"web-fetch: {exc}", file=sys.stderr)
+        return 1
+
+    sys.stdout.write(output)
+    if output and not output.endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

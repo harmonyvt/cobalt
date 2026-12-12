@@ -1229,6 +1229,7 @@ public actor UnkernelEngine {
         if !snapshot.state.isReady {
             try await boot()
         }
+        _ = try? FxAgentsGuideWriter.syncIfManaged(workspaceRoot: nineP.ioRootURL)
         await ensureGuestLLMRelay()
         startEventLoopIfNeeded()
         cancelIdleSleepTimer()
@@ -1460,6 +1461,7 @@ public actor UnkernelEngine {
             workspaceRoot: nineP.ioRootURL,
             configuration: config
         )
+        _ = try? FxAgentsGuideWriter.syncIfManaged(workspaceRoot: nineP.ioRootURL)
     }
 
     private static let guestLLMRelayBootstrapCommand = """

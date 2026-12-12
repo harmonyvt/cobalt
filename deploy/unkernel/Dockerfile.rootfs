@@ -51,7 +51,8 @@ COPY deploy/unkernel/fx-config/AGENTS.md /etc/fx/AGENTS.md
 COPY deploy/unkernel/fx-config/skills/cobalt-media/SKILL.md /etc/fx/skills/cobalt-media/SKILL.md
 COPY deploy/unkernel/fx-config/fx-init-home /usr/local/bin/fx-init-home
 COPY deploy/unkernel/fx-config/fx-wrapper /usr/local/bin/fx
-RUN chmod 0755 /usr/local/bin/fx-init-home /usr/local/bin/fx \
+COPY deploy/unkernel/bin/web-fetch /usr/local/bin/web-fetch
+RUN chmod 0755 /usr/local/bin/fx-init-home /usr/local/bin/fx /usr/local/bin/web-fetch \
     && chmod 0644 /etc/fx/AGENTS.md /etc/fx/skills/cobalt-media/SKILL.md
 
 # Unkernel boot integration: BusyBox /sbin/init runs /usr/local/sbin/kw-sysinit
@@ -97,6 +98,9 @@ RUN set -e; \
     qjs -e 'console.log("quickjs-ok")'; \
     sh -n /usr/local/bin/fx-init-home; \
     sh -n /usr/local/bin/fx; \
+    python3 -B -c "import py_compile; py_compile.compile('/usr/local/bin/web-fetch', cfile='/tmp/web-fetch.pyc', doraise=True)"; \
+    rm -f /tmp/web-fetch.pyc; \
+    /usr/local/bin/web-fetch --help >/dev/null; \
     /usr/local/bin/fx --version; \
     rm -rf /root/.fx
 
