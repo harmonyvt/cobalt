@@ -42,15 +42,17 @@ struct StageScreen: View {
                 #if os(iOS)
                 QueueToolbarItem(model: model)
                 #endif
-                #if os(macOS)
-                ToolbarItem(placement: .primaryAction) {
-                    Button(Copy.Stage.refresh, systemImage: Symbol.retry) { Task { await store.load() } }
-                        .disabled(store.state == .loading)
-                        .keyboardShortcut("r", modifiers: .command)
-                        .help(Copy.Stage.refresh)
-                }
-                #endif
             }
+            #if os(macOS)
+            .background {
+                Button(Copy.Stage.refresh) { Task { await store.load() } }
+                    .disabled(store.state == .loading)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+            #endif
             .task { await store.load() }
             .task { await loadCollections() }
             .onAppear { syncPolling() }

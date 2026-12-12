@@ -101,4 +101,64 @@ import Testing
         let second = await iterator.next()
         #expect(second?.phase == .background)
     }
+
+    #if os(macOS)
+    @Test func macResignActiveTriggersForegroundRefreshAfterDelay() async {
+        let rig = LineRig(.server)
+        let app = rig.app
+        app.activationNeedsForeground = false
+
+        let lifecycle = AppLifecycle()
+        let hook = AppModelLifecycle(model: app)
+        lifecycle.register(hook, order: .work)
+
+        // Start active.
+        lifecycle.feed(.becameActive)
+        #expect(!app.activationNeedsForeground)
+
+        // Brief focus blip (< macResignRefreshDelay): should not re-trigger foreground.
+        lifecycle.feed(.willResignActive)
+        #expect(app.resignedAt == rig.clock.now())
+        rig.clock.jump(by: 1)
+        lifecycle.feed(.becameActive)
+        #expect(app.resignedAt == nil)
+        #expect(!app.activationNeedsForeground)
+        #expect(app.foregrounding == nil)
+
+        // Leaving for >= macResignRefreshDelay (e.g. Cmd-Tab away): returning triggers foreground.
+        lifecycle.feed(.willResignActive)
+        rig.clock.jump(by: AppModel.macResignRefreshDelay + 1)
+        lifecycle.feed(.becameActive)
+        #expect(app.resignedAt == nil)
+        // Wait for activated()'s Task to spawn/complete foreground().
+        for _ in 0..<20 where app.activationNeedsForeground {
+            await Task.yield()
+        }
+        await app.foregrounding?.value
+        #expect(!app.activationNeedsForeground)
+    }
+
+    @Test func macHiddenAlwaysMarksActivationNeedsForeground() {
+        let app = AppModel.preview()
+        app.activationNeedsForeground = false
+        let hook = AppModelLifecycle(model: app)
+
+        hook.lifecycle(.hidden, snapshot: LifecycleSnapshot(phase: .background))
+        #expect(app.activationNeedsForeground)
+        #expect(app.resignedAt == nil)
+    }
+    #endif
+
+    @Test func pickUpSharedJobsRefreshesLibraryWhenSyncEngineIsOff() async {
+        let app = AppModel.preview()
+        app.capabilities.library = true
+        app.capabilities.shareSets = true
+        #expect(app.library.sync == nil)
+
+        await app.pickUpSharedJobs()
+        for _ in 0..<20 where app.library.posts.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!app.library.posts.isEmpty)
+    }
 }

@@ -435,8 +435,28 @@ private struct LibraryContent: View {
                 if phase == .background { controller.relockHidden() } else if phase == .active { controller.promptIfNeeded() }
             }
             .onChange(of: model.selectedTab) { _, tab in
-                if tab == .library { controller.promptIfNeeded() } else { controller.relockHidden() }
+                if tab == .library {
+                    controller.promptIfNeeded()
+                    #if os(macOS)
+                    if model.capabilities.library { Task { await controller.refresh() } }
+                    if model.capabilities.shareSets { Task { await model.shareSets.refresh() } }
+                    #endif
+                } else {
+                    controller.relockHidden()
+                }
             }
+            #if os(macOS)
+            // Keep the Mac library live-updated while visible in front without requiring a toolbar refresh button.
+            .task(id: macAutoRefreshActive) {
+                guard macAutoRefreshActive else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, macAutoRefreshActive else { break }
+                    if model.capabilities.library { await library.refresh() }
+                    if model.capabilities.shareSets { await model.shareSets.refresh() }
+                }
+            }
+            #endif
             .onDisappear { if model.selectedTab != .library { controller.relockHidden() } }
             .onChange(of: library.expandedPostID, initial: true) { _, id in
                 guard let id else { return }
@@ -619,12 +639,6 @@ private struct LibraryContent: View {
         ToolbarItemGroup(placement: .primaryAction) {
             // select lives in the pill at the bottom (`LibrarySelectPill`), not here
             if !sortLeads { sortMenu }
-            #if os(macOS)
-            Button(Copy.Library2.refresh, systemImage: Symbol.Library.refresh) { Task { await controller.refresh() } }
-                .labelStyle(.iconOnly)
-                .keyboardShortcut("r", modifiers: .command)
-                .help(Copy.Library2.refresh)
-            #endif
             #if os(iOS)
             if tier == .compact {
                 LibraryAddMenu(showsFile: model.capabilities.showsFileButton)
@@ -663,11 +677,22 @@ private struct LibraryContent: View {
     }
 
     #if os(macOS)
-    /// `view ▸ as mosaic ⌘1` / `as table ⌘2`: invisible buttons that stay in the hierarchy so the shortcuts work.
+    private var macAutoRefreshActive: Bool {
+        model.selectedTab == .library
+            && lifecycle.isForeground
+            && !model.isPreview
+            && !controller.selecting
+            && !library.showingHidden
+            && library.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// `view ▸ as mosaic ⌘1` / `as table ⌘2` / `refresh library ⌘R`: invisible buttons that stay in the hierarchy so
+    /// the shortcuts work without cluttering the toolbar.
     private var macShortcuts: some View {
         Group {
             Button(Copy.Library2.asMosaic) { library.viewMode = .mosaic }.keyboardShortcut("1", modifiers: .command)
             Button(Copy.Library2.asTable) { library.viewMode = .table }.keyboardShortcut("2", modifiers: .command)
+            Button(Copy.Library2.refresh) { Task { await controller.refresh() } }.keyboardShortcut("r", modifiers: .command)
         }
         .frame(width: 0, height: 0)
         .opacity(0)

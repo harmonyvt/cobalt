@@ -267,6 +267,11 @@ public final class AppModel {
     /// The app left the front since the last `foreground()` run began: the next activation runs it again
     /// (`AppModel+Lifecycle.swift`). True until the first run, so an activation before the launch task runs one.
     @ObservationIgnored var activationNeedsForeground = true
+    /// When the app last resigned active on macOS (`AppModel+Lifecycle.swift`), so returning after Cmd-Tab or
+    /// switching to another window refreshes automatically without thrashing on brief in-app focus blips.
+    @ObservationIgnored var resignedAt: Date?
+    /// Minimum time spent inactive on macOS before returning to active runs `foreground()`.
+    static let macResignRefreshDelay: TimeInterval = 3
     /// The app's listener for activations (`observeLifecycle`); nil in previews and tests unless one is wired.
     @ObservationIgnored var lifecycleHook: AppModelLifecycle?
 
@@ -779,6 +784,7 @@ public final class AppModel {
     public func foreground() async {
         if let running = foregrounding { return await running.value }
         activationNeedsForeground = false
+        resignedAt = nil
         let run = Task { @MainActor in
             await settings.boot()
             await refreshServer()
@@ -816,7 +822,14 @@ public final class AppModel {
         await offlineDownloads.reconcile()
         await photosSync.refresh()
         await photosSync.reconcile()
-        if let sync = library.sync, sync.isActive { Task { await sync.kick(.foreground) } }
+        if let sync = library.sync, sync.isActive {
+            Task { await sync.kick(.foreground) }
+        } else if capabilities.library {
+            Task { await library.refresh() }
+        }
+        if capabilities.shareSets {
+            Task { await shareSets.refresh() }
+        }
         // The Mac's pull of saves made anywhere (13.8): at launch and on every activation, once the engine has landed what
         // arrived. Not awaited: a slow library never holds the foregrounding.
         Task { @MainActor [savePull] in await savePull.check() }

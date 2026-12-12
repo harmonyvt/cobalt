@@ -17,6 +17,7 @@ struct LinksScreen: View {
     let model: AppModel
 
     @Environment(\.shell) private var shell
+    @Environment(\.lifecycle) private var lifecycle
     @Environment(Pane.self) private var pane: Pane?
     @State private var controller: LinksController
 
@@ -45,17 +46,39 @@ struct LinksScreen: View {
             .toolbar {
                 #if os(iOS)
                 QueueToolbarItem(model: model)
-                #endif
                 ToolbarItem(placement: .primaryAction) {
                     Button(Copy.Links.refresh, systemImage: Symbol.retry) { Task { await store.refresh() } }
                         .labelStyle(.iconOnly)
                         .disabled(store.state == .loading)
-                        #if os(macOS)
-                        .keyboardShortcut("r", modifiers: .command)
-                        .help(Copy.Links.refresh)
-                        #endif
+                }
+                #endif
+            }
+            #if os(macOS)
+            .background {
+                Button(Copy.Links.refresh) { Task { await store.refresh() } }
+                    .disabled(store.state == .loading)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+            .onChange(of: model.selectedTab) { _, tab in
+                if tab == .links { Task { await store.refresh() } }
+            }
+            .onChange(of: lifecycle.phase) { old, phase in
+                if phase == .active, old != .active, model.selectedTab == .links {
+                    Task { await store.refresh() }
                 }
             }
+            .task(id: model.selectedTab == .links && lifecycle.isForeground && !model.isPreview) {
+                guard model.selectedTab == .links, lifecycle.isForeground, !model.isPreview else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { break }
+                    await store.refresh()
+                }
+            }
+            #endif
             .task { await store.refresh() }
             .linkPresentations(controller)
     }
