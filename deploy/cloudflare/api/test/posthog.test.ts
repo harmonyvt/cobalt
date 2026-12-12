@@ -41,6 +41,16 @@ describe("op events", () => {
         expect(e.properties).not.toHaveProperty("error_code");
     });
 
+    it("treats HTTP 101 WebSocket upgrades (kernel.bridge) as ok: true without an exception", () => {
+        const events = opEvent(
+            { op: "kernel.bridge", surface: "app", status: 101, ms: 12, host: "api", method: "GET", session: SESSION, client: "ios" },
+            Date.UTC(2026, 11, 12),
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0].event).toBe("op");
+        expect(events[0].properties).toMatchObject({ op: "kernel.bridge", status: 101, ok: true });
+    });
+
     it("adds an exception for a server failure, not for a refusal", () => {
         const failed = opEvent({ op: "studio.save", surface: "mcp", status: 503, ms: 5, error: "error.api.generic", thread: "t1" }, 0);
         expect(failed.map((e) => e.event)).toEqual(["op", "$exception"]);
@@ -105,6 +115,76 @@ describe("telemetry mirror", () => {
         expect(out.map((e) => e.event)).toEqual(["app_log", "app_log", "$exception"]);
         expect(out[0].properties).toMatchObject({ level: "warn", cat: "upload", msg: "slow", data_ms: 9000, platform: "ios", app_version: "8.7", $session_id: SESSION, install: SESSION });
         expect(out[2].properties).toMatchObject({ source: "app", crash_kind: "crash", $exception_level: "fatal" });
+    });
+
+    it("attaches MetricKit callStackTree frames to $exception_list stacktrace and crash_top_frames", () => {
+        const out = telemetryEvents(
+            {
+                ...batch,
+                events: [],
+                crashes: [
+                    {
+                        ts: 5,
+                        kind: "crash",
+                        summary: "crash: exception type 6, signal 5",
+                        payload: {
+                            callStackTree: {
+                                callStacks: [
+                                    {
+                                        threadAttributed: false,
+                                        callStackRootFrames: [{ binaryName: "libsystem_pthread.dylib", offsetIntoBinaryTextSegment: 16 }],
+                                    },
+                                    {
+                                        threadAttributed: true,
+                                        callStackRootFrames: [
+                                            {
+                                                binaryName: "libdyld.dylib",
+                                                offsetIntoBinaryTextSegment: 64,
+                                                address: 0x100040,
+                                                subFrames: [
+                                                    {
+                                                        binaryName: "Cobalt",
+                                                        offsetIntoBinaryTextSegment: 4096,
+                                                        address: 0x101000,
+                                                        subFrames: [
+                                                            {
+                                                                binaryName: "MLX",
+                                                                symbolName: "mlx::core::eval",
+                                                                offsetIntoBinaryTextSegment: 512,
+                                                                address: 0x200200,
+                                                            },
+                                                        ],
+                                                    },
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                ],
+            },
+            SESSION,
+        );
+        expect(out).toHaveLength(1);
+        const exc = out[0];
+        expect(exc.properties.crash_top_frames).toBe("mlx::core::eval (MLX+0x200) <- Cobalt+0x1000 <- libdyld.dylib+0x40");
+        expect(exc.properties.$exception_list).toEqual([
+            {
+                type: "crash",
+                value: "crash: exception type 6, signal 5",
+                mechanism: { handled: false, synthetic: true },
+                stacktrace: {
+                    type: "raw",
+                    frames: [
+                        { function: "libdyld.dylib+0x40", module: "libdyld.dylib", instruction_addr: "0x100040", in_app: false, resolved: false },
+                        { function: "Cobalt+0x1000", module: "Cobalt", instruction_addr: "0x101000", in_app: true, resolved: false },
+                        { function: "mlx::core::eval (MLX+0x200)", module: "MLX", instruction_addr: "0x200200", in_app: false, resolved: true },
+                    ],
+                },
+            },
+        ]);
     });
 
     it("resolves per-record session over batch/header fallback and honours explicit null suppression", () => {

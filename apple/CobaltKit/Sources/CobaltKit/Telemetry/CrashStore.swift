@@ -128,12 +128,21 @@ enum DiagnosticIngest {
             id: "mk-\(digest)", ts: ts, kind: kind, summary: summary(of: json, kind: kind), events: events, hasPayload: true)
         let added = store.add(record, payload: looksLikeJSON(json) ? json : nil)
         if added {
-            log?.log(.error, .app, "diagnostic received", data: ["kind": .string(kind.rawValue), "summary": .string(record.summary)])
+            var data: [String: TelemetryValue] = [
+                "kind": .string(kind.rawValue),
+                "summary": .string(record.summary),
+            ]
+            let frames = topFrames(of: json, limit: 6)
+            if !frames.isEmpty {
+                data["frames"] = .string(frames.joined(separator: " <- "))
+            }
+            log?.log(.error, .app, "diagnostic received", data: data)
         }
         return added
     }
 
-    /// One line a person can scan: what MetricKit says went wrong, from the diagnostic's own metadata.
+    /// One line a person can scan: what MetricKit says went wrong, from the diagnostic's own metadata
+    /// plus the top attributed call-stack frames when present.
     /// Tolerant: a payload that is not the shape expected still gets the kind's name.
     static func summary(of json: Data, kind: CrashKind) -> String {
         let root = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] ?? [:]
@@ -163,8 +172,94 @@ enum DiagnosticIngest {
         case .launch: if let d = text("launchDuration") { parts.append("launch took \(d)") }
         case .uncleanExit: break
         }
-        let base = parts.isEmpty ? kind.rawValue : "\(kind.rawValue): " + parts.joined(separator: ", ")
+        var base = parts.isEmpty ? kind.rawValue : "\(kind.rawValue): " + parts.joined(separator: ", ")
+        let frames = topFrames(fromRoot: root, limit: 4)
+        if !frames.isEmpty {
+            base += " | top: " + frames.joined(separator: " <- ")
+        }
         return TelemetrySanitize.truncate(base, TelemetryLimits.summaryLength)
+    }
+
+    /// Extracts the innermost (top-of-stack / crashing PC first) frames from a MetricKit `callStackTree`
+    /// payload. Iterates boundedly so deeply nested or malformed JSON never recurses or fails.
+    static func topFrames(of json: Data, limit: Int = 8) -> [String] {
+        guard limit > 0,
+              let root = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+        else {
+            return []
+        }
+        return topFrames(fromRoot: root, limit: limit)
+    }
+
+    private static func topFrames(fromRoot root: [String: Any], limit: Int) -> [String] {
+        guard limit > 0,
+              let tree = root["callStackTree"] as? [String: Any],
+              let stacks = tree["callStacks"] as? [[String: Any]],
+              !stacks.isEmpty
+        else {
+            return []
+        }
+        let chosen = stacks.first(where: { ($0["threadAttributed"] as? Bool) == true }) ?? stacks[0]
+        guard let rootFrames = chosen["callStackRootFrames"] as? [[String: Any]],
+              var current = rootFrames.first
+        else {
+            return []
+        }
+
+        // MetricKit nests `subFrames` from thread entry (outermost) toward the crashing instruction (innermost).
+        var chain: [String] = []
+        var depth = 0
+        while depth < 256 {
+            depth += 1
+            if let label = formatMetricKitFrame(current) {
+                chain.append(label)
+            }
+            guard let subFrames = current["subFrames"] as? [[String: Any]],
+                  let next = subFrames.first
+            else {
+                break
+            }
+            current = next
+        }
+
+        var top: [String] = []
+        for frame in chain.reversed() {
+            if top.last != frame {
+                top.append(frame)
+                if top.count >= limit { break }
+            }
+        }
+        return top
+    }
+
+    private static func formatMetricKitFrame(_ frame: [String: Any]) -> String? {
+        let binary = (frame["binaryName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let symbol = (frame["symbolName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let offset = (frame["offsetIntoBinaryTextSegment"] as? NSNumber)?.uint64Value
+        let address = (frame["address"] as? NSNumber)?.uint64Value
+
+        let location: String?
+        if let binary, !binary.isEmpty {
+            if let offset {
+                location = "\(binary)+0x\(String(offset, radix: 16))"
+            } else if let address {
+                location = "\(binary)@0x\(String(address, radix: 16))"
+            } else {
+                location = binary
+            }
+        } else if let address {
+            location = "0x\(String(address, radix: 16))"
+        } else {
+            location = nil
+        }
+
+        if let symbol, !symbol.isEmpty {
+            if let location {
+                return "\(symbol) (\(location))"
+            }
+            return symbol
+        }
+        return location
     }
 
     /// MetricKit hands over valid JSON; this only guards the splice into the request body.

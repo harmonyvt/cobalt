@@ -172,4 +172,64 @@ struct TelemetryCrashTests {
         #expect(all.count == CrashStore.maxRecords)
         #expect(all.first?.record.id == "r5")                        // the oldest went
     }
+
+    @Test func diagnosticSummaryAndTopFramesExtractAttributedCallStackInnermostFirst() throws {
+        let json = Data(#"""
+        {
+          "diagnosticMetaData": {
+            "exceptionType": 6,
+            "signal": 5,
+            "exceptionCode": 1,
+            "terminationReason": "Namespace SIGNAL, Code 0x5"
+          },
+          "callStackTree": {
+            "callStacks": [
+              {
+                "threadAttributed": false,
+                "callStackRootFrames": [
+                  {"binaryName": "libsystem_pthread.dylib", "offsetIntoBinaryTextSegment": 16}
+                ]
+              },
+              {
+                "threadAttributed": true,
+                "callStackRootFrames": [
+                  {
+                    "binaryName": "libdyld.dylib",
+                    "offsetIntoBinaryTextSegment": 64,
+                    "subFrames": [
+                      {
+                        "binaryName": "Cobalt",
+                        "offsetIntoBinaryTextSegment": 4096,
+                        "subFrames": [
+                          {
+                            "binaryName": "MLX",
+                            "symbolName": "mlx::core::eval",
+                            "offsetIntoBinaryTextSegment": 512
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """#.utf8)
+
+        let frames = DiagnosticIngest.topFrames(of: json, limit: 6)
+        #expect(frames == ["mlx::core::eval (MLX+0x200)", "Cobalt+0x1000", "libdyld.dylib+0x40"])
+
+        let summary = DiagnosticIngest.summary(of: json, kind: .crash)
+        #expect(summary.contains("exception type 6"))
+        #expect(summary.contains("signal 5"))
+        #expect(summary.contains("top: mlx::core::eval (MLX+0x200) <- Cobalt+0x1000"))
+
+        let dir = try makeTempDirectory()
+        let rt = runtime(dir)
+        #expect(DiagnosticIngest.ingest(json, kind: .crash, at: 1234, into: rt.crashes, log: rt.log))
+        rt.log.flush()
+        let diagLog = rt.log.recent(limit: 10).last { $0.e.msg == "diagnostic received" }
+        #expect(diagLog?.e.data["frames"] == .string("mlx::core::eval (MLX+0x200) <- Cobalt+0x1000 <- libdyld.dylib+0x40"))
+    }
 }

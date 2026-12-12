@@ -138,7 +138,8 @@ export function opEvent(c: OpCall, ts: number): PostHogEvent[] {
         surface: c.surface,
         status: c.status,
         ms: Math.round(c.ms),
-        ok: c.status >= 200 && c.status < 400,
+        // HTTP 101 Switching Protocols is a successful WebSocket upgrade (e.g. `kernel.bridge`).
+        ok: c.status === 101 || (c.status >= 200 && c.status < 400),
         error_code: c.error ?? undefined,
         route_host: c.host,
         method: c.method,
@@ -171,8 +172,95 @@ export type MirrorBatch = {
     install: string;
     session?: string | null;
     events: { ts: number; level: string; cat: string; msg: string; data: Record<string, string | number | boolean> | null; session?: string | null }[];
-    crashes: { ts: number; kind: string; summary: string; session?: string | null }[];
+    crashes: { ts: number; kind: string; summary: string; payload?: Record<string, unknown> | null; session?: string | null }[];
 };
+
+export type MetricKitStackFrame = {
+    function: string;
+    module?: string;
+    instruction_addr?: string;
+    in_app: boolean;
+    resolved: boolean;
+};
+
+const IN_APP_BINARIES = new Set(["Cobalt", "CobaltKit", "CobaltShare", "CobaltWidgets", "CobaltKeyboard"]);
+
+// Extracts up to 25 attributed call-stack frames from a MetricKit `callStackTree` payload so PostHog's
+// `$exception_list` and `$exception_functions` pinpoint the crashing frames instead of `[]`.
+export function extractMetricKitStack(
+    payload: Record<string, unknown> | null | undefined,
+): { frames: MetricKitStackFrame[]; topSummary: string } | null {
+    if (!payload || typeof payload !== "object") return null;
+    const tree = payload.callStackTree;
+    if (!tree || typeof tree !== "object" || Array.isArray(tree)) return null;
+    const callStacks = (tree as Record<string, unknown>).callStacks;
+    if (!Array.isArray(callStacks) || callStacks.length === 0) return null;
+
+    const stacks = callStacks.filter((s): s is Record<string, unknown> => !!s && typeof s === "object" && !Array.isArray(s));
+    if (stacks.length === 0) return null;
+    const chosen = stacks.find((s) => s.threadAttributed === true) ?? stacks[0];
+    const rootFrames = chosen.callStackRootFrames;
+    if (!Array.isArray(rootFrames) || rootFrames.length === 0) return null;
+
+    const firstRoot = rootFrames[0];
+    if (!firstRoot || typeof firstRoot !== "object" || Array.isArray(firstRoot)) return null;
+
+    const chain: MetricKitStackFrame[] = [];
+    let current: Record<string, unknown> | null = firstRoot as Record<string, unknown>;
+    let depth = 0;
+    while (current && depth < 128) {
+        depth += 1;
+        const binary = typeof current.binaryName === "string" ? current.binaryName.trim() : "";
+        const symbol = typeof current.symbolName === "string" ? current.symbolName.trim() : "";
+        const offset = typeof current.offsetIntoBinaryTextSegment === "number" && Number.isFinite(current.offsetIntoBinaryTextSegment)
+            ? Math.max(0, Math.floor(current.offsetIntoBinaryTextSegment))
+            : null;
+        const address = typeof current.address === "number" && Number.isFinite(current.address)
+            ? Math.max(0, Math.floor(current.address))
+            : null;
+
+        let fnName = "";
+        if (symbol) {
+            fnName = binary && offset !== null ? `${symbol} (${binary}+0x${offset.toString(16)})` : symbol;
+        } else if (binary && offset !== null) {
+            fnName = `${binary}+0x${offset.toString(16)}`;
+        } else if (binary && address !== null) {
+            fnName = `${binary}@0x${address.toString(16)}`;
+        } else if (binary) {
+            fnName = binary;
+        } else if (address !== null) {
+            fnName = `0x${address.toString(16)}`;
+        }
+
+        if (fnName) {
+            const frame: MetricKitStackFrame = {
+                function: fnName.slice(0, 160),
+                in_app: binary ? IN_APP_BINARIES.has(binary) : false,
+                resolved: symbol.length > 0,
+            };
+            if (binary) frame.module = binary.slice(0, 80);
+            if (address !== null) frame.instruction_addr = `0x${address.toString(16)}`;
+            chain.push(frame);
+        }
+
+        const sub = current.subFrames;
+        if (Array.isArray(sub) && sub.length > 0 && sub[0] && typeof sub[0] === "object" && !Array.isArray(sub[0])) {
+            current = sub[0] as Record<string, unknown>;
+        } else {
+            current = null;
+        }
+    }
+
+    if (chain.length === 0) return null;
+    // Keep the innermost 25 frames in PostHog/Sentry order (root -> leaf / crashing instruction last).
+    const frames = chain.slice(-25);
+    const topLabels: string[] = [];
+    for (let i = frames.length - 1; i >= 0 && topLabels.length < 6; i--) {
+        const label = frames[i].function;
+        if (topLabels[topLabels.length - 1] !== label) topLabels.push(label);
+    }
+    return { frames, topSummary: topLabels.join(" <- ").slice(0, MAX_PROP_CHARS) };
+}
 
 // Warn and error lines become `app_log`, crashes `$exception`. Debug and info lines stay in D1 only (volume).
 export function telemetryEvents(b: MirrorBatch, headerSession: string | null): PostHogEvent[] {
@@ -196,13 +284,23 @@ export function telemetryEvents(b: MirrorBatch, headerSession: string | null): P
         out.push(makeEvent("app_log", e.ts, { ...base, $session_id: resolveSession(e.session), ...data, level: e.level, cat: e.cat, msg: e.msg }));
     }
     for (const c of b.crashes) {
+        const stack = extractMetricKitStack(c.payload);
+        const exceptionItem: Record<string, unknown> = {
+            type: c.kind,
+            value: c.summary,
+            mechanism: { handled: false, synthetic: true },
+        };
+        if (stack && stack.frames.length > 0) {
+            exceptionItem.stacktrace = { type: "raw", frames: stack.frames };
+        }
         out.push(
             makeEvent("$exception", c.ts, {
                 ...base,
                 $session_id: resolveSession(c.session),
                 source: "app",
                 crash_kind: c.kind,
-                $exception_list: [{ type: c.kind, value: c.summary, mechanism: { handled: false, synthetic: true } }],
+                crash_top_frames: stack?.topSummary,
+                $exception_list: [exceptionItem],
                 $exception_level: c.kind === "crash" ? "fatal" : "error",
             }),
         );

@@ -140,6 +140,26 @@ public final class LocalModelStore {
         }
     }
 
+    /// Synchronously updates whether on-device MLX GPU execution is allowed (false while backgrounded on iOS).
+    public func setExecutionAllowed(_ allowed: Bool) {
+        runtimeBackend.setExecutionAllowed(allowed)
+    }
+
+    /// Cancels any active MLX load/prefill/generation and waits for Metal GPU work to drain without unloading weights.
+    public func cancelActiveGenerationAndDrain() async {
+        await runtimeBackend.cancelActiveWorkAndDrain()
+    }
+
+    /// Safely quiesces active MLX GPU work when entering background, optionally evicting resident weights afterwards.
+    public func quiesceForBackground(evictWeights: Bool) async {
+        runtimeBackend.setExecutionAllowed(false)
+        if evictWeights {
+            await evictLoadedWeights()
+        } else {
+            await runtimeBackend.cancelActiveWorkAndDrain()
+        }
+    }
+
     /// Unloads GPU/unified-memory weights (e.g., on memory warning or app backgrounding) while keeping files on disk.
     public func evictLoadedWeights() async {
         await runtimeBackend.unloadModel()

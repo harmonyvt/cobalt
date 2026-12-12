@@ -1246,4 +1246,394 @@ struct LocalModelsTests {
         #expect(restarted.memoryCapMB == 768)
         #expect(await runtime.lastBootOptions?.memoryMiB == 768)
     }
+
+    @Test("MLX prompt trimming enforces strict 4k and 8k token budgets, drops web_fetch, compacts tool schemas, and recalibrates against exact tokenizer")
+    func mlxPromptTrimmingUnder4kAnd8kBudgets() throws {
+        let verboseSystem = String(repeating: "You are an autonomous agent operating inside Unkernel Alpine Linux. Use /mnt/io for workspace files and keep answers concise.\n", count: 95)
+        let toolNames = [
+            "shell", "write", "read", "edit", "glob_files", "grep_files",
+            "web_fetch", "web_search", "read_tool_result", "ask_user_question", "toolbox", "subagent",
+        ]
+        let verboseTools: [OpenAITool] = toolNames.map { name in
+            OpenAITool(
+                function: OpenAIFunctionDefinition(
+                    name: name,
+                    description: "Detailed multi-line description for \(name) explaining every edge case and usage guideline in verbose prose.\nSecond line of explanation.",
+                    parameters: [
+                        "type": .string("object"),
+                        "properties": .object([
+                            "input": .object([
+                                "type": .string("string"),
+                                "description": .string(String(repeating: "Detailed parameter explanation for \(name). ", count: 14)),
+                                "title": .string("Input"),
+                                "examples": .array([.string("example-1")]),
+                            ]),
+                            "mode": .object([
+                                "type": .string("string"),
+                                "enum": .array([.string("fast"), .string("full")]),
+                                "description": .string(String(repeating: "Mode flag description. ", count: 10)),
+                            ]),
+                        ]),
+                        "required": .array([.string("input")]),
+                    ]
+                )
+            )
+        }
+
+        // 1. 4,096 token budget with realistic ~6.5k-token fx Turn 1 prompt -> trims strictly <= 3,072 input tokens.
+        let turn1Messages: [OpenAIMessage] = [
+            .system(verboseSystem),
+            .user("List the files in /mnt/io and summarize what is there."),
+        ]
+        let trimmed4k = try LocalModelPromptFormatter.trimToBudget(
+            messages: turn1Messages,
+            tools: verboseTools,
+            contextCap: 4_096
+        )
+        #expect(trimmed4k.maxInputTokens == 3_072)
+        #expect(trimmed4k.reservedGenerationTokens == 1_024)
+        #expect(trimmed4k.estimatedPromptTokens <= trimmed4k.maxInputTokens)
+        #expect(trimmed4k.trimmedEntries > 0)
+        #expect(trimmed4k.toolsDropped >= 1)
+        #expect(trimmed4k.compactedToolSchemas == true)
+        // Broken `web_fetch` must never survive when `shell` is present, while core workspace tools survive.
+        let survivingToolNames4k = (trimmed4k.tools ?? []).compactMap { ($0["function"] as? [String: any Sendable])?["name"] as? String }
+        #expect(!survivingToolNames4k.contains("web_fetch"))
+        #expect(survivingToolNames4k.contains("shell"))
+        #expect(survivingToolNames4k.contains("write"))
+        #expect(survivingToolNames4k.contains("read"))
+        // User query must always survive intact.
+        #expect(trimmed4k.messages.contains { $0.role == "user" && $0.content.contains("List the files in /mnt/io") })
+        // Generation maxTokens respects remaining KV headroom.
+        let maxGen4k = LocalModelPromptFormatter.computeGenerationMaxTokens(
+            requestedMaxTokens: 2_048,
+            promptTokens: trimmed4k.estimatedPromptTokens,
+            contextCap: 4_096
+        )
+        #expect(trimmed4k.estimatedPromptTokens + maxGen4k <= 4_096)
+
+        // 2. 8,192 token budget with multi-turn tool loop (> 10k tokens) -> compacts old tool outputs,
+        // drops oldest paired assistant+tool groups without leaving orphaned tool messages, and fits <= 6,144.
+        let bigOutput = String(repeating: "line: /mnt/io/media/clip_001.mp4 128MB\n", count: 320)
+        let multiTurnMessages: [OpenAIMessage] = [
+            .system(verboseSystem),
+            .user("First turn question."),
+            .assistant(nil, toolCalls: [OpenAIToolCall(id: "call_old", function: OpenAIFunctionCall(name: "shell", arguments: #"{"input":"ls -la"}"#))]),
+            .tool(callId: "call_old", name: "shell", content: bigOutput),
+            .assistant("First turn answer."),
+            .user("Second turn question: inspect the newest file."),
+            .assistant(nil, toolCalls: [OpenAIToolCall(id: "call_mid", function: OpenAIFunctionCall(name: "shell", arguments: #"{"input":"stat /mnt/io/a"}"#))]),
+            .tool(callId: "call_mid", name: "shell", content: bigOutput),
+            .assistant(nil, toolCalls: [OpenAIToolCall(id: "call_new", function: OpenAIFunctionCall(name: "read", arguments: #"{"input":"/mnt/io/notes.txt"}"#))]),
+            .tool(callId: "call_new", name: "read", content: bigOutput),
+        ]
+        let trimmed8k = try LocalModelPromptFormatter.trimToBudget(
+            messages: multiTurnMessages,
+            tools: verboseTools,
+            contextCap: 8_192
+        )
+        #expect(trimmed8k.maxInputTokens == 6_144)
+        #expect(trimmed8k.estimatedPromptTokens <= trimmed8k.maxInputTokens)
+        #expect(trimmed8k.trimmedEntries > 0)
+        // Verify zero orphaned `tool` messages (every `tool` message follows either `assistant(toolCalls)` or another `tool`).
+        for idx in trimmed8k.messages.indices where trimmed8k.messages[idx].role == "tool" {
+            #expect(idx > 0)
+            let prev = trimmed8k.messages[idx - 1]
+            let validPrev = prev.role == "tool" || (prev.role == "assistant" && !(prev.toolCalls ?? []).isEmpty)
+            #expect(validPrev)
+        }
+        // Active user turn survives.
+        #expect(trimmed8k.messages.contains { $0.role == "user" && $0.content.contains("Second turn question") })
+
+        // 3. Exact tokenizer recalibration when real BPE tokens are 1.6x denser than char heuristic.
+        let exactCounter: ([[String: any Sendable]], [[String: any Sendable]]?) -> Int = { msgs, tls in
+            let approxMsgs = msgs.map { d in
+                LocalModelNormalizedMessage(role: (d["role"] as? String) ?? "user", content: (d["content"] as? String) ?? "")
+            }
+            let base = LocalModelPromptFormatter.estimateTokens(messages: approxMsgs, tools: tls)
+            return Int(ceil(Double(base) * 1.6))
+        }
+        let recalibrated = try LocalModelPromptFormatter.trimToBudget(
+            messages: turn1Messages,
+            tools: verboseTools,
+            contextCap: 4_096,
+            tokenCounter: exactCounter
+        )
+        let verifiedExact = exactCounter(recalibrated.templateMessages, recalibrated.tools)
+        #expect(verifiedExact <= recalibrated.maxInputTokens)
+        #expect(recalibrated.estimatedPromptTokens == verifiedExact)
+
+        // 4. Impossible budget when exact tokenizer reports tokens above cap even for minimal prompt -> throws contextLengthExceeded.
+        #expect(throws: UnkernelLLMError.self) {
+            _ = try LocalModelPromptFormatter.trimToBudget(
+                messages: [.user("Hi")],
+                tools: nil,
+                contextCap: 512,
+                tokenCounter: { _, _ in 9_999 }
+            )
+        }
+    }
+
+    @Test("MLX lifecycle guard cancels active generation, drains GPU before eviction, blocks background requests, and restores on active")
+    @MainActor
+    func mlxLifecycleBackgroundGuardAndEvictionSafety() async throws {
+        final class GuardedFakeMLXBackend: LocalModelRuntimeBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var allowed = true
+            private var loadedID: String? = "ternary-bonsai-2-9b"
+            private var activeTask: Task<Void, Never>?
+            private var eventLog: [String] = []
+            private var drainCount = 0
+            private var unloadCount = 0
+
+            var isRuntimeSupported: Bool { true }
+
+            var events: [String] { lock.withLock { eventLog } }
+            var drains: Int { lock.withLock { drainCount } }
+            var unloads: Int { lock.withLock { unloadCount } }
+            var executionAllowed: Bool { lock.withLock { allowed } }
+
+            func loadedModelID() async -> String? {
+                lock.withLock { loadedID }
+            }
+
+            func loadModel(descriptor: LocalModelDescriptor, directory: URL, options: LocalModelInferenceOptions) async throws {
+                guard executionAllowed else {
+                    throw UnkernelLLMError.localModelError("Paused while backgrounded")
+                }
+                lock.withLock { loadedID = descriptor.id }
+            }
+
+            func setExecutionAllowed(_ allowed: Bool) {
+                let taskToCancel: Task<Void, Never>? = lock.withLock {
+                    self.allowed = allowed
+                    eventLog.append("allow:\(allowed)")
+                    return allowed ? nil : activeTask
+                }
+                taskToCancel?.cancel()
+            }
+
+            func cancelActiveWorkAndDrain() async {
+                let task = lock.withLock { () -> Task<Void, Never>? in
+                    eventLog.append("drain_start")
+                    return activeTask
+                }
+                task?.cancel()
+                if let task {
+                    await task.value
+                }
+                lock.withLock {
+                    drainCount += 1
+                    eventLog.append("drain_done")
+                }
+            }
+
+            func unloadModel() async {
+                await cancelActiveWorkAndDrain()
+                lock.withLock {
+                    unloadCount += 1
+                    loadedID = nil
+                    eventLog.append("unload")
+                }
+            }
+
+            func streamCompletion(
+                _ request: OpenAIChatCompletionRequest,
+                descriptor: LocalModelDescriptor,
+                directory: URL,
+                options: LocalModelInferenceOptions
+            ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+                guard executionAllowed else {
+                    return AsyncThrowingStream { cont in
+                        cont.finish(throwing: UnkernelLLMError.localModelError("On-device MLX inference is paused while Cobalt is in the background."))
+                    }
+                }
+                return AsyncThrowingStream { cont in
+                    let t = Task {
+                        defer {
+                            self.lock.withLock {
+                                self.activeTask = nil
+                                self.eventLog.append("gen_stopped")
+                            }
+                        }
+                        cont.yield(.statusPhase(.generating))
+                        do {
+                            try await Task.sleep(for: .seconds(5))
+                            cont.yield(.contentDelta("done"))
+                            cont.yield(.finish(reason: "stop"))
+                            cont.finish()
+                        } catch {
+                            cont.finish(throwing: CancellationError())
+                        }
+                    }
+                    self.lock.withLock {
+                        self.activeTask = t
+                        self.eventLog.append("gen_started")
+                    }
+                    cont.onTermination = { _ in t.cancel() }
+                }
+            }
+        }
+
+        let backend = GuardedFakeMLXBackend()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-mlx-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let downloads = LocalModelDownloadManager(rootDirectory: dir)
+        let store = LocalModelStore(downloads: downloads, runtimeBackend: backend)
+        let descriptor = try #require(LocalModelCatalog.descriptor(for: "ternary-bonsai-2-9b"))
+        let req = OpenAIChatCompletionRequest(model: descriptor.id, messages: [.user("Hello")], stream: true)
+
+        // Start an active generation stream in the foreground.
+        let stream = backend.streamCompletion(req, descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions())
+        let consumer = Task {
+            var gotError: Error?
+            do {
+                for try await _ in stream {}
+            } catch {
+                gotError = error
+            }
+            return gotError
+        }
+        // Wait until generation has started.
+        for _ in 0..<50 {
+            if backend.events.contains("gen_started") { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(backend.events.contains("gen_started"))
+
+        // Entering background with eviction enabled must cancel generation, drain GPU, and only THEN unload weights.
+        await store.quiesceForBackground(evictWeights: true)
+        let streamErr = await consumer.value
+        #expect(streamErr is CancellationError)
+        #expect(backend.executionAllowed == false)
+        #expect(backend.drains >= 1)
+        #expect(backend.unloads == 1)
+        #expect(await backend.loadedModelID() == nil)
+
+        // Ordering check: gen_stopped and drain_done must precede unload!
+        let events = backend.events
+        let stoppedIdx = try #require(events.firstIndex(of: "gen_stopped"))
+        let drainDoneIdx = try #require(events.firstIndex(of: "drain_done"))
+        let unloadIdx = try #require(events.firstIndex(of: "unload"))
+        #expect(stoppedIdx < drainDoneIdx)
+        #expect(drainDoneIdx < unloadIdx)
+
+        // New requests while backgrounded must fail cleanly without starting GPU work.
+        let rejectedStream = backend.streamCompletion(req, descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions())
+        var rejectedErr: Error?
+        do {
+            for try await _ in rejectedStream {}
+        } catch {
+            rejectedErr = error
+        }
+        let llmErr = try #require(rejectedErr as? UnkernelLLMError)
+        #expect(llmErr.httpStatus == 422)
+
+        // Returning to foreground re-enables execution, and quiesce without eviction drains without unloading.
+        store.setExecutionAllowed(true)
+        #expect(backend.executionAllowed == true)
+        try await backend.loadModel(descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions())
+        await store.quiesceForBackground(evictWeights: false)
+        #expect(backend.executionAllowed == false)
+        #expect(backend.unloads == 1) // still 1: did not unload
+        #expect(await backend.loadedModelID() == descriptor.id)
+    }
+
+    @Test("UnkernelLLMServer clamps MLX contextCap to model maxContextWindow and emits context_trimmed telemetry")
+    func unkernelLLMServerEmitsMLXTrimmingTelemetry() async throws {
+        struct TrimmingMLXBackend: LocalModelRuntimeBackend {
+            var isRuntimeSupported: Bool { true }
+            func loadedModelID() async -> String? { "ternary-bonsai-2-9b" }
+            func loadModel(descriptor: LocalModelDescriptor, directory: URL, options: LocalModelInferenceOptions) async throws {}
+            func unloadModel() async {}
+            func streamCompletion(
+                _ request: OpenAIChatCompletionRequest,
+                descriptor: LocalModelDescriptor,
+                directory: URL,
+                options: LocalModelInferenceOptions
+            ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    Task {
+                        do {
+                            let trimmed = try LocalModelPromptFormatter.trimToBudget(
+                                messages: request.messages,
+                                tools: request.tools,
+                                toolChoice: request.toolChoice,
+                                contextCap: options.contextCap,
+                                requestedMaxTokens: request.effectiveMaxTokens
+                            )
+                            if trimmed.trimmedEntries > 0 {
+                                continuation.yield(.contextTrimmed(trimmed.trimmedEntries))
+                            }
+                            continuation.yield(.prepMetrics(prepMs: 12, toolsDropped: trimmed.toolsDropped))
+                            continuation.yield(.statusPhase(.generating))
+                            continuation.yield(.contentDelta("Trimmed OK"))
+                            continuation.yield(.usage(OpenAIUsage(promptTokens: trimmed.estimatedPromptTokens, completionTokens: 4, totalTokens: trimmed.estimatedPromptTokens + 4)))
+                            continuation.yield(.finish(reason: "stop"))
+                            continuation.finish()
+                        } catch {
+                            continuation.finish(throwing: error)
+                        }
+                    }
+                }
+            }
+        }
+
+        let captured = Mutex<[(String, [String: TelemetryValue])]>([])
+        let token = UnkernelTelemetry.addTestObserver { name, values in
+            captured.withLock { $0.append((name, values)) }
+        }
+        defer { UnkernelTelemetry.removeTestObserver(token) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cobalt-mlx-trim-srv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let descriptor = try #require(LocalModelCatalog.descriptor(for: "ternary-bonsai-2-9b"))
+        let server = UnkernelLLMServer(mlxBackend: TrimmingMLXBackend())
+        await server.configureMLX(descriptor: descriptor, directory: dir, options: LocalModelInferenceOptions(contextCap: 4_096))
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let hugeSystem = String(repeating: "Long system prompt line for Unkernel fx.\n", count: 400)
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mlx/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            OpenAIChatCompletionRequest(
+                model: descriptor.id,
+                messages: [.system(hugeSystem), .user("Hi")],
+                tools: [
+                    OpenAITool(function: OpenAIFunctionDefinition(name: "shell", description: "Run shell")),
+                    OpenAITool(function: OpenAIFunctionDefinition(name: "web_fetch", description: "Broken fetch")),
+                ],
+                stream: true
+            )
+        )
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: data, as: UTF8.self).contains("Trimmed OK"))
+
+        let llmEvents = captured.withLock { list in
+            list.filter { $0.0 == "unkernel_llm_request" && $0.1["backend"] == .string("on_device_mlx") }
+        }
+        let evt = try #require(llmEvents.last)
+        #expect(evt.1["context_trimmed"] == .bool(true))
+        if case let .int(trimmedCount) = evt.1["trimmed_entries"] {
+            #expect(trimmedCount > 0)
+        } else {
+            Issue.record("Expected trimmed_entries int")
+        }
+        if case let .int(promptTok) = evt.1["prompt_tokens"] {
+            #expect(promptTok <= 3_072)
+        } else {
+            Issue.record("Expected prompt_tokens int")
+        }
+        #expect(evt.1["tools_dropped"] == .int(1))
+        #expect(evt.1["context_size"] == .int(4_096))
+    }
 }

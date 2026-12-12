@@ -16,6 +16,7 @@ extension AppModel {
         stage.observeLifecycle(lifecycle)
         swarms.observeLifecycle(lifecycle)
         lifecycle.register(hook, order: .work)
+        lifecycle.register(purgeable: hook)
     }
 
     /// The window's launch task and every activation share this: the server check and the pickup (`foreground()`),
@@ -56,18 +57,25 @@ final class AppModelLifecycle: LifecycleAware, Purgeable {
         guard let model else { return }
         switch event {
         case .becameActive:
+            model.localModels.setExecutionAllowed(true)
             model.activated()
+        case .willEnterForeground:
+            model.activationNeedsForeground = true
+            model.localModels.setExecutionAllowed(true)
+        case .didEnterBackground:
+            model.activationNeedsForeground = true
+            // Synchronously block new MLX GPU submissions and signal cancellation before iOS revokes GPU access.
+            model.localModels.setExecutionAllowed(false)
+            let shouldEvict = model.settings.localModelEvictOnBackground
+            quiesceMLXForBackground(model: model, evictWeights: shouldEvict)
         #if os(macOS)
         case .hidden:
             model.activationNeedsForeground = true
         #else
-        case .didEnterBackground:
+        case .willResignActive:
             model.activationNeedsForeground = true
-            if model.settings.localModelEvictOnBackground {
-                Task { await model.localModels.evictLoadedWeights() }
-            }
-        case .willResignActive, .willEnterForeground:
-            model.activationNeedsForeground = true
+            // Begin cancelling active Metal generation while foreground GPU execution is still permitted.
+            Task { await model.localModels.cancelActiveGenerationAndDrain() }
         #endif
         default:
             break
@@ -75,7 +83,37 @@ final class AppModelLifecycle: LifecycleAware, Purgeable {
     }
 
     func purge(_ level: PurgeLevel) {
-        guard let model else { return }
-        Task { await model.localModels.evictLoadedWeights() }
+        // Background eviction is coordinated through `.didEnterBackground` above so `localModelEvictOnBackground`
+        // is respected without double-evicting; `.memoryWarning` always cancels, drains GPU, and evicts weights.
+        guard level == .memoryWarning, let model else { return }
+        Task {
+            await model.localModels.evictLoadedWeights()
+            await model.unkernel.refreshLLMStatus()
+        }
+    }
+
+    private func quiesceMLXForBackground(model: AppModel, evictWeights: Bool) {
+        #if os(iOS)
+        let done = DispatchSemaphore(value: 0)
+        Self.holdProcessForQuiesce(until: done)
+        Task {
+            await model.localModels.quiesceForBackground(evictWeights: evictWeights)
+            await model.unkernel.refreshLLMStatus()
+            done.signal()
+        }
+        #else
+        Task {
+            await model.localModels.quiesceForBackground(evictWeights: evictWeights)
+            await model.unkernel.refreshLLMStatus()
+        }
+        #endif
+    }
+
+    nonisolated private static func holdProcessForQuiesce(until done: DispatchSemaphore) {
+        #if os(iOS)
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "cobalt mlx quiesce") { @Sendable expired in
+            if expired { done.signal() } else { done.wait() }
+        }
+        #endif
     }
 }
