@@ -80,7 +80,6 @@ CobaltKit/Sources/CobaltKit/Store/OfflineStore.swift: let fm = FileManager.defau
 CobaltKit/Sources/CobaltKit/Store/OfflineStore.swift: let size = ((try? fm.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? media.bytes ?? 0 # 8.17 baseline, move off main
 CobaltKit/Sources/CobaltKit/Store/OfflineStore.swift: try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true) # 8.17 baseline, move off main
 CobaltKit/Sources/CobaltKit/Store/OfflineStore.swift: try? FileManager.default.removeItem(at: file) # 8.17 baseline, move off main
-CobaltKit/Sources/CobaltKit/Store/Settings.swift: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first # 8.17 baseline, move off main
 CobaltKit/Sources/CobaltKit/Store/Settings.swift: else if let data = try? JSONEncoder().encode(newValue) { defaults.set(data, forKey: "hidden.index") } # 8.17 baseline, move off main
 CobaltKit/Sources/CobaltKit/Store/Settings.swift: guard fm.fileExists(atPath: old.path), !fm.fileExists(atPath: new.path) else { continue } # 8.17 baseline, move off main
 CobaltKit/Sources/CobaltKit/Store/Settings.swift: if let data = try? JSONEncoder().encode(known) { defaults.set(data, forKey: Settings.knownCapabilitiesKey) } # 8.17 baseline, move off main

@@ -428,6 +428,7 @@ targets:
       - path: Cobalt/Shared/LifecycleValue.swift
     dependencies:
       - package: CobaltKit
+      - package: PostHog
     info:
       path: Config/CobaltTV-Info.plist
       properties:

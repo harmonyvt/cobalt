@@ -94,8 +94,8 @@ public final class TelemetryService {
 
     func enteredBackground(deferUpload: Bool = false) {
         Telemetry.log(.info, .app, "app background", data: Telemetry.memoryData())
-        #if os(iOS)
-        // iOS: this is where "running" ends. The Mac keeps running behind other apps, so only a
+        #if os(iOS) || os(tvOS)
+        // iOS & tvOS: this is where "running" ends. The Mac keeps running behind other apps, so only a
         // terminate clears it there.
         runtime.markClean()
         #endif
@@ -118,7 +118,7 @@ public final class TelemetryService {
     /// the system runs the block on a thread of its own, and a block written inside a main-actor type
     /// would be inferred main-actor and trap there.
     nonisolated private static func holdProcess(until done: DispatchSemaphore) {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         ProcessInfo.processInfo.performExpiringActivity(withReason: "cobalt telemetry") { @Sendable expired in
             // the first call holds the process up until the upload ends or the system's deadline (the second call)
             if expired { done.signal() } else { done.wait() }
@@ -128,7 +128,7 @@ public final class TelemetryService {
 
     /// One upload pass that the system lets finish after the app has left the screen.
     private func uploadWithGrace() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let done = DispatchSemaphore(value: 0)
         Self.holdProcess(until: done)
         Task {
@@ -145,7 +145,7 @@ extension TelemetryService: LifecycleAware {
     public func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
         switch event {
         case .becameActive: becameActive()
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         case .didEnterBackground: enteredBackground(deferUpload: snapshot.power.deferBackgroundTelemetryUpload)
         #else
         // the Mac's "background" has always been "another app is in front" (it used NSApplicationDidResignActive);

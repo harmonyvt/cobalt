@@ -154,6 +154,10 @@ public struct TelemetryAppInfo: Sendable, Codable, Equatable {
         let version = "\(v.majorVersion).\(v.minorVersion)" + (v.patchVersion > 0 ? ".\(v.patchVersion)" : "")
         #if os(macOS)
         let platform = "macos", osName = "macOS"
+        #elseif os(tvOS)
+        // Deployed Worker POST /telemetry currently accepts platform in ["ios", "macos"]; keep "ios" for wire
+        // compatibility while `os` ("tvOS ...") and `device` ("AppleTV...") identify Apple TV unambiguously.
+        let platform = "ios", osName = "tvOS"
         #else
         let platform = "ios", osName = "iOS"
         #endif

@@ -109,7 +109,10 @@ struct TVWallpaperScreen: View {
                         tile: tile,
                         paused: snap.isPaused || !lifecycle.isForeground,
                         onVideoEnded: { wallpaper.reportTileVideoEnded(tile.id) },
-                        onFailed: { wallpaper.reportTileFailed(tile.id) }
+                        onFailed: { wallpaper.reportTileFailed(tile.id) },
+                        onVideoError: { source, domain, code in
+                            wallpaper.reportVideoError(role: "tile", source: source, domain: domain, code: code)
+                        }
                     )
                     .frame(width: tile.rect.width, height: tile.rect.height)
                     .position(x: tile.rect.midX, y: tile.rect.midY)
@@ -126,7 +129,10 @@ struct TVWallpaperScreen: View {
                         spotlight: spot,
                         muted: !wallpaper.spotlightSoundEnabled,
                         paused: snap.isPaused || !lifecycle.isForeground,
-                        onEnded: { wallpaper.reportSpotlightEnded(spot.id) }
+                        onEnded: { wallpaper.reportSpotlightEnded(spot.id) },
+                        onVideoError: { source, domain, code in
+                            wallpaper.reportVideoError(role: "spotlight", source: source, domain: domain, code: code)
+                        }
                     )
                     .frame(width: spot.rect.width, height: spot.rect.height)
                     .position(x: spot.rect.midX, y: spot.rect.midY)
@@ -403,6 +409,7 @@ private struct TVAmbientTileView: View, Equatable {
     let paused: Bool
     var onVideoEnded: () -> Void
     var onFailed: () -> Void
+    var onVideoError: (String, String, Int) -> Void
 
     nonisolated static func == (lhs: TVAmbientTileView, rhs: TVAmbientTileView) -> Bool {
         lhs.tile == rhs.tile && lhs.paused == rhs.paused
@@ -422,7 +429,8 @@ private struct TVAmbientTileView: View, Equatable {
                     paused: paused,
                     loops: !tile.playThrough,
                     onEnded: onVideoEnded,
-                    onFailed: onFailed
+                    onFailed: onFailed,
+                    onVideoError: onVideoError
                 )
             } else if let stillURL = tile.item.kind == .video ? (tile.item.posterURL ?? tile.item.thumbURL) : tile.item.url {
                 TVRemoteImage(
@@ -447,6 +455,7 @@ private struct TVAmbientSpotlightView: View, Equatable {
     let muted: Bool
     let paused: Bool
     var onEnded: () -> Void
+    var onVideoError: (String, String, Int) -> Void
 
     nonisolated static func == (lhs: TVAmbientSpotlightView, rhs: TVAmbientSpotlightView) -> Bool {
         lhs.spotlight == rhs.spotlight && lhs.muted == rhs.muted && lhs.paused == rhs.paused
@@ -465,7 +474,8 @@ private struct TVAmbientSpotlightView: View, Equatable {
                     paused: paused,
                     loops: true,
                     onEnded: onEnded,
-                    onFailed: onEnded
+                    onFailed: onEnded,
+                    onVideoError: onVideoError
                 )
             }
         }
@@ -487,9 +497,10 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
     let loops: Bool
     let onEnded: () -> Void
     let onFailed: () -> Void
+    let onVideoError: (String, String, Int) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onEnded: onEnded, onFailed: onFailed)
+        Coordinator(onEnded: onEnded, onFailed: onFailed, onVideoError: onVideoError)
     }
 
     func makeUIView(context: Context) -> PlayerLayerView {
@@ -507,6 +518,7 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
     func updateUIView(_ uiView: PlayerLayerView, context: Context) {
         context.coordinator.onEnded = onEnded
         context.coordinator.onFailed = onFailed
+        context.coordinator.onVideoError = onVideoError
         context.coordinator.configure(
             view: uiView,
             url: url,
@@ -539,17 +551,20 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
     final class Coordinator {
         var onEnded: () -> Void
         var onFailed: () -> Void
+        var onVideoError: (String, String, Int) -> Void
 
         private var player: AVPlayer?
         private var currentURL: URL?
         private var loops = true
+        private var reportedFailureForItem = false
         private nonisolated(unsafe) var endObserver: NSObjectProtocol?
         private nonisolated(unsafe) var failObserver: NSObjectProtocol?
         private nonisolated(unsafe) var statusObservation: NSKeyValueObservation?
 
-        init(onEnded: @escaping () -> Void, onFailed: @escaping () -> Void) {
+        init(onEnded: @escaping () -> Void, onFailed: @escaping () -> Void, onVideoError: @escaping (String, String, Int) -> Void) {
             self.onEnded = onEnded
             self.onFailed = onFailed
+            self.onVideoError = onVideoError
         }
 
         func configure(view: PlayerLayerView, url: URL, muted: Bool, paused: Bool, loops: Bool) {
@@ -557,6 +572,7 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
             if currentURL != url || player == nil {
                 teardown(view: view)
                 currentURL = url
+                reportedFailureForItem = false
                 let item = AVPlayerItem(url: url)
                 item.preferredForwardBufferDuration = 4
                 let p = AVPlayer(playerItem: item)
@@ -585,14 +601,28 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
                     forName: .AVPlayerItemFailedToPlayToEndTime,
                     object: item,
                     queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.onFailed() }
+                ) { [weak self] note in
+                    let nsErr = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                    let domain = nsErr?.domain ?? "AVPlayerItem"
+                    let code = nsErr?.code ?? -1
+                    MainActor.assumeIsolated {
+                        guard let self, !self.reportedFailureForItem else { return }
+                        self.reportedFailureForItem = true
+                        self.onVideoError("play_to_end_failed", domain, code)
+                        self.onFailed()
+                    }
                 }
 
                 statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
                     guard item.status == .failed else { return }
+                    let nsErr = item.error as NSError?
+                    let domain = nsErr?.domain ?? "AVPlayerItem"
+                    let code = nsErr?.code ?? -1
                     Task { @MainActor [weak self] in
-                        self?.onFailed()
+                        guard let self, !self.reportedFailureForItem else { return }
+                        self.reportedFailureForItem = true
+                        self.onVideoError("status_failed", domain, code)
+                        self.onFailed()
                     }
                 }
             }
