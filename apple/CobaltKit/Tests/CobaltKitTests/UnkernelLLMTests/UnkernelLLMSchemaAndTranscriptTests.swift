@@ -633,6 +633,115 @@ struct UnkernelLLMSchemaAndTranscriptTests {
         #expect(built.trimmedEntryCount > 0)
     }
 
+    @Test func selectOnDeviceToolsDropsWebFetchWhenShellPresentUnlessPinned() throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        let webFetchTool = OpenAITool(
+            function: OpenAIFunctionDefinition(
+                name: "web_fetch",
+                description: "Fetch a web page.",
+                parameters: [
+                    "type": .string("object"),
+                    "properties": .object(["url": .object(["type": .string("string")])]),
+                    "required": .array([.string("url")]),
+                ]
+            )
+        )
+        let toolsWithWebFetch = Self.fxTools + [webFetchTool]
+
+        // .auto with shell available -> drops broken web_fetch while keeping all 6 core workspace tools
+        let autoSelection = OpenAITranscriptBuilder.selectOnDeviceTools(
+            from: toolsWithWebFetch,
+            toolChoice: .auto
+        )
+        #expect(autoSelection.droppedBrokenWebFetch == true)
+        #expect(autoSelection.mode == .allowed)
+        #expect(autoSelection.tools.map(\.function.name) == ["shell", "read", "write", "edit", "grep", "find"])
+
+        // .required with shell available -> also drops broken web_fetch
+        let reqSelection = OpenAITranscriptBuilder.selectOnDeviceTools(
+            from: toolsWithWebFetch,
+            toolChoice: .required
+        )
+        #expect(reqSelection.droppedBrokenWebFetch == true)
+        #expect(reqSelection.mode == .required)
+        #expect(!reqSelection.tools.contains { $0.function.name == "web_fetch" })
+
+        // Explicit .function(name: "web_fetch") -> honored verbatim
+        let pinnedSelection = OpenAITranscriptBuilder.selectOnDeviceTools(
+            from: toolsWithWebFetch,
+            toolChoice: .function(name: "web_fetch")
+        )
+        #expect(pinnedSelection.droppedBrokenWebFetch == false)
+        #expect(pinnedSelection.mode == .required)
+        #expect(pinnedSelection.tools.map(\.function.name) == ["web_fetch"])
+
+        // Without any shell tool -> preserves web_fetch
+        let noShellSelection = OpenAITranscriptBuilder.selectOnDeviceTools(
+            from: [webFetchTool],
+            toolChoice: .auto
+        )
+        #expect(noShellSelection.droppedBrokenWebFetch == false)
+        #expect(noShellSelection.tools.map(\.function.name) == ["web_fetch"])
+
+        // OpenAIToolChoice.none -> disables tools
+        let noneSelection = OpenAITranscriptBuilder.selectOnDeviceTools(
+            from: toolsWithWebFetch,
+            toolChoice: OpenAIToolChoice.none
+        )
+        #expect(noneSelection.tools.isEmpty)
+        #expect(noneSelection.mode == .disallowed)
+    }
+
+    @Test func onDeviceWorkspaceGuidanceSurvivesTight4096CompactionAndGuidesWebFetchAndWrite() async throws {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return }
+
+        // Emitted for tight 4k / 8k budgets when workspace tools exist; omitted for large contexts or toolless chat
+        let guidance8k = try #require(
+            OpenAITranscriptBuilder.onDeviceWorkspaceGuidance(for: Self.fxTools, contextSize: 8192)
+        )
+        #expect(guidance8k.contains("web-fetch"))
+        #expect(guidance8k.contains("curl -fsSL --compressed"))
+        #expect(guidance8k.contains("/mnt/io/<filename>"))
+        #expect(guidance8k.contains("Never call `read` on a file that does not exist yet"))
+        #expect(OpenAITranscriptBuilder.onDeviceWorkspaceGuidance(for: Self.fxTools, contextSize: 32_768) == nil)
+        #expect(OpenAITranscriptBuilder.onDeviceWorkspaceGuidance(for: [], contextSize: 8192) == nil)
+
+        // Simulate fx's bloated 12 KB system prompt under a tight 4,096-token budget:
+        // Phase 3c shortens the boilerplate while keeping the pinned on-device workspace rules intact.
+        let bloatedSystem = String(repeating: "# Boilerplate fx v0.0.20 prompt line.\n", count: 240)
+        let messages: [OpenAIMessage] = [
+            .system(bloatedSystem),
+            .user("What are 7 fact about capybara write them in a file please"),
+        ]
+        let compactDefs = try OpenAIJSONSchemaConverter.makeCompactToolDefinitions(from: Self.fxTools)
+        let built = try await OpenAITranscriptBuilder.buildBudgetGuardedTranscript(
+            messages: messages,
+            toolDefinitions: compactDefs,
+            rawTools: nil,
+            pinnedInstructions: guidance8k,
+            contextSize: 4096,
+            reserveResponseTokens: 1024
+        )
+
+        #expect(built.estimatedInputTokens <= 3072)
+        #expect(built.trimmedEntryCount > 0)
+        let keptNames = Set(built.toolDefinitions.map(\.name))
+        if !keptNames.isEmpty {
+            #expect(keptNames.contains("shell"))
+            #expect(keptNames.contains("write"))
+        }
+
+        guard case let .instructions(inst) = built.transcript.first else {
+            Issue.record("Expected leading instructions entry to survive")
+            return
+        }
+        let instText = inst.description
+        #expect(instText.contains("web-fetch"))
+        #expect(instText.contains("curl -fsSL --compressed"))
+        #expect(instText.contains("/mnt/io/<filename>"))
+    }
+
     @Test func liveFoundationModelsBackendStatusCheck() async {
         guard #available(macOS 27.0, iOS 27.0, *) else { return }
 

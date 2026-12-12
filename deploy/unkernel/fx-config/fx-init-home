@@ -6,6 +6,73 @@ FX_HOME="$HOME_DIR/.fx"
 MNT_IO="/mnt/io"
 ETC_FX="/etc/fx"
 SENTINEL="/run/fx-home-bound"
+AGENTS_MANAGED_SHA_FILE="$MNT_IO/.fx/.agents-managed-sha256"
+
+# Historical stock AGENTS.md SHA-256 hashes (v1, with and without trailing newline, before managed-version tracking existed)
+LEGACY_AGENTS_SHA_V1_WITH_NL="71b55d549a3fa3032c865a1b3b779af020beb3ae3ea83b804cc2c07671f2fc38"
+LEGACY_AGENTS_SHA_V1_NO_NL="685130245bf8cf37959bbb718015a45fb7bd32504a185c473a48cb3828132956"
+
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    else
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+agents_marker_version() {
+    ver=$(sed -n 's/.*<!-- cobalt-unkernel-agents:v\([0-9][0-9]*\) -->.*/\1/p' "$1" 2>/dev/null | tail -n 1)
+    case "$ver" in
+        ''|*[!0-9]*) printf '0\n' ;;
+        *) printf '%s\n' "$ver" ;;
+    esac
+}
+
+# Seed or safely upgrade unmodified stock /mnt/io/AGENTS.md (never clobbers user edits
+# and never downgrades if the host app already synced a newer managed version).
+sync_agents_md() {
+    src="$ETC_FX/AGENTS.md"
+    dest="$MNT_IO/AGENTS.md"
+    [ -f "$src" ] || return 0
+
+    src_sha=$(file_sha256 "$src")
+    [ -n "$src_sha" ] || return 0
+
+    if [ ! -e "$dest" ]; then
+        if cp "$src" "$dest" 2>/dev/null; then
+            printf '%s\n' "$src_sha" > "$AGENTS_MANAGED_SHA_FILE" 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    [ -f "$dest" ] || return 0
+    dest_sha=$(file_sha256 "$dest")
+    [ -n "$dest_sha" ] || return 0
+
+    if [ "$dest_sha" = "$src_sha" ]; then
+        printf '%s\n' "$src_sha" > "$AGENTS_MANAGED_SHA_FILE" 2>/dev/null || true
+        return 0
+    fi
+
+    src_ver=$(agents_marker_version "$src")
+    dest_ver=$(agents_marker_version "$dest")
+    if [ "$dest_ver" -gt "$src_ver" ]; then
+        return 0
+    fi
+
+    managed_sha=""
+    if [ -f "$AGENTS_MANAGED_SHA_FILE" ]; then
+        managed_sha=$(tr -d ' \t\r\n' < "$AGENTS_MANAGED_SHA_FILE" 2>/dev/null || true)
+    fi
+
+    if [ "$dest_sha" = "$managed_sha" ] \
+        || [ "$dest_sha" = "$LEGACY_AGENTS_SHA_V1_NO_NL" ] \
+        || [ "$dest_sha" = "$LEGACY_AGENTS_SHA_V1_WITH_NL" ]; then
+        if cp "$src" "$dest" 2>/dev/null; then
+            printf '%s\n' "$src_sha" > "$AGENTS_MANAGED_SHA_FILE" 2>/dev/null || true
+        fi
+    fi
+}
 
 seed_skills() {
     dest_skills="$1"
@@ -27,10 +94,8 @@ seed_skills() {
 if [ -d "$MNT_IO" ] && grep -qs " $MNT_IO " /proc/mounts 2>/dev/null; then
     mkdir -p "$MNT_IO/.fx" "$MNT_IO/.tmp" 2>/dev/null || true
 
-    # Seed workspace AGENTS.md once if absent (copy, not symlink, so host apps can also read it)
-    if [ -f "$ETC_FX/AGENTS.md" ] && [ ! -e "$MNT_IO/AGENTS.md" ]; then
-        cp "$ETC_FX/AGENTS.md" "$MNT_IO/AGENTS.md" 2>/dev/null || true
-    fi
+    # Seed or safely upgrade stock workspace AGENTS.md (copy, not symlink, so host apps can also read it)
+    sync_agents_md
 
     # Already bind-mounted? Just make sure skills & sentinel are present.
     if grep -qs " $FX_HOME " /proc/mounts 2>/dev/null; then
