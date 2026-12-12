@@ -3,10 +3,12 @@ import CobaltKit
 import SwiftUI
 import UIKit
 
-// Full-bleed Apple TV Stage Ambient Wallpaper (native equivalent of macOS `StageWallpaper` / `?ambient=1`).
-// Draws the 1920 × 1080 logical canvas scaled edge-to-edge on the TV, with scattered images & hardware-capped
-// looping videos, plus the signature `#2f8af9`-framed spotlight video on top. Siri Remote Play/Pause pauses
-// motion and Select toggles the auto-hiding glass control bar.
+// Full-bleed Apple TV Gallery Ambient Wallpaper.
+// Draws the 1920 × 1080 logical canvas scaled edge-to-edge on the TV directly from the user's Capystore
+// Gallery / Library (Whole Library, Search, Collection, or Set), with animated WebP/GIFs, hardware-capped
+// looping videos (`KeyedStream`-enabled for private files too), zero-black-flash `cur`/`next` slot swaps,
+// and the signature `#2f8af9`-framed spotlight video on top. Uses a zero-visual-chrome UIKit Siri Remote
+// catcher so Pure Wallpaper never paints tvOS focus rings or white overlays.
 
 struct TVWallpaperScreen: View {
     let appModel: AppModel
@@ -16,20 +18,28 @@ struct TVWallpaperScreen: View {
     @Binding var isFullscreenActive: Bool
 
     @Environment(\.lifecycle) private var lifecycle
+    @State private var sessionToken = UUID()
     @State private var showHUD = false
+    @State private var showSourcePicker = false
     @State private var hudHideTask: Task<Void, Never>?
+    @State private var lastPlayPauseAt: ContinuousClock.Instant?
     @FocusState private var focusedControl: HUDControl?
 
     private enum HUDControl: Hashable {
-        case shuffle, skip, pause, sound, density, reload, hide, fullscreen
+        case source, fullscreen, shuffle, skip, pause, sound, density, speed, hide
     }
 
-    private static let densityPresets: [(label: String, value: Int?)] = [
-        ("Studio", nil),
+    private static let densityPresets: [(label: String, value: Int)] = [
         ("Calm", 12),
         ("Normal", 30),
         ("Dense", 60),
         ("Chaos", 100),
+    ]
+
+    private static let speedPresets: [(label: String, seconds: Int)] = [
+        ("5s", 5),
+        ("10s", 10),
+        ("20s", 20),
     ]
 
     var body: some View {
@@ -40,20 +50,22 @@ struct TVWallpaperScreen: View {
                 signedOutPrompt
             } else {
                 switch wallpaper.phase {
-                case .idle, .loadingStage:
+                case .idle, .loadingLibrary:
                     loadingView
-                case .stageUnavailable:
+                case .empty(let message):
                     statusView(
-                        symbol: "sparkles.tv",
-                        title: "Studio is off on this server",
-                        detail: "Enable Stage on your Capystore server to stream random library wallpapers on Apple TV.",
+                        symbol: "photo.on.rectangle.angled",
+                        title: "Nothing to display",
+                        detail: message,
+                        showSourceAction: true,
                         showRetry: true
                     )
                 case .failed(let message):
                     statusView(
                         symbol: "wifi.exclamationmark",
-                        title: "Wallpaper unavailable",
+                        title: "Library unavailable",
                         detail: message,
+                        showSourceAction: false,
                         showRetry: true
                     )
                 case .running:
@@ -63,31 +75,38 @@ struct TVWallpaperScreen: View {
         }
         .onAppear {
             if isSignedIn {
-                wallpaper.activate(with: appModel)
+                wallpaper.activate(token: sessionToken, with: appModel)
             }
         }
         .onDisappear {
             hudHideTask?.cancel()
-            wallpaper.deactivate()
+            wallpaper.deactivate(token: sessionToken)
         }
         .onChange(of: isSignedIn) { _, signedIn in
             if signedIn {
-                wallpaper.activate(with: appModel)
+                wallpaper.activate(token: sessionToken, with: appModel)
             } else {
                 wallpaper.stopCompletely()
             }
         }
         .onPlayPauseCommand {
-            guard wallpaper.phase == .running else { return }
-            wallpaper.togglePause()
-            revealHUD()
+            handlePlayPause()
         }
-        .onExitCommand {
-            if showHUD {
-                hideHUD()
-            } else if isFullscreenActive {
-                isFullscreenActive = false
-            }
+        .sheet(isPresented: $showSourcePicker) {
+            let activeSearch = appModel.library.query.trimmingCharacters(in: .whitespacesAndNewlines)
+            TVGallerySourcePickerSheet(
+                appModel: appModel,
+                currentSource: wallpaper.source,
+                currentKind: wallpaper.kindFilter,
+                activeSearchQuery: activeSearch.isEmpty ? nil : activeSearch,
+                onSelect: { source, kind in
+                    wallpaper.selectSource(source, kindFilter: kind)
+                },
+                onClose: {
+                    showSourcePicker = false
+                    if showHUD { bumpHUDTimer() }
+                }
+            )
         }
     }
 
@@ -99,64 +118,74 @@ struct TVWallpaperScreen: View {
             let scaleX = geo.size.width / StageAmbientSnapshot.canvasSize.width
             let scaleY = geo.size.height / StageAmbientSnapshot.canvasSize.height
             let scale = max(scaleX, scaleY)
+            let isPaused = snap.isPaused || !lifecycle.isForeground
 
             ZStack(alignment: .topLeading) {
                 Color.black
 
-                // Scattered tiles layer
+                // Scattered tiles layer (includes visible `cur` tiles and hidden preloading `next` tiles).
                 ForEach(snap.tiles) { tile in
                     TVAmbientTileView(
                         tile: tile,
-                        paused: snap.isPaused || !lifecycle.isForeground,
+                        paused: isPaused,
+                        onReady: { wallpaper.reportTileReady(tile.id) },
                         onVideoEnded: { wallpaper.reportTileVideoEnded(tile.id) },
+                        onVideoDegraded: { wallpaper.reportTileVideoDegraded(tile.id) },
+                        onNaturalSize: { size in wallpaper.reportTileNaturalSize(tile.id, size: size) },
                         onFailed: { wallpaper.reportTileFailed(tile.id) }
                     )
+                    .equatable()
                     .frame(width: tile.rect.width, height: tile.rect.height)
                     .position(x: tile.rect.midX, y: tile.rect.midY)
                     .zIndex(Double(tile.zIndex))
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.84)),
-                        removal: .opacity
-                    ))
+                    .transition(.opacity)
                 }
 
-                // Spotlight layer (videos only, matching stage-pages.ts `#spot`)
+                // Spotlight layer (videos only, matching the `#2f8af9` hero frame)
                 if let spot = snap.spotlight {
                     TVAmbientSpotlightView(
                         spotlight: spot,
                         muted: !wallpaper.spotlightSoundEnabled,
-                        paused: snap.isPaused || !lifecycle.isForeground,
-                        onEnded: { wallpaper.reportSpotlightEnded(spot.id) }
+                        paused: isPaused,
+                        onReady: { wallpaper.reportSpotlightReady(spot.id) },
+                        onEnded: { wallpaper.reportSpotlightEnded(spot.id) },
+                        onFailed: { wallpaper.reportSpotlightFailed(spot.id) },
+                        onNaturalSize: { size in wallpaper.reportSpotlightNaturalSize(spot.id, size: size) }
                     )
+                    .equatable()
                     .frame(width: spot.rect.width, height: spot.rect.height)
                     .position(x: spot.rect.midX, y: spot.rect.midY)
                     .zIndex(100_000)
                     .id(spot.id)
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.78)),
-                        removal: .opacity
-                    ))
+                    .transition(.opacity)
                 }
             }
             .frame(width: StageAmbientSnapshot.canvasSize.width, height: StageAmbientSnapshot.canvasSize.height)
             .scaleEffect(scale, anchor: .center)
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
-            .animation(.spring(response: 0.55, dampingFraction: 0.82), value: snap.tiles.map(\.id))
-            .animation(.spring(response: 0.65, dampingFraction: 0.84), value: snap.spotlight?.id)
+            .animation(.easeOut(duration: 0.45), value: snap.tiles.map(\.id))
+            .animation(.easeOut(duration: 0.45), value: snap.spotlight?.id)
         }
         .ignoresSafeArea()
         .overlay {
-            if !showHUD {
-                // Invisible focusable surface so pressing Select on the Siri Remote reveals controls.
-                Button {
-                    revealHUD()
-                } label: {
-                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Zero-visual-chrome UIKit focus surface so Siri Remote Select / PlayPause / Menu work cleanly
+            // without tvOS drawing a giant white SwiftUI Button focus platter across the TV screen.
+            TVWallpaperRemoteCatcher(
+                isActive: !showHUD && !showSourcePicker,
+                handlesMenu: isFullscreenActive && !showHUD && !showSourcePicker,
+                onSelect: { revealHUD() },
+                onPlayPause: { handlePlayPause() },
+                onMenu: {
+                    if showHUD {
+                        hideHUD()
+                    } else if isFullscreenActive {
+                        isFullscreenActive = false
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Show wallpaper controls")
-            }
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(!showHUD && !showSourcePicker)
         }
         .overlay(alignment: .bottom) {
             if showHUD {
@@ -172,17 +201,21 @@ struct TVWallpaperScreen: View {
         return VStack(spacing: 18) {
             HStack(spacing: 14) {
                 Circle()
-                    .fill(snap.connectionState == .live ? TVColor.success : TVColor.warning)
+                    .fill(TVColor.success)
                     .frame(width: 10, height: 10)
-                Text("STAGE WALLPAPER")
+                Text("GALLERY WALLPAPER")
                     .font(TVFont.mono(20, weight: .semibold))
                     .foregroundStyle(TVColor.text)
-                if let poolName = appModel.stage.stage?.pool.name, !poolName.isEmpty {
-                    Text("· \(poolName)")
-                        .font(TVFont.mono(19))
+                Text("· \(wallpaper.source.displayName)")
+                    .font(TVFont.mono(19))
+                    .foregroundStyle(TVColor.focus)
+                    .lineLimit(1)
+                if wallpaper.kindFilter != .all {
+                    Text("· \(wallpaper.kindFilter.label)")
+                        .font(TVFont.mono(18))
                         .foregroundStyle(TVColor.caption)
                 }
-                Text("· \(snap.poolCount) items · \(snap.effectiveDensity) tiles")
+                Text("· \(snap.poolCount) items · \(snap.effectiveDensity) tiles · \(wallpaper.tileSeconds)s")
                     .font(TVFont.mono(18))
                     .foregroundStyle(TVColor.caption)
                 if snap.isPaused {
@@ -199,7 +232,16 @@ struct TVWallpaperScreen: View {
                     .foregroundStyle(TVColor.caption)
             }
 
-            HStack(spacing: 18) {
+            HStack(spacing: 14) {
+                hudButton(
+                    id: .source,
+                    title: wallpaper.source.shortLabel,
+                    symbol: wallpaper.source.symbol
+                ) {
+                    hudHideTask?.cancel()
+                    showSourcePicker = true
+                }
+
                 hudButton(
                     id: .fullscreen,
                     title: isFullscreenActive ? "Show Tabs" : "Pure Wallpaper",
@@ -240,27 +282,35 @@ struct TVWallpaperScreen: View {
                     bumpHUDTimer()
                 }
 
-                hudButton(id: .density, title: "Density: \(currentDensityLabel)", symbol: "square.grid.3x3.fill") {
+                hudButton(id: .density, title: currentDensityLabel, symbol: "square.grid.3x3.fill") {
                     cycleDensityPreset()
                     bumpHUDTimer()
                 }
 
-                hudButton(id: .hide, title: "Hide HUD", symbol: "eye.slash") {
+                hudButton(id: .speed, title: "\(wallpaper.tileSeconds)s", symbol: "timer") {
+                    cycleSpeedPreset()
+                    bumpHUDTimer()
+                }
+
+                hudButton(id: .hide, title: "Hide", symbol: "eye.slash") {
                     hideHUD()
                 }
             }
         }
-        .padding(.horizontal, 36)
-        .padding(.vertical, 26)
+        .padding(.horizontal, 32)
+        .padding(.vertical, 24)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
         )
-        .padding(.horizontal, 60)
-        .padding(.bottom, 44)
+        .padding(.horizontal, 48)
+        .padding(.bottom, 40)
         .onChange(of: focusedControl) { _, _ in
             bumpHUDTimer()
+        }
+        .onExitCommand {
+            hideHUD()
         }
     }
 
@@ -271,35 +321,67 @@ struct TVWallpaperScreen: View {
         active: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
+        let isFocused = focusedControl == id
+        return Button(action: action) {
+            HStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                 Text(title)
-                    .font(TVFont.mono(19, weight: .medium))
+                    .font(TVFont.mono(18, weight: isFocused ? .semibold : .medium))
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
-            .foregroundStyle(active ? .black : TVColor.text)
-            .background(active ? TVColor.focus : Color.white.opacity(0.12), in: Capsule())
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .foregroundStyle(isFocused ? .black : (active ? .black : TVColor.text))
+            .background(
+                isFocused ? Color.white : (active ? TVColor.focus : Color.white.opacity(0.12)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isFocused ? TVColor.focus : Color.clear, lineWidth: 3)
+            )
+            .scaleEffect(isFocused ? 1.06 : 1.0)
+            .shadow(color: isFocused ? TVColor.focus.opacity(0.45) : .clear, radius: 14, x: 0, y: 6)
+            .animation(.easeOut(duration: 0.16), value: isFocused)
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .focused($focusedControl, equals: id)
     }
 
     private var currentDensityLabel: String {
-        let override = wallpaper.snapshot.localDensityOverride
-        if let match = Self.densityPresets.first(where: { $0.value == override }) {
+        if let match = Self.densityPresets.first(where: { $0.value == wallpaper.density }) {
             return match.label
         }
-        return override.map { "\($0)" } ?? "Studio"
+        return "\(wallpaper.density)"
     }
 
     private func cycleDensityPreset() {
-        let current = wallpaper.snapshot.localDensityOverride
-        let idx = Self.densityPresets.firstIndex(where: { $0.value == current }) ?? 0
+        let idx = Self.densityPresets.firstIndex(where: { $0.value == wallpaper.density }) ?? 0
         let next = Self.densityPresets[(idx + 1) % Self.densityPresets.count]
-        wallpaper.setDensityOverride(next.value)
+        wallpaper.setDensity(next.value)
+    }
+
+    private func cycleSpeedPreset() {
+        let idx = Self.speedPresets.firstIndex(where: { $0.seconds == wallpaper.tileSeconds }) ?? 1
+        let next = Self.speedPresets[(idx + 1) % Self.speedPresets.count]
+        wallpaper.setTileSeconds(next.seconds)
+    }
+
+    private func handlePlayPause() {
+        guard wallpaper.phase == .running, !showSourcePicker else { return }
+        let now = ContinuousClock.now
+        if let last = lastPlayPauseAt, last.duration(to: now) < .milliseconds(250) {
+            return
+        }
+        lastPlayPauseAt = now
+        wallpaper.togglePause()
+        if showHUD {
+            bumpHUDTimer()
+        } else {
+            revealHUD()
+        }
     }
 
     private func revealHUD() {
@@ -330,10 +412,10 @@ struct TVWallpaperScreen: View {
         VStack(spacing: 24) {
             ProgressView()
                 .scaleEffect(1.5)
-            Text("Connecting to Capystore Studio…")
+            Text("Loading your Capystore library…")
                 .font(TVFont.mono(28, weight: .medium))
                 .foregroundStyle(TVColor.text)
-            Text("Loading your ambient wallpaper pool and live canvas settings")
+            Text("Preparing \(wallpaper.source.displayName) for your Apple TV ambient wallpaper")
                 .font(TVFont.mono(20))
                 .foregroundStyle(TVColor.caption)
         }
@@ -347,7 +429,7 @@ struct TVWallpaperScreen: View {
             Text("Capystore Wallpaper")
                 .font(TVFont.mono(40, weight: .semibold))
                 .foregroundStyle(TVColor.text)
-            Text("Sign in to stream random videos and images from your Capystore Studio pool — just like the Mac desktop wallpaper.")
+            Text("Sign in to showcase random videos, animated WebPs, and photos from your Capystore library and collections on Apple TV.")
                 .font(TVFont.mono(22))
                 .foregroundStyle(TVColor.caption)
                 .multilineTextAlignment(.center)
@@ -366,7 +448,13 @@ struct TVWallpaperScreen: View {
         .padding(60)
     }
 
-    private func statusView(symbol: String, title: String, detail: String, showRetry: Bool) -> some View {
+    private func statusView(
+        symbol: String,
+        title: String,
+        detail: String,
+        showSourceAction: Bool,
+        showRetry: Bool
+    ) -> some View {
         VStack(spacing: 24) {
             Image(systemName: symbol)
                 .font(.system(size: 68, weight: .light))
@@ -379,20 +467,137 @@ struct TVWallpaperScreen: View {
                 .foregroundStyle(TVColor.caption)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 820)
-            if showRetry {
-                Button {
-                    wallpaper.startOrReload(with: appModel)
-                } label: {
-                    Label("Retry", systemImage: "arrow.clockwise")
-                        .font(TVFont.mono(22, weight: .semibold))
-                        .padding(.horizontal, 32)
-                        .padding(.vertical, 14)
+            HStack(spacing: 18) {
+                if showSourceAction {
+                    Button {
+                        showSourcePicker = true
+                    } label: {
+                        Label("Choose Source", systemImage: "folder.fill")
+                            .font(TVFont.mono(22, weight: .semibold))
+                            .padding(.horizontal, 32)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(TVColor.focus)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(TVColor.focus)
+                if showRetry {
+                    Button {
+                        wallpaper.reloadPool(with: appModel, replaceExisting: true)
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(TVFont.mono(22, weight: .semibold))
+                            .padding(.horizontal, 32)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(showSourceAction ? TVColor.elevated : TVColor.focus)
+                }
             }
         }
         .padding(60)
+    }
+}
+
+// MARK: - Zero-Chrome Siri Remote Input Surface
+
+private struct TVWallpaperRemoteCatcher: UIViewRepresentable {
+    let isActive: Bool
+    let handlesMenu: Bool
+    let onSelect: () -> Void
+    let onPlayPause: () -> Void
+    let onMenu: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelect: onSelect, onPlayPause: onPlayPause, onMenu: onMenu)
+    }
+
+    func makeUIView(context: Context) -> RemoteCatcherView {
+        let view = RemoteCatcherView()
+        context.coordinator.attach(to: view)
+        context.coordinator.update(view: view, isActive: isActive, handlesMenu: handlesMenu)
+        return view
+    }
+
+    func updateUIView(_ uiView: RemoteCatcherView, context: Context) {
+        context.coordinator.onSelect = onSelect
+        context.coordinator.onPlayPause = onPlayPause
+        context.coordinator.onMenu = onMenu
+        context.coordinator.update(view: uiView, isActive: isActive, handlesMenu: handlesMenu)
+    }
+
+    final class RemoteCatcherView: UIView {
+        var focusEnabled: Bool = true
+
+        override var canBecomeFocused: Bool { focusEnabled }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isOpaque = false
+            accessibilityLabel = "Wallpaper controls"
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+            // Intentionally draw zero focus chrome so Pure Wallpaper stays 100% full-bleed media.
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onSelect: () -> Void
+        var onPlayPause: () -> Void
+        var onMenu: () -> Void
+
+        private var wasActive = false
+        private weak var selectTap: UITapGestureRecognizer?
+        private weak var playPauseTap: UITapGestureRecognizer?
+        private weak var menuTap: UITapGestureRecognizer?
+
+        init(
+            onSelect: @escaping () -> Void,
+            onPlayPause: @escaping () -> Void,
+            onMenu: @escaping () -> Void
+        ) {
+            self.onSelect = onSelect
+            self.onPlayPause = onPlayPause
+            self.onMenu = onMenu
+        }
+
+        func attach(to view: RemoteCatcherView) {
+            let select = UITapGestureRecognizer(target: self, action: #selector(handleSelect))
+            select.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
+            view.addGestureRecognizer(select)
+            selectTap = select
+
+            let playPause = UITapGestureRecognizer(target: self, action: #selector(handlePlayPause))
+            playPause.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
+            view.addGestureRecognizer(playPause)
+            playPauseTap = playPause
+
+            let menu = UITapGestureRecognizer(target: self, action: #selector(handleMenu))
+            menu.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+            view.addGestureRecognizer(menu)
+            menuTap = menu
+        }
+
+        func update(view: RemoteCatcherView, isActive: Bool, handlesMenu: Bool) {
+            view.focusEnabled = isActive
+            selectTap?.isEnabled = isActive
+            playPauseTap?.isEnabled = isActive
+            menuTap?.isEnabled = handlesMenu
+            if isActive && !wasActive {
+                view.setNeedsFocusUpdate()
+                view.updateFocusIfNeeded()
+            }
+            wasActive = isActive
+        }
+
+        @objc private func handleSelect() { onSelect() }
+        @objc private func handlePlayPause() { onPlayPause() }
+        @objc private func handleMenu() { onMenu() }
     }
 }
 
@@ -401,40 +606,142 @@ struct TVWallpaperScreen: View {
 private struct TVAmbientTileView: View, Equatable {
     let tile: StageAmbientTile
     let paused: Bool
+    var onReady: () -> Void
     var onVideoEnded: () -> Void
+    var onVideoDegraded: () -> Void
+    var onNaturalSize: (CGSize) -> Void
     var onFailed: () -> Void
+
+    @State private var videoFailed = false
+    @State private var videoReady = false
+    @State private var posterReady = false
+    @State private var reportedReady = false
 
     nonisolated static func == (lhs: TVAmbientTileView, rhs: TVAmbientTileView) -> Bool {
         lhs.tile == rhs.tile && lhs.paused == rhs.paused
     }
 
+    private var posterURL: URL? {
+        tile.item.posterURL ?? tile.item.thumbURL
+    }
+
     var body: some View {
         ZStack {
-            Color(tvHex: 0x0B0B0B)
-
-            if tile.playsVideo, let url = tile.item.url {
-                if let poster = tile.item.posterURL ?? tile.item.thumbURL {
-                    TVRemoteImage(url: poster, maxPixel: maxPixel, contentMode: .fill)
+            if tile.playsVideo && !videoFailed, let url = tile.item.url {
+                if let poster = posterURL {
+                    TVRemoteImage(
+                        url: poster,
+                        maxPixel: maxPixel,
+                        contentMode: .fill,
+                        animateIfSupported: false,
+                        paused: paused,
+                        showPlaceholder: false,
+                        onLoaded: {
+                            posterReady = true
+                            if videoFailed {
+                                notifyReadyOnce()
+                            }
+                        },
+                        onNaturalSize: onNaturalSize
+                    )
                 }
                 TVAmbientVideoLayerView(
                     url: url,
                     muted: true,
                     paused: paused,
-                    loops: !tile.playThrough,
+                    onReady: {
+                        videoReady = true
+                        notifyReadyOnce()
+                    },
+                    onNaturalSize: onNaturalSize,
                     onEnded: onVideoEnded,
-                    onFailed: onFailed
+                    onFailed: {
+                        handleVideoFailure()
+                    }
                 )
-            } else if let stillURL = tile.item.kind == .video ? (tile.item.posterURL ?? tile.item.thumbURL) : tile.item.url {
+            } else if tile.item.kind == .video {
+                if let poster = posterURL {
+                    TVRemoteImage(
+                        url: poster,
+                        maxPixel: maxPixel,
+                        contentMode: .fill,
+                        animateIfSupported: false,
+                        paused: paused,
+                        showPlaceholder: false,
+                        onLoaded: {
+                            posterReady = true
+                            notifyReadyOnce()
+                        },
+                        onNaturalSize: onNaturalSize,
+                        onFailed: onFailed
+                    )
+                } else if let videoURL = tile.item.url {
+                    TVRemoteVideoStill(
+                        url: videoURL,
+                        maxPixel: maxPixel,
+                        contentMode: .fill,
+                        onLoaded: { notifyReadyOnce() },
+                        onNaturalSize: onNaturalSize,
+                        onFailed: onFailed
+                    )
+                } else {
+                    Color.clear
+                        .task(id: tile.id) { onFailed() }
+                }
+            } else if let imageURL = tile.item.url {
                 TVRemoteImage(
-                    url: stillURL,
+                    url: imageURL,
                     maxPixel: maxPixel,
                     contentMode: .fill,
+                    animateIfSupported: true,
+                    paused: paused,
+                    showPlaceholder: false,
+                    onLoaded: { notifyReadyOnce() },
+                    onNaturalSize: onNaturalSize,
                     onFailed: onFailed
                 )
+            } else {
+                Color.clear
+                    .task(id: tile.id) { onFailed() }
             }
         }
+        .background(tile.isReady ? Color(tvHex: 0x0B0B0B) : Color.clear)
         .clipped()
-        .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+        .shadow(color: tile.isReady ? .black.opacity(0.55) : .clear, radius: 18, x: 0, y: 8)
+        .scaleEffect(tile.isReady ? 1.0 : 0.82)
+        .opacity(tile.isReady ? 1.0 : 0.0)
+        .animation(
+            .spring(response: 0.55, dampingFraction: 0.82)
+                .delay(tile.isReady ? Double(tile.staggerMs) / 1000.0 : 0),
+            value: tile.isReady
+        )
+        .task(id: posterReady) {
+            // If a video tile already has a crisp poster loaded while the MP4 is slow to buffer its first frame,
+            // reveal the poster after 2.5s and let the live video fade in seamlessly over it when ready.
+            guard tile.playsVideo, !videoFailed, posterReady, !videoReady, !reportedReady else { return }
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled, !reportedReady, posterReady else { return }
+            notifyReadyOnce()
+        }
+    }
+
+    private func notifyReadyOnce() {
+        guard !reportedReady else { return }
+        reportedReady = true
+        onReady()
+    }
+
+    private func handleVideoFailure() {
+        guard !videoFailed else { return }
+        videoFailed = true
+        if posterURL != nil {
+            onVideoDegraded()
+            if posterReady {
+                notifyReadyOnce()
+            }
+        } else {
+            onFailed()
+        }
     }
 
     private var maxPixel: Int {
@@ -446,26 +753,50 @@ private struct TVAmbientSpotlightView: View, Equatable {
     let spotlight: StageAmbientSpotlight
     let muted: Bool
     let paused: Bool
+    var onReady: () -> Void
     var onEnded: () -> Void
+    var onFailed: () -> Void
+    var onNaturalSize: (CGSize) -> Void
+
+    @State private var videoReady = false
+    @State private var posterReady = false
+    @State private var fallbackReveal = false
 
     nonisolated static func == (lhs: TVAmbientSpotlightView, rhs: TVAmbientSpotlightView) -> Bool {
         lhs.spotlight == rhs.spotlight && lhs.muted == rhs.muted && lhs.paused == rhs.paused
+    }
+
+    private var isVisible: Bool {
+        videoReady || posterReady || fallbackReveal
     }
 
     var body: some View {
         ZStack {
             Color.black
             if let poster = spotlight.item.posterURL ?? spotlight.item.thumbURL {
-                TVRemoteImage(url: poster, maxPixel: 960, contentMode: .fill)
+                TVRemoteImage(
+                    url: poster,
+                    maxPixel: 960,
+                    contentMode: .fill,
+                    animateIfSupported: false,
+                    paused: paused,
+                    showPlaceholder: false,
+                    onLoaded: { posterReady = true },
+                    onNaturalSize: onNaturalSize
+                )
             }
             if let url = spotlight.item.url {
                 TVAmbientVideoLayerView(
                     url: url,
                     muted: muted,
                     paused: paused,
-                    loops: true,
+                    onReady: {
+                        videoReady = true
+                        onReady()
+                    },
+                    onNaturalSize: onNaturalSize,
                     onEnded: onEnded,
-                    onFailed: onEnded
+                    onFailed: onFailed
                 )
             }
         }
@@ -475,21 +806,36 @@ private struct TVAmbientSpotlightView: View, Equatable {
                 .strokeBorder(TVColor.focus, lineWidth: 5)
         )
         .shadow(color: .black.opacity(0.8), radius: 45, x: 0, y: 24)
+        .scaleEffect(isVisible ? 1.0 : 0.78)
+        .rotationEffect(.degrees(isVisible ? 0 : -2))
+        .opacity(isVisible ? 1.0 : 0.0)
+        .animation(.spring(response: 0.65, dampingFraction: 0.82), value: isVisible)
+        .task(id: spotlight.id) {
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            fallbackReveal = true
+        }
     }
 }
 
-// MARK: - Lightweight AVPlayerLayer Wrapper (no UIKit controls chrome, hardware decoded, clean teardown)
+// MARK: - Lightweight AVPlayerLayer Wrapper (public + private KeyedStream, hardware decoded, clean teardown)
 
 private struct TVAmbientVideoLayerView: UIViewRepresentable {
     let url: URL
     let muted: Bool
     let paused: Bool
-    let loops: Bool
+    let onReady: () -> Void
+    let onNaturalSize: (CGSize) -> Void
     let onEnded: () -> Void
     let onFailed: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onEnded: onEnded, onFailed: onFailed)
+        Coordinator(
+            onReady: onReady,
+            onNaturalSize: onNaturalSize,
+            onEnded: onEnded,
+            onFailed: onFailed
+        )
     }
 
     func makeUIView(context: Context) -> PlayerLayerView {
@@ -498,21 +844,21 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
             view: view,
             url: url,
             muted: muted,
-            paused: paused,
-            loops: loops
+            paused: paused
         )
         return view
     }
 
     func updateUIView(_ uiView: PlayerLayerView, context: Context) {
+        context.coordinator.onReady = onReady
+        context.coordinator.onNaturalSize = onNaturalSize
         context.coordinator.onEnded = onEnded
         context.coordinator.onFailed = onFailed
         context.coordinator.configure(
             view: uiView,
             url: url,
             muted: muted,
-            paused: paused,
-            loops: loops
+            paused: paused
         )
     }
 
@@ -527,8 +873,10 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
+            isOpaque = false
             playerLayer.videoGravity = .resizeAspectFill
             playerLayer.backgroundColor = UIColor.clear.cgColor
+            playerLayer.opacity = 0
         }
 
         @available(*, unavailable)
@@ -537,34 +885,101 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator {
+        var onReady: () -> Void
+        var onNaturalSize: (CGSize) -> Void
         var onEnded: () -> Void
         var onFailed: () -> Void
 
-        private var player: AVPlayer?
+        private nonisolated(unsafe) var player: AVPlayer?
+        private weak var attachedView: PlayerLayerView?
         private var currentURL: URL?
-        private var loops = true
+        private var isPaused = false
+        private var didReportReady = false
+        private var didReportFailed = false
+        private var didReportSize = false
+
         private nonisolated(unsafe) var endObserver: NSObjectProtocol?
         private nonisolated(unsafe) var failObserver: NSObjectProtocol?
-        private nonisolated(unsafe) var statusObservation: NSKeyValueObservation?
+        private nonisolated(unsafe) var stallObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var itemStatusObservation: NSKeyValueObservation?
+        private nonisolated(unsafe) var playerStatusObservation: NSKeyValueObservation?
+        private nonisolated(unsafe) var readyDisplayObservation: NSKeyValueObservation?
+        private nonisolated(unsafe) var presentationSizeObservation: NSKeyValueObservation?
+        private nonisolated(unsafe) var startupWatchdogTask: Task<Void, Never>?
+        private nonisolated(unsafe) var stallWatchdogTask: Task<Void, Never>?
 
-        init(onEnded: @escaping () -> Void, onFailed: @escaping () -> Void) {
+        init(
+            onReady: @escaping () -> Void,
+            onNaturalSize: @escaping (CGSize) -> Void,
+            onEnded: @escaping () -> Void,
+            onFailed: @escaping () -> Void
+        ) {
+            self.onReady = onReady
+            self.onNaturalSize = onNaturalSize
             self.onEnded = onEnded
             self.onFailed = onFailed
         }
 
-        func configure(view: PlayerLayerView, url: URL, muted: Bool, paused: Bool, loops: Bool) {
-            self.loops = loops
-            if currentURL != url || player == nil {
+        func configure(view: PlayerLayerView, url: URL, muted: Bool, paused: Bool) {
+            attachedView = view
+            isPaused = paused
+
+            if currentURL != url || (player == nil && !didReportFailed) {
                 teardown(view: view)
                 currentURL = url
-                let item = AVPlayerItem(url: url)
-                item.preferredForwardBufferDuration = 4
+                didReportReady = false
+                didReportFailed = false
+                didReportSize = false
+
+                let item = KeyedStream.item(url)
+                item.preferredForwardBufferDuration = 3
+                item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+
                 let p = AVPlayer(playerItem: item)
                 p.isMuted = muted
                 p.actionAtItemEnd = .none
                 p.automaticallyWaitsToMinimizeStalling = true
+                p.preventsDisplaySleepDuringVideoPlayback = false
+                p.audiovisualBackgroundPlaybackPolicy = .pauses
                 player = p
+                view.playerLayer.opacity = 0
                 view.playerLayer.player = p
+
+                readyDisplayObservation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak view] layer, _ in
+                    guard layer.isReadyForDisplay else { return }
+                    Task { @MainActor [weak self, weak view] in
+                        guard let self, let view, self.player === view.playerLayer.player else { return }
+                        self.markReady(view: view)
+                    }
+                }
+
+                itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                    let status = item.status
+                    let size = item.presentationSize
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if status == .readyToPlay {
+                            self.reportSizeIfValid(size)
+                        } else if status == .failed {
+                            self.failOnce()
+                        }
+                    }
+                }
+
+                playerStatusObservation = p.observe(\.status, options: [.new]) { [weak self] player, _ in
+                    guard player.status == .failed else { return }
+                    Task { @MainActor [weak self] in
+                        self?.failOnce()
+                    }
+                }
+
+                presentationSizeObservation = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+                    let size = item.presentationSize
+                    guard size.width > 0, size.height > 0 else { return }
+                    Task { @MainActor [weak self] in
+                        self?.reportSizeIfValid(size)
+                    }
+                }
 
                 endObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
@@ -572,11 +987,13 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
                     queue: .main
                 ) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self else { return }
+                        guard let self, let player = self.player else { return }
                         self.onEnded()
-                        if self.loops, let player = self.player {
-                            player.seek(to: .zero)
-                            player.play()
+                        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                            Task { @MainActor [weak self] in
+                                guard let self, finished, !self.isPaused, let p = self.player else { return }
+                                p.play()
+                            }
                         }
                     }
                 }
@@ -586,45 +1003,141 @@ private struct TVAmbientVideoLayerView: UIViewRepresentable {
                     object: item,
                     queue: .main
                 ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.onFailed() }
+                    MainActor.assumeIsolated { self?.failOnce() }
                 }
 
-                statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                    guard item.status == .failed else { return }
-                    Task { @MainActor [weak self] in
-                        self?.onFailed()
-                    }
+                stallObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemPlaybackStalled,
+                    object: item,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.handleStall() }
                 }
+
+                armStartupWatchdog()
             }
 
             if let player {
                 if player.isMuted != muted { player.isMuted = muted }
                 if paused {
+                    startupWatchdogTask?.cancel()
+                    startupWatchdogTask = nil
+                    stallWatchdogTask?.cancel()
+                    stallWatchdogTask = nil
                     if player.rate != 0 { player.pause() }
                 } else {
+                    if !didReportReady && startupWatchdogTask == nil {
+                        armStartupWatchdog()
+                    }
                     if player.rate == 0 { player.play() }
                 }
             }
         }
 
-        func teardown(view: PlayerLayerView) {
-            statusObservation?.invalidate()
-            statusObservation = nil
+        private func markReady(view: PlayerLayerView) {
+            startupWatchdogTask?.cancel()
+            startupWatchdogTask = nil
+            if view.playerLayer.opacity < 1 {
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.22)
+                view.playerLayer.opacity = 1
+                CATransaction.commit()
+            }
+            if let size = player?.currentItem?.presentationSize {
+                reportSizeIfValid(size)
+            }
+            guard !didReportReady else { return }
+            didReportReady = true
+            onReady()
+        }
+
+        private func reportSizeIfValid(_ size: CGSize) {
+            guard !didReportSize, size.width > 0, size.height > 0 else { return }
+            didReportSize = true
+            onNaturalSize(size)
+        }
+
+        private func armStartupWatchdog() {
+            startupWatchdogTask?.cancel()
+            guard !isPaused, !didReportReady else { return }
+            startupWatchdogTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                guard !Task.isCancelled, let self, !self.isPaused, !self.didReportReady else { return }
+                self.failOnce()
+            }
+        }
+
+        private func handleStall() {
+            guard !isPaused, let player else { return }
+            player.play()
+            let stalledAt = player.currentTime()
+            stallWatchdogTask?.cancel()
+            stallWatchdogTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, let self, !self.isPaused, let p = self.player else { return }
+                let progressed = CMTimeCompare(p.currentTime(), stalledAt) != 0
+                if !progressed && p.timeControlStatus != .playing {
+                    self.failOnce()
+                }
+            }
+        }
+
+        private func failOnce() {
+            guard !didReportFailed else { return }
+            didReportFailed = true
+            if let view = attachedView {
+                teardown(view: view, clearCurrentURL: false)
+            } else {
+                releaseResources()
+            }
+            onFailed()
+        }
+
+        func teardown(view: PlayerLayerView, clearCurrentURL: Bool = true) {
+            releaseResources()
+            if clearCurrentURL {
+                currentURL = nil
+            }
+            view.playerLayer.opacity = 0
+            view.playerLayer.player = nil
+        }
+
+        private func releaseResources() {
+            startupWatchdogTask?.cancel()
+            startupWatchdogTask = nil
+            stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
+            readyDisplayObservation?.invalidate()
+            readyDisplayObservation = nil
+            itemStatusObservation?.invalidate()
+            itemStatusObservation = nil
+            playerStatusObservation?.invalidate()
+            playerStatusObservation = nil
+            presentationSizeObservation?.invalidate()
+            presentationSizeObservation = nil
             if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
             endObserver = nil
             if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
             failObserver = nil
+            if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+            stallObserver = nil
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
-            currentURL = nil
-            view.playerLayer.player = nil
         }
 
         deinit {
-            statusObservation?.invalidate()
+            startupWatchdogTask?.cancel()
+            stallWatchdogTask?.cancel()
+            readyDisplayObservation?.invalidate()
+            itemStatusObservation?.invalidate()
+            playerStatusObservation?.invalidate()
+            presentationSizeObservation?.invalidate()
             if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
             if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
+            if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
         }
     }
 }

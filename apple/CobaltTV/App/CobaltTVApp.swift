@@ -38,6 +38,7 @@ struct CobaltTVApp: App {
 
 private enum TVTab: Hashable {
     case wallpaper
+    case gallery
     case watch
     case account
 }
@@ -91,6 +92,16 @@ private struct TVRootShell: View {
                             isSignedIn: isSignedIn,
                             onOpenAccount: { selectedTab = .account },
                             isFullscreenActive: $isPureWallpaper
+                        )
+                    }
+
+                    Tab("Gallery", systemImage: "square.grid.2x2.fill", value: TVTab.gallery) {
+                        TVGalleryScreen(
+                            appModel: appModel,
+                            wallpaper: wallpaperModel,
+                            isSignedIn: isSignedIn,
+                            onOpenAccount: { selectedTab = .account },
+                            onPlayWallpaper: { selectedTab = .wallpaper }
                         )
                     }
 

@@ -65,6 +65,9 @@ public struct StageAmbientTile: Sendable, Equatable, Identifiable {
     public let playsVideo: Bool
     public let playThrough: Bool
     public let staggerMs: Int
+    /// False while preloading in the slot's `next` lane behind the outgoing `cur` tile (matching `stage-pages.ts`
+    /// zero-black-flash slot swap); becomes true once the first image/video frame is ready (or after `READY_WAIT`).
+    public let isReady: Bool
 
     public init(
         id: UUID = UUID(),
@@ -74,7 +77,8 @@ public struct StageAmbientTile: Sendable, Equatable, Identifiable {
         zIndex: Int,
         playsVideo: Bool,
         playThrough: Bool,
-        staggerMs: Int = 0
+        staggerMs: Int = 0,
+        isReady: Bool = true
     ) {
         self.id = id
         self.slotIndex = slotIndex
@@ -84,6 +88,28 @@ public struct StageAmbientTile: Sendable, Equatable, Identifiable {
         self.playsVideo = playsVideo
         self.playThrough = playThrough
         self.staggerMs = staggerMs
+        self.isReady = isReady
+    }
+
+    func with(
+        item: StageItem? = nil,
+        rect: CGRect? = nil,
+        zIndex: Int? = nil,
+        playsVideo: Bool? = nil,
+        playThrough: Bool? = nil,
+        isReady: Bool? = nil
+    ) -> StageAmbientTile {
+        StageAmbientTile(
+            id: id,
+            slotIndex: slotIndex,
+            item: item ?? self.item,
+            rect: rect ?? self.rect,
+            zIndex: zIndex ?? self.zIndex,
+            playsVideo: playsVideo ?? self.playsVideo,
+            playThrough: playThrough ?? self.playThrough,
+            staggerMs: staggerMs,
+            isReady: isReady ?? self.isReady
+        )
     }
 }
 
@@ -344,6 +370,8 @@ struct StageCanvasConfigWire: Decodable, Sendable {
     var soundAll: Bool?
     var playThrough: Bool?
     var videoMax: Int?
+    var chaosUntil: Double?
+    var chaosBy: String?
 }
 
 struct StageCanvasSpotlightWire: Decodable, Sendable {
@@ -368,11 +396,23 @@ public actor StageAmbientEngine {
     public typealias FetchState = @Sendable (URL) async throws -> (Data, HTTPURLResponse)
 
     private struct InternalSlot {
-        var tile: StageAmbientTile?
+        /// Currently visible tile on screen (always `isReady == true`).
+        var cur: StageAmbientTile?
+        /// Preloading replacement tile (`isReady == false`) kept hidden until its first image/video frame is ready,
+        /// so swapping a slot never flashes black (matching `stage-pages.ts` `cur`/`next` slot semantics).
+        var next: StageAmbientTile?
+        var curFactor: CGFloat = 1.0
+        var nextFactor: CGFloat = 1.0
         var bornMs: Double = 0
         var shownAtMs: Double = 0
+        var videoStarted: Bool = false
         var videoEnded: Bool = false
         var failCount: Int = 0
+        var readyTask: Task<Void, Never>?
+        var retryTask: Task<Void, Never>?
+
+        var isBusy: Bool { cur != nil || next != nil }
+        var activeItemID: String? { next?.item.id ?? cur?.item.id }
     }
 
     private struct InternalSpotlight {
@@ -382,6 +422,7 @@ public actor StageAmbientEngine {
         var baseMs: Double
         var shownAtMs: Double
         var pinnedUntilMs: Double
+        var videoStarted: Bool
         var playedOnce: Bool
         var hasServerAction: Bool
     }
@@ -392,9 +433,11 @@ public actor StageAmbientEngine {
     private let session: URLSession
     private let fetchState: FetchState?
     private let enableWebSocket: Bool
+    private let readyTimeoutMs: Int
     private var hardwareVideoCap: Int
 
     private var liveURL: URL?
+    private var isLocalMode = false
     private var running = false
     private var paused = false
     private var connectionState: StageAmbientConnectionState = .idle
@@ -405,10 +448,15 @@ public actor StageAmbientEngine {
     private var slots: [InternalSlot] = []
     private var zCounter = 1
     private var spotlight: InternalSpotlight?
+    private var spotlightConsecutiveFails = 0
     private var chaosUntilMs: Double = 0
     private var clockOffsetMs: Double = 0
     private var rng = SystemRandomNumberGenerator()
 
+    private var stateBusy = false
+    private var stateAgain = false
+
+    private var initialLoadTask: Task<Void, Never>?
     private var wsTask: URLSessionWebSocketTask?
     private var wsLoopTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -422,16 +470,19 @@ public actor StageAmbientEngine {
     private static let maxSlots = 100
     private static let maxPool = 2000
     private static let holdMaxMs: Double = 180_000
+    private static let startGraceMs: Double = 15_000
 
     public init(
         session: URLSession = .shared,
         hardwareVideoCap: Int = 5,
         enableWebSocket: Bool = true,
+        readyTimeoutMs: Int = 8_000,
         fetchState: FetchState? = nil
     ) {
         self.session = session
         self.hardwareVideoCap = max(0, min(hardwareVideoCap, StageRule.videoMaxRange.upperBound))
         self.enableWebSocket = enableWebSocket
+        self.readyTimeoutMs = max(0, readyTimeoutMs)
         self.fetchState = fetchState
         var cont: AsyncStream<StageAmbientSnapshot>.Continuation!
         self.snapshots = AsyncStream(bufferingPolicy: .bufferingNewest(1)) { cont = $0 }
@@ -446,18 +497,121 @@ public actor StageAmbientEngine {
 
     public func start(liveURL: URL) {
         MainThreadGuard.assertOffMain()
-        if running && self.liveURL == liveURL { return }
+        let normalized = Self.stripQuery(liveURL)
+        if running && !isLocalMode && self.liveURL == normalized { return }
         stopInternal(resetState: false)
-        self.liveURL = Self.stripQuery(liveURL)
+        self.isLocalMode = false
+        self.liveURL = normalized
         self.running = true
         self.connectionState = .connecting
         emit()
 
-        startLoops()
-        Task { await self.loadStateWithRetry() }
+        startLoops(includeStateRefresh: true)
+        initialLoadTask = Task { [weak self] in
+            await self?.loadStateWithRetry()
+        }
         if enableWebSocket {
             startWebSocketLoop()
         }
+    }
+
+    /// Starts the ambient wallpaper 100% locally off a caller-supplied pool of gallery/library items with zero
+    /// Stage/OBS network or WebSocket calls.
+    public func start(items: [StageItem], config: StageAmbientConfig = StageAmbientConfig()) {
+        MainThreadGuard.assertOffMain()
+        stopInternal(resetState: false)
+        self.isLocalMode = true
+        self.liveURL = nil
+        self.localDensityOverride = nil
+        self.config = config
+        self.chaosUntilMs = 0
+        self.pool = Array(items.filter(Self.isValidItem).prefix(Self.maxPool))
+        self.running = true
+        self.connectionState = .live
+        self.spotlightConsecutiveFails = 0
+
+        let starting = slots.allSatisfy { !$0.isBusy }
+        if !starting {
+            shuffleSlots()
+        } else {
+            syncSlots(stagger: true)
+        }
+        enforceVideoCap()
+        if config.spotlightAuto, !pool.isEmpty {
+            pickAutoSpotlight()
+        } else {
+            spotlight = nil
+        }
+
+        startLoops(includeStateRefresh: false)
+        emit()
+    }
+
+    /// Updates the local gallery pool without touching Stage/OBS networking.
+    /// Pass `replaceExisting: true` when switching sources (e.g. Library -> Collection or Search) so every slot
+    /// smoothly crossfades to the new source via `cur`/`next` semantics with zero black flash.
+    public func updatePool(_ items: [StageItem], replaceExisting: Bool = false) {
+        MainThreadGuard.assertOffMain()
+        let valid = Array(items.filter(Self.isValidItem).prefix(Self.maxPool))
+        let oldIDs = pool.map(\.id)
+        let newIDs = valid.map(\.id)
+        if !replaceExisting && oldIDs == newIDs { return }
+
+        pool = valid
+        spotlightConsecutiveFails = 0
+        if pool.isEmpty {
+            for i in slots.indices { clearSlot(i) }
+            spotlight = nil
+            emit()
+            return
+        }
+
+        let starting = slots.allSatisfy { !$0.isBusy }
+        if replaceExisting && !starting {
+            shuffleSlots()
+        } else {
+            syncSlots(stagger: starting)
+        }
+        enforceVideoCap()
+
+        let validIDs = Set(pool.map(\.id))
+        if let curSpot = spotlight, !validIDs.contains(curSpot.itemID) {
+            if config.spotlightAuto {
+                pickAutoSpotlight()
+            } else {
+                spotlight = nil
+            }
+        } else if spotlight == nil, config.spotlightAuto {
+            pickAutoSpotlight()
+        }
+        emit()
+    }
+
+    /// Updates local wallpaper configuration (density, tile speed, scale, spotlight, play-through, video cap)
+    /// and immediately applies changes to active slots and tick cadence.
+    public func updateConfig(_ next: StageAmbientConfig) {
+        MainThreadGuard.assertOffMain()
+        let prev = config
+        let changed = prev != next || localDensityOverride != nil
+        guard changed else { return }
+        localDensityOverride = nil
+        config = next
+        syncSlots(stagger: false)
+        if prev.videoMax != config.videoMax {
+            enforceVideoCap()
+        }
+        if prev.playThrough != config.playThrough {
+            syncPlayThroughFlags()
+        }
+        if prev.density != config.density || prev.tileSeconds != config.tileSeconds {
+            rescheduleScatterLoop()
+        }
+        if !config.spotlightAuto {
+            spotlight = nil
+        } else if spotlight == nil, !pool.isEmpty {
+            pickAutoSpotlight()
+        }
+        emit()
     }
 
     public func stop() {
@@ -468,6 +622,8 @@ public actor StageAmbientEngine {
 
     private func stopInternal(resetState: Bool) {
         running = false
+        initialLoadTask?.cancel()
+        initialLoadTask = nil
         wsLoopTask?.cancel()
         wsLoopTask = nil
         pingTask?.cancel()
@@ -480,12 +636,22 @@ public actor StageAmbientEngine {
         stateRefreshTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        for i in slots.indices {
+            slots[i].readyTask?.cancel()
+            slots[i].readyTask = nil
+            slots[i].retryTask?.cancel()
+            slots[i].retryTask = nil
+        }
+        stateBusy = false
+        stateAgain = false
         if resetState {
             liveURL = nil
+            isLocalMode = false
             connectionState = .idle
             pool = []
             slots = []
             spotlight = nil
+            spotlightConsecutiveFails = 0
             chaosUntilMs = 0
         }
     }
@@ -501,6 +667,7 @@ public actor StageAmbientEngine {
         guard localDensityOverride != clamped else { return }
         localDensityOverride = clamped
         syncSlots(stagger: false)
+        rescheduleScatterLoop()
         emit()
     }
 
@@ -520,33 +687,107 @@ public actor StageAmbientEngine {
 
     public func localSkipSpotlight() {
         guard !pool.isEmpty else { return }
+        spotlightConsecutiveFails = 0
         pickAutoSpotlight()
         emit()
     }
 
+    /// Signals that a preloading (`next`) tile has decoded its first image or video frame and is ready to swap in,
+    /// retiring the slot's outgoing (`cur`) tile with zero black flash.
+    public func reportTileReady(_ tileID: UUID) {
+        if let idx = slots.firstIndex(where: { $0.next?.id == tileID }) {
+            promoteNext(at: idx, expectedID: tileID, fromTimeout: false)
+            emit()
+            return
+        }
+        if let idx = slots.firstIndex(where: { $0.cur?.id == tileID }), slots[idx].cur?.playsVideo == true {
+            slots[idx].videoStarted = true
+        }
+    }
+
+    /// Signals that a video tile failed to decode/play and fell back to its poster image, freeing its hardware decoder
+    /// slot and disabling `playThrough` hold without flashing black.
+    public func reportTileVideoDegraded(_ tileID: UUID) {
+        if let idx = slots.firstIndex(where: { $0.next?.id == tileID }), let next = slots[idx].next {
+            guard next.playsVideo else { return }
+            slots[idx].next = next.with(playsVideo: false)
+            emit()
+            return
+        }
+        if let idx = slots.firstIndex(where: { $0.cur?.id == tileID }), let cur = slots[idx].cur {
+            guard cur.playsVideo else { return }
+            slots[idx].cur = cur.with(playsVideo: false)
+            slots[idx].videoStarted = false
+            slots[idx].videoEnded = false
+            emit()
+        }
+    }
+
+    /// Refits a tile whose server metadata omitted `width`/`height` once its real image/video dimensions are known,
+    /// matching `stage-pages.ts`'s `refit(nw, nh)`.
+    public func reportTileNaturalSize(_ tileID: UUID, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let d = effectiveDensity()
+        if let idx = slots.firstIndex(where: { $0.next?.id == tileID }), let tile = slots[idx].next {
+            guard !hasKnownDimensions(tile.item) else { return }
+            let updated = refittedTile(tile, naturalSize: size, density: d, factor: slots[idx].nextFactor)
+            slots[idx].next = updated
+            emit()
+            return
+        }
+        if let idx = slots.firstIndex(where: { $0.cur?.id == tileID }), let tile = slots[idx].cur {
+            guard !hasKnownDimensions(tile.item) else { return }
+            let updated = refittedTile(tile, naturalSize: size, density: d, factor: slots[idx].curFactor)
+            slots[idx].cur = updated
+            emit()
+        }
+    }
+
     public func reportTileVideoEnded(_ tileID: UUID) {
-        guard let idx = slots.firstIndex(where: { $0.tile?.id == tileID }) else { return }
+        guard let idx = slots.firstIndex(where: { $0.cur?.id == tileID }) else { return }
         slots[idx].videoEnded = true
         let t = nowMs()
-        if config.playThrough, t - slots[idx].shownAtMs >= tileLifeMs(), !pool.isEmpty {
+        if config.playThrough,
+           t - slots[idx].shownAtMs >= tileLifeMs(),
+           slots[idx].next == nil,
+           !pool.isEmpty
+        {
             fillSlot(idx, staggerMs: 0)
             emit()
         }
     }
 
     public func reportTileFailed(_ tileID: UUID) {
-        guard let idx = slots.firstIndex(where: { $0.tile?.id == tileID }) else { return }
-        slots[idx].tile = nil
-        guard slots[idx].failCount < 3 else {
+        if let idx = slots.firstIndex(where: { $0.next?.id == tileID }) {
+            slots[idx].readyTask?.cancel()
+            slots[idx].readyTask = nil
+            slots[idx].next = nil
+            guard slots[idx].failCount < 3 else {
+                emit()
+                return
+            }
+            slots[idx].failCount += 1
             emit()
+            scheduleSlotRetry(idx)
             return
         }
-        slots[idx].failCount += 1
-        emit()
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            await self?.retrySlotIfEmpty(idx)
+        if let idx = slots.firstIndex(where: { $0.cur?.id == tileID }) {
+            slots[idx].cur = nil
+            guard slots[idx].failCount < 3 else {
+                emit()
+                return
+            }
+            slots[idx].failCount += 1
+            emit()
+            scheduleSlotRetry(idx)
         }
+    }
+
+    public func reportSpotlightReady(_ spotlightID: UUID) {
+        guard var sp = spotlight, sp.spotlight.id == spotlightID else { return }
+        sp.videoStarted = true
+        spotlight = sp
+        spotlightConsecutiveFails = 0
     }
 
     public func reportSpotlightEnded(_ spotlightID: UUID) {
@@ -563,12 +804,56 @@ public actor StageAmbientEngine {
         }
     }
 
+    public func reportSpotlightFailed(_ spotlightID: UUID) {
+        guard var sp = spotlight, sp.spotlight.id == spotlightID else { return }
+        sp.playedOnce = true
+        spotlight = sp
+        spotlightConsecutiveFails += 1
+        let videoCount = pool.reduce(0) { $0 + ($1.kind == .video ? 1 : 0) }
+        if !sp.spotlight.isPinned, config.spotlightAuto, videoCount > 1, spotlightConsecutiveFails < 5 {
+            pickAutoSpotlight()
+            emit()
+        }
+    }
+
+    public func reportSpotlightNaturalSize(_ spotlightID: UUID, size: CGSize) {
+        guard size.width > 0, size.height > 0, var sp = spotlight, sp.spotlight.id == spotlightID else { return }
+        guard !hasKnownDimensions(sp.spotlight.item) else { return }
+        let a = size.width / size.height
+        var w = sqrt(560 * 640 * a)
+        var h = w / a
+        if h > 700 {
+            h = 700
+            w = h * a
+        }
+        if w > 900 {
+            w = 900
+            h = w / a
+        }
+        var updatedItem = sp.spotlight.item
+        updatedItem.width = Int(size.width.rounded())
+        updatedItem.height = Int(size.height.rounded())
+        let origin = sp.spotlight.rect.origin
+        let clampedX = min(max(origin.x, 40), max(40, StageAmbientLayout.width - w - 40))
+        let clampedY = min(max(origin.y, 40), max(40, StageAmbientLayout.height - h - 40))
+        sp.spotlight = StageAmbientSpotlight(
+            id: sp.spotlight.id,
+            item: updatedItem,
+            rect: CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: w.rounded(), height: h.rounded()),
+            by: sp.spotlight.by,
+            isPinned: sp.spotlight.isPinned,
+            playThrough: sp.spotlight.playThrough
+        )
+        spotlight = sp
+        emit()
+    }
+
     /// Direct state ingestion for deterministic unit tests and offline previews.
     public func ingestStateJSON(_ data: Data, serverNowMs: Double? = nil) throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let state = try decoder.decode(StageCanvasStateWire.self, from: data)
-        if let serverNowMs {
+        if let serverNowMs = serverNowMs ?? state.now {
             let off = serverNowMs - Date().timeIntervalSince1970 * 1000
             clockOffsetMs = abs(off) > 3000 ? off : 0
         }
@@ -589,17 +874,8 @@ public actor StageAmbientEngine {
 
     // MARK: - Networking & Loops
 
-    private func startLoops() {
-        tickTask?.cancel()
-        tickTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let delayMs = await self.nextTickIntervalMs()
-                try? await Task.sleep(for: .milliseconds(Int(delayMs)))
-                guard !Task.isCancelled else { return }
-                await self.runScatterTick()
-            }
-        }
+    private func startLoops(includeStateRefresh: Bool) {
+        rescheduleScatterLoop()
 
         spotTask?.cancel()
         spotTask = Task { [weak self] in
@@ -611,11 +887,32 @@ public actor StageAmbientEngine {
         }
 
         stateRefreshTask?.cancel()
-        stateRefreshTask = Task { [weak self] in
+        if includeStateRefresh {
+            stateRefreshTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(300))
+                    guard !Task.isCancelled else { return }
+                    await self?.loadStateOnce()
+                }
+            }
+        } else {
+            stateRefreshTask = nil
+        }
+    }
+
+    private func rescheduleScatterLoop() {
+        tickTask?.cancel()
+        guard running else {
+            tickTask = nil
+            return
+        }
+        tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))
+                guard let self else { return }
+                let delayMs = await self.nextTickIntervalMs()
+                try? await Task.sleep(for: .milliseconds(Int(delayMs)))
                 guard !Task.isCancelled else { return }
-                await self?.loadStateOnce()
+                await self.runScatterTick()
             }
         }
     }
@@ -639,7 +936,15 @@ public actor StageAmbientEngine {
     @discardableResult
     private func loadStateOnce() async -> LoadResult {
         guard running, let base = liveURL else { return .ok }
+        if stateBusy {
+            stateAgain = true
+            return .ok
+        }
+        stateBusy = true
+        defer { stateBusy = false }
+
         let stateURL = base.appendingPathComponent("state")
+        let result: LoadResult
         do {
             let (data, http): (Data, HTTPURLResponse)
             if let fetchState {
@@ -669,20 +974,28 @@ public actor StageAmbientEngine {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let parsed = try decoder.decode(StageCanvasStateWire.self, from: data)
-            if let serverNow = parsed.now {
+            if let serverNow = parsed.now ?? Self.parseHTTPDateMs(http.value(forHTTPHeaderField: "Date")) {
                 let off = serverNow - Date().timeIntervalSince1970 * 1000
                 clockOffsetMs = abs(off) > 3000 ? off : 0
             }
             connectionState = .live
             applyState(parsed)
-            return .ok
+            result = .ok
         } catch {
             if connectionState == .connecting {
                 connectionState = .reconnecting
                 emit()
             }
-            return .retry
+            result = .retry
         }
+
+        if result == .ok, stateAgain, running {
+            stateAgain = false
+            Task { [weak self] in
+                await self?.loadStateOnce()
+            }
+        }
+        return result
     }
 
     private func startWebSocketLoop() {
@@ -785,7 +1098,7 @@ public actor StageAmbientEngine {
             let valid = rawPool.compactMap(\.value).filter(Self.isValidItem)
             pool = Array(valid.prefix(Self.maxPool))
         }
-        if let until = st.chaosUntil, until > chaosUntilMs {
+        if let until = st.chaosUntil ?? st.stage?.chaosUntil, until > chaosUntilMs {
             chaosUntilMs = until
         }
         if let sp = st.spotlight, let item = sp.item, Self.isValidItem(item), item.kind == .video {
@@ -807,10 +1120,16 @@ public actor StageAmbientEngine {
             }
         }
 
-        let starting = slots.allSatisfy { $0.tile == nil }
+        let starting = slots.allSatisfy { !$0.isBusy }
         syncSlots(stagger: starting)
         if prev.videoMax != config.videoMax {
             enforceVideoCap()
+        }
+        if prev.playThrough != config.playThrough {
+            syncPlayThroughFlags()
+        }
+        if prev.density != config.density || prev.tileSeconds != config.tileSeconds {
+            rescheduleScatterLoop()
         }
         if spotlight == nil, config.spotlightAuto, !pool.isEmpty {
             pickAutoSpotlight()
@@ -828,14 +1147,23 @@ public actor StageAmbientEngine {
             if prev.videoMax != config.videoMax {
                 enforceVideoCap()
             }
+            if prev.playThrough != config.playThrough {
+                syncPlayThroughFlags()
+            }
+            if prev.density != config.density || prev.tileSeconds != config.tileSeconds {
+                rescheduleScatterLoop()
+            }
             if spotlight == nil, config.spotlightAuto, !pool.isEmpty {
                 pickAutoSpotlight()
             }
             emit()
         case "pool":
-            Task { await self.loadStateOnce() }
+            Task { [weak self] in
+                await self?.loadStateOnce()
+            }
         case "summon":
             if let sp = ev.spotlight {
+                spotlightConsecutiveFails = 0
                 setSpotlight(sp)
                 emit()
             }
@@ -843,6 +1171,7 @@ public actor StageAmbientEngine {
             if let until = ev.until, until > chaosUntilMs {
                 chaosUntilMs = until
                 syncSlots(stagger: true)
+                rescheduleScatterLoop()
                 emit()
             }
         case "shuffle":
@@ -877,6 +1206,7 @@ public actor StageAmbientEngine {
                 emit()
             }
         case "skip":
+            spotlightConsecutiveFails = 0
             if config.spotlightAuto, !pool.isEmpty {
                 pickAutoSpotlight()
             } else {
@@ -924,10 +1254,12 @@ public actor StageAmbientEngine {
         var pickIndex: Int?
         for i in 0..<d {
             let s = slots[i]
-            if s.tile == nil {
+            if !s.isBusy {
                 pickIndex = i
                 break
             }
+            // Slot already preloading a replacement tile; wait for it to settle.
+            if s.next != nil { continue }
             if t - s.bornMs < life { continue }
             if holdsVideo(s, now: t) { continue }
             if let existing = pickIndex {
@@ -950,6 +1282,7 @@ public actor StageAmbientEngine {
         if chaosUntilMs > 0, chaosUntilMs <= t {
             chaosUntilMs = 0
             syncSlots(stagger: false)
+            rescheduleScatterLoop()
             changed = true
         }
 
@@ -969,7 +1302,11 @@ public actor StageAmbientEngine {
                 changed = true
             }
             if !stillPinned, t >= sp.baseMs + Double(config.spotlightSeconds) * 1000 {
-                let waitingForEnd = config.playThrough && !sp.playedOnce && (t - sp.shownAtMs < Self.holdMaxMs)
+                let elapsedShown = t - sp.shownAtMs
+                let waitingForEnd = config.playThrough
+                    && !sp.playedOnce
+                    && elapsedShown < Self.holdMaxMs
+                    && (sp.videoStarted || elapsedShown < Self.startGraceMs)
                 if !waitingForEnd {
                     if config.spotlightAuto, !pool.isEmpty {
                         pickAutoSpotlight()
@@ -988,8 +1325,32 @@ public actor StageAmbientEngine {
     }
 
     private func holdsVideo(_ s: InternalSlot, now t: Double) -> Bool {
-        guard config.playThrough, let tile = s.tile, tile.playsVideo, !s.videoEnded else { return false }
-        return t - s.shownAtMs < Self.holdMaxMs
+        guard config.playThrough, let tile = s.cur, tile.playsVideo, !s.videoEnded else { return false }
+        let elapsed = t - s.shownAtMs
+        if elapsed >= Self.holdMaxMs { return false }
+        return s.videoStarted || elapsed < Self.startGraceMs
+    }
+
+    private func syncPlayThroughFlags() {
+        for i in slots.indices {
+            if let cur = slots[i].cur, cur.playThrough != config.playThrough {
+                slots[i].cur = cur.with(playThrough: config.playThrough)
+            }
+            if let next = slots[i].next, next.playThrough != config.playThrough {
+                slots[i].next = next.with(playThrough: config.playThrough)
+            }
+        }
+        if var sp = spotlight, sp.spotlight.playThrough != config.playThrough {
+            sp.spotlight = StageAmbientSpotlight(
+                id: sp.spotlight.id,
+                item: sp.spotlight.item,
+                rect: sp.spotlight.rect,
+                by: sp.spotlight.by,
+                isPinned: sp.spotlight.isPinned,
+                playThrough: config.playThrough
+            )
+            spotlight = sp
+        }
     }
 
     private func ensureSlotCount(_ count: Int) {
@@ -998,19 +1359,31 @@ public actor StageAmbientEngine {
         }
     }
 
+    private func clearSlot(_ index: Int) {
+        guard index < slots.count else { return }
+        slots[index].readyTask?.cancel()
+        slots[index].readyTask = nil
+        slots[index].retryTask?.cancel()
+        slots[index].retryTask = nil
+        slots[index].next = nil
+        slots[index].cur = nil
+    }
+
     private func syncSlots(stagger: Bool) {
         let d = pool.isEmpty ? 0 : effectiveDensity()
         ensureSlotCount(d)
         var added = 0
         for i in 0..<d {
-            if slots[i].tile == nil {
+            if !slots[i].isBusy {
                 fillSlot(i, staggerMs: stagger ? min(2400, added * 35) : 0)
                 added += 1
             }
         }
         if d < slots.count {
             for i in d..<slots.count {
-                slots[i].tile = nil
+                if slots[i].isBusy {
+                    clearSlot(i)
+                }
             }
         }
     }
@@ -1021,10 +1394,10 @@ public actor StageAmbientEngine {
         var n = 0
         for i in 0..<slots.count {
             if i >= d {
-                slots[i].tile = nil
+                clearSlot(i)
                 continue
             }
-            if slots[i].tile != nil {
+            if slots[i].isBusy {
                 fillSlot(i, staggerMs: min(1200, n * 25))
                 n += 1
             }
@@ -1032,28 +1405,41 @@ public actor StageAmbientEngine {
         syncSlots(stagger: true)
     }
 
-    private func retrySlotIfEmpty(_ index: Int) {
-        guard running, !paused, index < effectiveDensity(), index < slots.count, slots[index].tile == nil, !pool.isEmpty else {
+    private func scheduleSlotRetry(_ index: Int) {
+        guard index < slots.count else { return }
+        slots[index].retryTask?.cancel()
+        slots[index].retryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await self?.retrySlot(index)
+        }
+    }
+
+    private func retrySlot(_ index: Int) {
+        guard running, !paused, index < effectiveDensity(), index < slots.count, !pool.isEmpty else {
             return
         }
+        slots[index].retryTask = nil
+        guard slots[index].next == nil else { return }
         fillSlot(index, staggerMs: 0)
         emit()
     }
 
-    private func playingVideoCount(excluding slotIndex: Int?) -> Int {
+    private func playingVideoCount(excludingCurrentIn slotIndex: Int?) -> Int {
         var count = 0
-        for (i, s) in slots.enumerated() where i != slotIndex {
-            if s.tile?.playsVideo == true { count += 1 }
+        for (i, s) in slots.enumerated() {
+            if i != slotIndex, s.cur?.playsVideo == true { count += 1 }
+            if s.next?.playsVideo == true { count += 1 }
         }
         return count
     }
 
     private func enforceVideoCap() {
         let maxVids = effectiveVideoCap()
-        var over = playingVideoCount(excluding: nil) - maxVids
+        var over = playingVideoCount(excludingCurrentIn: nil) - maxVids
         guard over > 0 else { return }
         let indices = slots.indices
-            .filter { slots[$0].tile?.playsVideo == true }
+            .filter { slots[$0].cur?.playsVideo == true && slots[$0].next == nil }
             .sorted { slots[$0].bornMs < slots[$1].bornMs }
         for idx in indices where over > 0 {
             fillSlot(idx, staggerMs: 0)
@@ -1063,9 +1449,16 @@ public actor StageAmbientEngine {
 
     private func fillSlot(_ index: Int, staggerMs: Int) {
         guard let item = pickItem(avoidSpotlight: true) else {
-            slots[index].tile = nil
+            clearSlot(index)
             return
         }
+        slots[index].readyTask?.cancel()
+        slots[index].readyTask = nil
+        slots[index].retryTask?.cancel()
+        slots[index].retryTask = nil
+        // Drop any superseded pending tile while keeping `cur` on screen until the new tile is ready.
+        slots[index].next = nil
+
         let d = effectiveDensity()
         let factor = CGFloat.random(in: 0.75...1.3, using: &rng)
         let size = StageAmbientLayout.tileSize(
@@ -1074,7 +1467,12 @@ public actor StageAmbientEngine {
             tileScale: config.tileScale,
             factor: factor
         )
-        let otherRects = slots.enumerated().compactMap { $0.offset == index ? nil : $0.element.tile?.rect }
+        var otherRects: [CGRect] = []
+        otherRects.reserveCapacity(slots.count)
+        for (offset, slot) in slots.enumerated() where offset != index {
+            if let cur = slot.cur { otherRects.append(cur.rect) }
+            if let next = slot.next { otherRects.append(next.rect) }
+        }
         let rect = StageAmbientLayout.placeTile(
             size: size,
             existingTiles: otherRects,
@@ -1085,9 +1483,9 @@ public actor StageAmbientEngine {
         zCounter += 1
         if zCounter > 90_000 { renumberZ() }
 
-        let canPlayVideo = item.kind == .video && playingVideoCount(excluding: index) < effectiveVideoCap()
+        let canPlayVideo = item.kind == .video && playingVideoCount(excludingCurrentIn: index) < effectiveVideoCap()
         let now = nowMs()
-        slots[index].tile = StageAmbientTile(
+        let nextTile = StageAmbientTile(
             id: UUID(),
             slotIndex: index,
             item: item,
@@ -1095,39 +1493,74 @@ public actor StageAmbientEngine {
             zIndex: zCounter,
             playsVideo: canPlayVideo,
             playThrough: config.playThrough,
-            staggerMs: staggerMs
+            staggerMs: staggerMs,
+            isReady: false
         )
+        slots[index].next = nextTile
+        slots[index].nextFactor = factor
         slots[index].bornMs = now
-        slots[index].shownAtMs = now
+
+        if readyTimeoutMs > 0 {
+            let timeoutMs = readyTimeoutMs
+            let expectedID = nextTile.id
+            slots[index].readyTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                guard !Task.isCancelled else { return }
+                await self?.promoteNextFromTimeout(at: index, expectedID: expectedID)
+            }
+        }
+    }
+
+    private func promoteNextFromTimeout(at index: Int, expectedID: UUID) {
+        guard index < slots.count, slots[index].next?.id == expectedID else { return }
+        promoteNext(at: index, expectedID: expectedID, fromTimeout: true)
+        emit()
+    }
+
+    private func promoteNext(at index: Int, expectedID: UUID, fromTimeout: Bool) {
+        guard index < slots.count, let next = slots[index].next, next.id == expectedID else { return }
+        slots[index].readyTask?.cancel()
+        slots[index].readyTask = nil
+        slots[index].cur = next.with(isReady: true)
+        slots[index].curFactor = slots[index].nextFactor
+        slots[index].next = nil
+        slots[index].shownAtMs = nowMs()
+        slots[index].videoStarted = !fromTimeout && next.playsVideo
         slots[index].videoEnded = false
         slots[index].failCount = 0
     }
 
     private func renumberZ() {
-        let active = slots.indices.filter { slots[$0].tile != nil }
-            .sorted { (slots[$0].tile?.zIndex ?? 0) < (slots[$1].tile?.zIndex ?? 0) }
-        for (order, idx) in active.enumerated() {
-            if let t = slots[idx].tile {
-                slots[idx].tile = StageAmbientTile(
-                    id: t.id,
-                    slotIndex: t.slotIndex,
-                    item: t.item,
-                    rect: t.rect,
-                    zIndex: order + 1,
-                    playsVideo: t.playsVideo,
-                    playThrough: t.playThrough,
-                    staggerMs: t.staggerMs
-                )
+        enum Lane { case cur, next }
+        var entries: [(slotIndex: Int, lane: Lane, zIndex: Int)] = []
+        entries.reserveCapacity(slots.count * 2)
+        for idx in slots.indices {
+            if let cur = slots[idx].cur {
+                entries.append((idx, .cur, cur.zIndex))
+            }
+            if let next = slots[idx].next {
+                entries.append((idx, .next, next.zIndex))
             }
         }
-        zCounter = active.count + 1
+        entries.sort { $0.zIndex < $1.zIndex }
+        for (order, entry) in entries.enumerated() {
+            let newZ = order + 1
+            switch entry.lane {
+            case .cur:
+                slots[entry.slotIndex].cur = slots[entry.slotIndex].cur?.with(zIndex: newZ)
+            case .next:
+                slots[entry.slotIndex].next = slots[entry.slotIndex].next?.with(zIndex: newZ)
+            }
+        }
+        zCounter = entries.count + 1
     }
 
     private func pickItem(avoidSpotlight: Bool) -> StageItem? {
         guard !pool.isEmpty else { return nil }
         var onScreen = Set<String>()
         for s in slots {
-            if let id = s.tile?.item.id { onScreen.insert(id) }
+            if let id = s.cur?.item.id { onScreen.insert(id) }
+            if let id = s.next?.item.id { onScreen.insert(id) }
         }
         if avoidSpotlight, let sp = spotlight {
             onScreen.insert(sp.itemID)
@@ -1162,6 +1595,7 @@ public actor StageAmbientEngine {
             baseMs: hasAction ? serverAt : now,
             shownAtMs: now,
             pinnedUntilMs: pinnedUntil,
+            videoStarted: false,
             playedOnce: false,
             hasServerAction: hasAction
         )
@@ -1183,8 +1617,45 @@ public actor StageAmbientEngine {
 
     // MARK: - Helpers
 
+    private func hasKnownDimensions(_ item: StageItem) -> Bool {
+        if let w = item.width, let h = item.height, w > 0, h > 0 { return true }
+        return false
+    }
+
+    private func refittedTile(
+        _ tile: StageAmbientTile,
+        naturalSize: CGSize,
+        density: Int,
+        factor: CGFloat
+    ) -> StageAmbientTile {
+        var updatedItem = tile.item
+        updatedItem.width = Int(naturalSize.width.rounded())
+        updatedItem.height = Int(naturalSize.height.rounded())
+        let newSize = StageAmbientLayout.tileSize(
+            for: updatedItem,
+            density: density,
+            tileScale: config.tileScale,
+            factor: factor
+        )
+        let newOrigin = CGPoint(
+            x: (tile.rect.midX - newSize.width / 2).rounded(),
+            y: (tile.rect.midY - newSize.height / 2).rounded()
+        )
+        return tile.with(item: updatedItem, rect: CGRect(origin: newOrigin, size: newSize))
+    }
+
     private func nowMs() -> Double {
         Date().timeIntervalSince1970 * 1000 + clockOffsetMs
+    }
+
+    private static func parseHTTPDateMs(_ header: String?) -> Double? {
+        guard let header, !header.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: header) else { return nil }
+        return date.timeIntervalSince1970 * 1000
     }
 
     private func mergeConfig(base: StageAmbientConfig, patch: StageCanvasConfigWire) -> StageAmbientConfig {
@@ -1203,7 +1674,7 @@ public actor StageAmbientEngine {
 
     private static func isValidItem(_ item: StageItem) -> Bool {
         guard !item.id.isEmpty, let url = item.url, let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https"
+        return scheme == "http" || scheme == "https" || scheme == KeyedStream.scheme
     }
 
     private static func stripQuery(_ url: URL) -> URL {
@@ -1225,7 +1696,13 @@ public actor StageAmbientEngine {
     }
 
     private func makeSnapshot() -> StageAmbientSnapshot {
-        let activeTiles = slots.compactMap(\.tile).sorted { $0.zIndex < $1.zIndex }
+        var activeTiles: [StageAmbientTile] = []
+        activeTiles.reserveCapacity(slots.count * 2)
+        for s in slots {
+            if let cur = s.cur { activeTiles.append(cur) }
+            if let next = s.next { activeTiles.append(next) }
+        }
+        activeTiles.sort { $0.zIndex < $1.zIndex }
         return StageAmbientSnapshot(
             connectionState: connectionState,
             config: config,
