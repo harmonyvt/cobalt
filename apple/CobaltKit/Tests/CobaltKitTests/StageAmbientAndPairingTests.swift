@@ -206,8 +206,13 @@ import Testing
         try await engine.ingestStateJSON(try JSONSerialization.data(withJSONObject: payload))
         #expect(await engine.currentSnapshot().tiles.first?.isReady == false)
 
-        try await Task.sleep(for: .milliseconds(150))
-        let after = await engine.currentSnapshot()
+        // Wait up to 1.5s for the 60ms ready timeout task to promote the pending tile even under parallel test load.
+        var after = await engine.currentSnapshot()
+        for _ in 0..<60 {
+            if after.tiles.first?.isReady == true { break }
+            try await Task.sleep(for: .milliseconds(25))
+            after = await engine.currentSnapshot()
+        }
         #expect(after.tiles.count == 1)
         #expect(after.tiles.first?.isReady == true)
     }
