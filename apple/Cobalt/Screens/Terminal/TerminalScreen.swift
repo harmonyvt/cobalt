@@ -195,12 +195,12 @@ struct TerminalScreen: View {
                 if isRegularLayout {
                     HStack(spacing: 8) {
                         Picker("workspace", selection: primaryPaneBinding) {
-                            Text("chat").tag(TerminalPrimaryPane.chat)
+                            Text("fx agent").tag(TerminalPrimaryPane.chat)
                             Text("shell").tag(TerminalPrimaryPane.shell)
                         }
                         .pickerStyle(.segmented)
                         .controlSize(.small)
-                        .frame(maxWidth: 148)
+                        .frame(maxWidth: 164)
                         .accessibilityIdentifier("terminal.mode.primary")
 
                         if showsInlineToolbarHUD {
@@ -229,7 +229,7 @@ struct TerminalScreen: View {
                     }
                 } else {
                     Picker("mode", selection: compactPaneBinding) {
-                        Text("chat").tag(TerminalCompactPane.chat)
+                        Text("fx").tag(TerminalCompactPane.chat)
                         Text("shell").tag(TerminalCompactPane.shell)
                         Text("activity").tag(TerminalCompactPane.activity)
                         Text("files").tag(TerminalCompactPane.files)
@@ -449,6 +449,7 @@ struct TerminalScreen: View {
                 model: model,
                 onManageModels: { showModelPicker = true },
                 onOpenRuntime: { openRuntimeInspector() },
+                onConfigureCloud: { shell.openSettings() },
                 onDismiss: { showModelSwitcher = false }
             )
             .presentationCompactAdaptation(.popover)
@@ -879,7 +880,8 @@ struct TerminalScreen: View {
             return CobaltColor.collection
         }
         let llmReady = TerminalLLMStatusFormatter.isReady(preset: preset, status: llmStatus)
-        return (llmReady && snap.state.isReady) ? CobaltColor.success : CobaltColor.collection
+        guard llmReady && snap.state.isReady else { return CobaltColor.collection }
+        return ChatIdentityPalette.brainTint(for: preset)
     }
 
     private var vmCompactMetric: String {

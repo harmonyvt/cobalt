@@ -268,7 +268,9 @@ public struct HTTPCobaltClient: CobaltClient, ChatLiveClient {
             var key: String?
             var keyName: String?
             struct PostHog: Decodable { var token: String?; var host: String? }
+            struct ChatMeta: Decodable { var provider: String?; var model: String?; var gateway: Bool? }
             var posthog: PostHog?
+            var chat: ChatMeta?
         }
         guard let w = try? CobaltJSON.decoder().decode(Wire.self, from: data), w.server == "cobalt-cloudflare" else {
             return nil
@@ -363,6 +365,12 @@ public struct HTTPCobaltClient: CobaltClient, ChatLiveClient {
         if let ph = w.posthog, let token = ph.token?.trimmingCharacters(in: .whitespaces), !token.isEmpty,
            let host = ph.host.flatMap(URL.init(string:)), host.scheme == "https" {
             caps.postHog = PostHogProject(token: token, host: host)
+        }
+        if let chatMeta = w.chat,
+           let model = chatMeta.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !model.isEmpty {
+            let provider = chatMeta.provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "anthropic"
+            caps.chatInfo = CloudChatInfo(provider: provider, model: model, gateway: chatMeta.gateway ?? false)
         }
         return caps
     }

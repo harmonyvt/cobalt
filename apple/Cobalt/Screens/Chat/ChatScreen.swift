@@ -16,6 +16,8 @@ struct ChatScreen: View {
     @Environment(\.phoneHeaderOwnsActivity) private var phoneHeaderOwnsActivity
     #endif
     @State private var controller: ChatController
+    @State private var filter: ChatHubFilter = .all
+    @State private var showingLocalFx = false
 
     init(model: AppModel, tier: Tier) {
         self.model = model
@@ -25,11 +27,12 @@ struct ChatScreen: View {
 
     private var store: ChatStore { model.chat }
     private var canOpenLocalFx: Bool { model.unkernel.snapshot.isSupported || model.isPreview }
+    private var cloudModelBadge: String { ChatIdentityPalette.cloudModelLabel(from: model.capabilities.chatInfo) }
 
+    /// Option A Unified Chat Hub: opens Local Linux `fx` in-place on the Chat stack without tab teleporting.
     private func openLocalFxChat() {
-        Breadcrumbs.add("unkernel.entry", ["from": .string("chat_fx")])
-        model.unkernel.desiredTerminalSection = "chat"
-        model.selectedTab = .terminal
+        Breadcrumbs.add("unkernel.entry", ["from": .string("chat_hub_fx")])
+        showingLocalFx = true
     }
 
     private func openLocalShell() {
@@ -50,7 +53,12 @@ struct ChatScreen: View {
     }
 
     var body: some View {
-        content
+        VStack(spacing: 0) {
+            if canOpenLocalFx {
+                hubFilterStrip
+            }
+            content
+        }
             .background(CobaltColor.bg)
             .navigationTitle(Copy.Chat.title)
             .toolbar {
@@ -68,7 +76,7 @@ struct ChatScreen: View {
                             DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
                                 openLocalFxChat()
                             }
-                            .help("open local fx chat in terminal")
+                            .help("open local linux fx chat")
                             .accessibilityIdentifier("chat.localFx.toolbar")
                         }
                         .duoVisibilityPriority(.automatic)
@@ -80,7 +88,7 @@ struct ChatScreen: View {
                             DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
                                 openLocalFxChat()
                             }
-                            .help("open local fx chat in terminal")
+                            .help("open local linux fx chat")
                             .accessibilityIdentifier("chat.localFx.toolbar")
                         }
                         .duoVisibilityPriority(.automatic)
@@ -98,7 +106,7 @@ struct ChatScreen: View {
                         DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
                             openLocalFxChat()
                         }
-                        .help("open local fx chat in terminal")
+                        .help("open local linux fx chat")
                         .accessibilityIdentifier("chat.localFx.toolbar")
                     }
                     .duoVisibilityPriority(.automatic)
@@ -127,7 +135,63 @@ struct ChatScreen: View {
                     .environment(\.phoneHeaderOwnsActivity, false)
                     #endif
             }
+            .navigationDestination(isPresented: $showingLocalFx) {
+                LocalFxChatScreen(model: model, tier: tier)
+                    #if os(iOS)
+                    .environment(\.phoneHeaderOwnsActivity, false)
+                    #endif
+            }
             .chatPresentations(controller)
+    }
+
+    private var hubFilterStrip: some View {
+        HStack(spacing: 6) {
+            ForEach(ChatHubFilter.allCases) { choice in
+                let selected = filter == choice
+                let tint: Color = switch choice {
+                case .all: CobaltColor.text
+                case .cloud: ChatIdentityPalette.cloudRuntime
+                case .local: ChatIdentityPalette.localRuntime
+                }
+                Button {
+                    withAnimation(Motion.card) { filter = choice }
+                } label: {
+                    HStack(spacing: 4) {
+                        if let symbol = choice.symbol {
+                            Image(systemName: symbol)
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(choice.title)
+                            .font(CobaltType.badge)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(selected ? tint : CobaltColor.caption)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 30)
+                    .background(
+                        selected
+                            ? (choice == .all ? CobaltColor.elevated : tint.opacity(0.15))
+                            : CobaltColor.surface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                selected
+                                    ? (choice == .all ? CobaltColor.border.opacity(0.6) : tint.opacity(0.38))
+                                    : CobaltColor.hairline,
+                                lineWidth: 0.75
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat.hub.filter.\(choice.rawValue)")
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
     }
 
     private var openedThread: Binding<ChatRoute?> {
@@ -136,71 +200,115 @@ struct ChatScreen: View {
 
     @ViewBuilder
     private var content: some View {
-        switch phase {
-        case .loading:
-            VStack(spacing: 10) {
-                ProgressView()
-                Text(Copy.Chat.loading).font(CobaltType.caption).foregroundStyle(CobaltColor.caption)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
-        case .failed(let failure):
-            ContentUnavailableView {
-                Label(Copy.Chat.failedTitle, systemImage: Symbol.error).font(CobaltType.body)
-            } description: {
-                Text(Copy.Chat.failedBody(failure)).font(CobaltType.caption)
-            } actions: {
-                HStack(spacing: 10) {
-                    Button(Copy.Chat.retry, systemImage: Symbol.retry) { Task { await store.refresh() } }
-                        .buttonStyle(.cobaltSecondary(fullWidth: false))
-                    if canOpenLocalFx {
-                        Button("local fx", systemImage: Symbol.PhoneNav.terminal) { openLocalFxChat() }
-                            .buttonStyle(.cobaltSecondary(fullWidth: false))
-                            .accessibilityIdentifier("chat.localFx.failed")
-                    }
+        if canOpenLocalFx && filter == .local {
+            localOnlyList
+        } else {
+            switch phase {
+            case .loading:
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text(Copy.Chat.loading).font(CobaltType.caption).foregroundStyle(CobaltColor.caption)
                 }
-            }
-        case .empty:
-            ScrollView {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .combine)
+            case .failed(let failure):
                 ContentUnavailableView {
-                    Label(Copy.Chat.emptyTitle, systemImage: Symbol.chatEmpty).font(CobaltType.body)
+                    Label(Copy.Chat.failedTitle, systemImage: Symbol.error).font(CobaltType.body)
                 } description: {
-                    Text(Copy.Chat.emptyBody).font(CobaltType.caption)
+                    Text(Copy.Chat.failedBody(failure)).font(CobaltType.caption)
                 } actions: {
                     HStack(spacing: 10) {
-                        Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
+                        Button(Copy.Chat.retry, systemImage: Symbol.retry) { Task { await store.refresh() } }
                             .buttonStyle(.cobaltSecondary(fullWidth: false))
-                            .disabled(controller.making)
                         if canOpenLocalFx {
                             Button("local fx", systemImage: Symbol.PhoneNav.terminal) { openLocalFxChat() }
                                 .buttonStyle(.cobaltSecondary(fullWidth: false))
-                                .accessibilityIdentifier("chat.localFx.empty")
+                                .accessibilityIdentifier("chat.localFx.failed")
                         }
                     }
                 }
-                .padding(.top, 60)
-                .frame(maxWidth: .infinity)
+            case .empty:
+                ScrollView {
+                    VStack(spacing: 12) {
+                        if canOpenLocalFx && filter == .all {
+                            localFxCardRow
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                        }
+                        ContentUnavailableView {
+                            Label(Copy.Chat.emptyTitle, systemImage: Symbol.chatEmpty).font(CobaltType.body)
+                        } description: {
+                            Text(Copy.Chat.emptyBody).font(CobaltType.caption)
+                        } actions: {
+                            HStack(spacing: 10) {
+                                Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
+                                    .buttonStyle(.cobaltSecondary(fullWidth: false))
+                                    .disabled(controller.making)
+                                if canOpenLocalFx {
+                                    Button("local fx", systemImage: Symbol.PhoneNav.terminal) { openLocalFxChat() }
+                                        .buttonStyle(.cobaltSecondary(fullWidth: false))
+                                        .accessibilityIdentifier("chat.localFx.empty")
+                                }
+                            }
+                        }
+                        .padding(.top, 40)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .refreshable { await store.refresh() }
+            case .list:
+                list
             }
-            .refreshable { await store.refresh() }
-        case .list:
-            list
         }
+    }
+
+    private var localFxCardRow: LocalFxChatRow {
+        let preset = model.settings.unkernelLLMPreset
+        let status = model.unkernel.llmStatus
+        let hasError = TerminalLLMStatusFormatter.hasError(status: status)
+        let lastMessage = model.unkernel.acp.snapshot.messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LocalFxChatRow(
+            modelBadge: TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: status),
+            livePhase: TerminalLLMStatusFormatter.livePhaseBadge(status: status),
+            brainTint: ChatIdentityPalette.brainTint(for: preset, hasError: hasError),
+            hasError: hasError,
+            vmRamMB: model.unkernel.snapshot.ramMB,
+            statusLine: (lastMessage?.isEmpty == false ? lastMessage! : UnkernelNavStatus.statusLine(for: model.unkernel)),
+            isActive: model.unkernel.acp.snapshot.isActive,
+            onOpenChat: openLocalFxChat,
+            onOpenShell: openLocalShell
+        )
+    }
+
+    private var localOnlyList: some View {
+        List {
+            hubSectionHeader(
+                title: "on-device linux agent",
+                badge: model.unkernel.snapshot.ramMB > 0 ? "\(model.unkernel.snapshot.ramMB)m vm" : "alpine vm",
+                badgeTint: ChatIdentityPalette.localRuntime
+            )
+            localFxCardRow
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
     }
 
     private var list: some View {
         List {
-            if canOpenLocalFx {
-                LocalFxChatRow(
-                    modelBadge: TerminalLLMStatusFormatter.toolbarBadge(
-                        preset: model.settings.unkernelLLMPreset,
-                        status: model.unkernel.llmStatus
-                    ),
-                    livePhase: TerminalLLMStatusFormatter.livePhaseBadge(status: model.unkernel.llmStatus),
-                    hasError: TerminalLLMStatusFormatter.hasError(status: model.unkernel.llmStatus),
-                    statusLine: UnkernelNavStatus.statusLine(for: model.unkernel),
-                    isActive: model.unkernel.acp.snapshot.isActive,
-                    onOpenChat: openLocalFxChat,
-                    onOpenShell: openLocalShell
+            if canOpenLocalFx && filter == .all {
+                hubSectionHeader(
+                    title: "on-device linux agent",
+                    badge: model.unkernel.snapshot.ramMB > 0 ? "\(model.unkernel.snapshot.ramMB)m vm" : "alpine vm",
+                    badgeTint: ChatIdentityPalette.localRuntime
+                )
+                localFxCardRow
+            }
+            if filter == .all || filter == .cloud {
+                hubSectionHeader(
+                    title: "cloud library threads",
+                    badge: cloudModelBadge,
+                    badgeSymbol: "cloud.fill",
+                    badgeTint: ChatIdentityPalette.cloudRuntime
                 )
             }
             if case .failed = store.state {
@@ -210,14 +318,48 @@ struct ChatScreen: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
-            ForEach(store.threads) { thread in
-                ChatThreadRow(thread: thread, controller: controller)
+            if filter == .all || filter == .cloud {
+                ForEach(store.threads) { thread in
+                    ChatThreadRow(thread: thread, controller: controller, modelLabel: cloudModelBadge)
+                }
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .motion(Motion.rows, value: store.threads.map(\.id))
         .refreshable { await store.refresh() }
+    }
+
+    private func hubSectionHeader(
+        title: String,
+        badge: String,
+        badgeSymbol: String? = nil,
+        badgeTint: Color
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(CobaltType.badge)
+                .foregroundStyle(CobaltColor.caption)
+                .textCase(.uppercase)
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                if let badgeSymbol {
+                    Image(systemName: badgeSymbol)
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                Text(badge)
+                    .font(CobaltType.badge)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .foregroundStyle(badgeTint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(badgeTint.opacity(0.14), in: Capsule())
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 2, trailing: 16))
     }
 }
 
@@ -227,6 +369,7 @@ struct ChatScreen: View {
 struct ChatThreadRow: View {
     let thread: ChatThread
     let controller: ChatController
+    var modelLabel: String = "claude"
 
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -237,30 +380,69 @@ struct ChatThreadRow: View {
         Button {
             controller.store.openThreadID = thread.id
         } label: {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 11) {
+                Image(systemName: "cloud.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(ChatIdentityPalette.cloudRuntime)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        ChatIdentityPalette.cloudRuntime.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(thread.title)
-                        .font(CobaltType.bodySemibold)
-                        .foregroundStyle(CobaltColor.text)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(thread.title)
+                            .font(CobaltType.bodySemibold)
+                            .foregroundStyle(CobaltColor.text)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                        Spacer(minLength: 4)
+                        Text(when)
+                            .font(CobaltType.captionSmall)
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(1)
+                    }
                     Text(thread.preview.isEmpty ? Copy.Chat.noMessages : thread.preview)
                         .font(CobaltType.caption)
                         .foregroundStyle(CobaltColor.caption)
                         .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                         .multilineTextAlignment(.leading)
+
+                    HStack(spacing: 5) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "cloud.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("cloud")
+                                .font(CobaltType.badge)
+                        }
+                        .foregroundStyle(ChatIdentityPalette.cloudRuntime)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ChatIdentityPalette.cloudRuntime.opacity(0.13), in: Capsule())
+
+                        Text(modelLabel)
+                            .font(CobaltType.badge)
+                            .foregroundStyle(CobaltColor.caption)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(CobaltColor.surface, in: Capsule())
+                    }
+                    .padding(.top, 1)
                 }
-                Spacer(minLength: 4)
-                Text(when)
-                    .font(CobaltType.captionSmall)
-                    .foregroundStyle(CobaltColor.caption)
-                    .lineLimit(1)
             }
-            .padding(.vertical, 6)
+            .padding(11)
             .frame(minHeight: Metrics.hit)
+            .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(CobaltColor.hairline, lineWidth: 0.75)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
         .opacity(busy ? 0.4 : 1)
         .disabled(busy)
@@ -283,63 +465,82 @@ struct ChatThreadRow: View {
     }
 }
 
-/// Pinned entry row at the top of the Chat list to jump straight into on-device `fx acp` Linux chat or live shell,
-/// echoing the live model/phase transparency of `TerminalScreen`.
+/// Pinned Option A entry card for on-device `fx acp` Linux chat:
+/// clearly pairs Local Linux VM runtime identity (`CobaltColor.success`) with its active Brain pill
+/// (On-Device / Mac LAN / BYOK Cloud) and opens `LocalFxChatScreen` in-place on the Chat stack.
 private struct LocalFxChatRow: View {
     let modelBadge: String
     let livePhase: String?
+    let brainTint: Color
     let hasError: Bool
+    let vmRamMB: Int
     let statusLine: String
     let isActive: Bool
     let onOpenChat: () -> Void
     let onOpenShell: () -> Void
 
-    private var indicatorColor: Color {
-        if hasError { return CobaltColor.errorText }
-        if isActive || livePhase != nil { return CobaltColor.collection }
-        return CobaltColor.success
+    private var runtimeTint: Color {
+        hasError ? CobaltColor.errorText : ChatIdentityPalette.localRuntime
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 10) {
             Button(action: onOpenChat) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 11) {
                     Image(systemName: Symbol.PhoneNav.terminal)
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(hasError ? CobaltColor.errorText : (isActive ? CobaltColor.success : CobaltColor.text))
+                        .foregroundStyle(runtimeTint)
                         .frame(width: 34, height: 34)
                         .background(
-                            (hasError ? CobaltColor.errorText : (isActive ? CobaltColor.success : CobaltColor.text)).opacity(0.10),
+                            runtimeTint.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                         .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text("local fx")
+                            Text("local fx · alpine linux")
                                 .font(CobaltType.bodySemibold)
                                 .foregroundStyle(CobaltColor.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if isActive {
+                                Text("active")
+                                    .font(CobaltType.captionSmall)
+                                    .foregroundStyle(ChatIdentityPalette.localRuntime)
+                            }
+                        }
+
+                        Text(statusLine)
+                            .font(CobaltType.caption)
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 5) {
+                            Text("local vm")
+                                .font(CobaltType.badge)
+                                .foregroundStyle(ChatIdentityPalette.localRuntime)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(ChatIdentityPalette.localRuntime.opacity(0.14), in: Capsule())
+
                             HStack(spacing: 4) {
                                 Circle()
-                                    .fill(indicatorColor)
+                                    .fill(brainTint)
                                     .frame(width: 5, height: 5)
                                 Text(livePhase ?? modelBadge)
                                     .font(CobaltType.badge)
-                                    .foregroundStyle(hasError ? CobaltColor.errorText : CobaltColor.caption)
+                                    .foregroundStyle(brainTint)
                                     .lineLimit(1)
                             }
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(CobaltColor.surface, in: Capsule())
+                            .background(brainTint.opacity(0.14), in: Capsule())
                         }
-                        Text(statusLine)
-                            .font(CobaltType.captionSmall)
-                            .foregroundStyle(CobaltColor.caption)
-                            .lineLimit(1)
+                        .padding(.top, 1)
                     }
-                    Spacer(minLength: 4)
                 }
-                .padding(.vertical, 6)
                 .frame(minHeight: Metrics.hit)
                 .contentShape(Rectangle())
             }
@@ -357,7 +558,21 @@ private struct LocalFxChatRow: View {
             .accessibilityLabel("open linux shell")
             .accessibilityIdentifier("chat.localFx.shell")
         }
+        .padding(11)
+        .background(
+            LinearGradient(
+                colors: [runtimeTint.opacity(0.09), CobaltColor.row],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(runtimeTint.opacity(0.32), lineWidth: 0.9)
+        )
         .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.localFx.row")

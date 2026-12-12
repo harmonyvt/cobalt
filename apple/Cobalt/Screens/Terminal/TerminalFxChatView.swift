@@ -349,13 +349,13 @@ struct TerminalFxChatView: View {
         }
     }
 
-    /// Floating Liquid Glass composer pill matching `ChatComposer` geometry and interaction rules.
+    /// Floating Liquid Glass composer pill matching `ChatComposer` geometry, accented in Local Linux Green.
     private var composerBar: some View {
         HStack(alignment: .bottom, spacing: 4) {
             Button(action: onOpenInShell) {
                 Label("open in shell", systemImage: "terminal")
             }
-            .buttonStyle(.cobaltIcon(.small))
+            .buttonStyle(.cobaltIcon(.small, tint: ChatIdentityPalette.localRuntime))
             .accessibilityIdentifier("terminal.fx.openInShell")
 
             TextField("ask fx in local linux…", text: $draft, axis: .vertical)
@@ -398,7 +398,7 @@ struct TerminalFxChatView: View {
                 } label: {
                     Label("send", systemImage: Symbol.chatSendArrow)
                 }
-                .buttonStyle(.cobaltIcon(.small, prominent: true))
+                .buttonStyle(.cobaltIcon(.small, tint: ChatIdentityPalette.localRuntime, prominent: true))
                 .disabled(trimmedDraft.isEmpty)
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("terminal.fx.send")
@@ -407,6 +407,10 @@ struct TerminalFxChatView: View {
         .padding(.horizontal, 4)
         .padding(.vertical, 4)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(ChatIdentityPalette.localRuntime.opacity(0.34), lineWidth: 0.9)
+        )
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)

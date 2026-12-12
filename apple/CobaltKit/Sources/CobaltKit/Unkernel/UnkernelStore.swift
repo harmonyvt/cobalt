@@ -538,9 +538,9 @@ public final class UnkernelStore {
         applySnapshot(nextSnap)
     }
 
-    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + downloaded MLX + optional Mac/LAN proxy),
+    /// Configures `UnkernelLLMServer` (Apple `FoundationModels` + downloaded MLX + host-proxied Cloud + optional Mac/LAN),
     /// registers its isolated loopback port with `UnkernelEngine` / Wisp (`cobalt-llm.internal:80`),
-    /// syncs `/mnt/io/.fx/settings.json` off-main while preserving existing cloud API keys, and updates `llmStatus`.
+    /// syncs `/mnt/io/.fx/settings.json` off-main while preserving existing manual cloud API keys, and updates `llmStatus`.
     public func applyLLMSettings(
         preset: UnkernelLLMProviderPreset,
         lanBaseURL: URL? = nil,
@@ -548,15 +548,21 @@ public final class UnkernelStore {
         lanAPIKey: String? = nil,
         mlxDescriptor: LocalModelDescriptor? = nil,
         mlxDirectory: URL? = nil,
-        mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
+        mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions(),
+        cloudConfig: UnkernelCloudConfiguration? = nil
     ) async {
         await acp.client.setLLMPreset(preset)
         await llmServer.clearLastError()
         await llmServer.configureLAN(baseURL: lanBaseURL, modelName: lanModelName, apiKey: lanAPIKey)
         await llmServer.configureMLX(descriptor: mlxDescriptor, directory: mlxDirectory, options: mlxOptions)
+        await llmServer.configureCloud(cloudConfig)
         var status = await llmServer.currentStatus()
 
-        let shouldRun = (preset != .cloud) || (status.lanBaseURL != nil) || status.appleStatus.available || status.mlxStatus.ready
+        let shouldRun = (preset != .cloud)
+            || status.cloudStatus.configured
+            || (status.lanBaseURL != nil)
+            || status.appleStatus.available
+            || status.mlxStatus.ready
         if shouldRun {
             do {
                 let port = try await llmServer.start()
@@ -578,6 +584,7 @@ public final class UnkernelStore {
             preset: preset,
             appleStatus: status.appleStatus,
             mlxStatus: status.mlxStatus,
+            cloudStatus: status.cloudStatus,
             lanModelName: status.lanModelName
         )
     }
@@ -588,6 +595,16 @@ public final class UnkernelStore {
         if next != llmStatus {
             llmStatus = next
         }
+    }
+
+    /// Fetches live models from a cloud provider via `UnkernelLLMServer` off-main.
+    public func fetchCloudModels(configuration: UnkernelCloudConfiguration) async throws -> [UnkernelCloudModelDescriptor] {
+        try await llmServer.fetchCloudModels(configuration: configuration)
+    }
+
+    /// Tests connectivity and API key auth against a cloud provider via `UnkernelLLMServer` off-main.
+    public func testCloudConnection(configuration: UnkernelCloudConfiguration) async -> UnkernelCloudTestResult {
+        await llmServer.testCloudConnection(configuration: configuration)
     }
 
     public func localMcpSnippets() async throws -> UnkernelMcpClientSnippets {

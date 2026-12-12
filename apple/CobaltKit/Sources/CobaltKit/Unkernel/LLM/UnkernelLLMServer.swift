@@ -33,6 +33,9 @@ public enum UnkernelLLMServerError: Error, LocalizedError, Sendable, Equatable {
 /// - `GET /lan/v1/models`
 /// - `POST /lan/v1/chat/completions`
 /// - `POST /lan/v1/responses`
+/// - `GET /cloud/v1/models`
+/// - `POST /cloud/v1/chat/completions` (OpenAI-compatible pass-through + Anthropic Messages adapter)
+/// - `POST /cloud/v1/responses`
 ///
 /// Completely isolated from `UnkernelLoopbackServer` (never exposes `/ctrl`, `/io`, `/block`, or bearer tokens).
 public actor UnkernelLLMServer {
@@ -48,6 +51,9 @@ public actor UnkernelLLMServer {
     private var lanBaseURL: URL?
     private var lanModelName: String
     private var lanAPIKey: String?
+
+    private var cloudConfig: UnkernelCloudConfiguration?
+    private var cachedCloudStatus: UnkernelCloudStatus = .unconfigured
 
     private var mlxDescriptor: LocalModelDescriptor?
     private var mlxDirectory: URL?
@@ -71,6 +77,7 @@ public actor UnkernelLLMServer {
         lanBaseURL: URL? = nil,
         lanModelName: String = "qwen3-coder:30b",
         lanAPIKey: String? = nil,
+        cloudConfig: UnkernelCloudConfiguration? = nil,
         urlSession: URLSession = .shared
     ) {
         self.appleBackend = appleBackend ?? UnkernelAppleModelBackendFactory.makeDefault()
@@ -79,6 +86,8 @@ public actor UnkernelLLMServer {
         self.lanBaseURL = Self.validatedLANURL(lanBaseURL)
         self.lanModelName = lanModelName
         self.lanAPIKey = lanAPIKey
+        self.cloudConfig = cloudConfig
+        self.cachedCloudStatus = cloudConfig?.statusSnapshot() ?? .unconfigured
         self.urlSession = urlSession
         self.cachedAppleStatus = .unavailable(reason: "Checking Apple on-device model availability…")
         self.cachedMLXStatus = UnkernelLocalMLXStatus(
@@ -191,6 +200,107 @@ public actor UnkernelLLMServer {
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.lanAPIKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
         publishStatusIfChanged()
+    }
+
+    /// Configures or clears the host-side Keychain-backed cloud provider served on `/cloud/v1/*`.
+    public func configureCloud(_ configuration: UnkernelCloudConfiguration?) {
+        MainThreadGuard.assertOffMain()
+        self.cloudConfig = configuration
+        self.cachedCloudStatus = configuration?.statusSnapshot() ?? .unconfigured
+        publishStatusIfChanged()
+    }
+
+    /// Fetches live available models from the configured (or supplied) cloud provider's `/models` endpoint.
+    public func fetchCloudModels(configuration: UnkernelCloudConfiguration? = nil) async throws -> [UnkernelCloudModelDescriptor] {
+        MainThreadGuard.assertOffMain()
+        let config = configuration ?? cloudConfig
+        guard let config else {
+            throw UnkernelLLMError.cloudUnconfigured("No cloud provider configured.")
+        }
+        guard let baseURL = UnkernelCloudConfiguration.validatedCloudURL(config.baseURL) else {
+            throw UnkernelLLMError.invalidRequest("Cloud base URL must use https:// with a valid host.")
+        }
+        if config.provider.requiresAPIKey, (config.apiKey?.isEmpty ?? true) {
+            throw UnkernelLLMError.cloudUnconfigured("Add your \(config.provider.displayName) API key in Settings.")
+        }
+        guard let modelsURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: "/models", rawQuery: nil) else {
+            throw UnkernelLLMError.invalidRequest("Could not construct upstream cloud models URL.")
+        }
+
+        var req = URLRequest(url: modelsURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        Self.applyCloudHeaders(to: &req, config: config, accept: "application/json")
+
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw UnkernelLLMError.upstreamError(status: 502, message: "Upstream cloud provider returned a non-HTTP response.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let envelope = Self.extractCloudErrorEnvelope(provider: config.provider, status: http.statusCode, data: data)
+            throw UnkernelLLMError.upstreamError(status: http.statusCode, message: envelope.error.message)
+        }
+        return Self.parseCloudModelsList(data: data, provider: config.provider)
+    }
+
+    /// Tests connectivity and authentication against the configured (or supplied) cloud provider's `/models` endpoint.
+    public func testCloudConnection(configuration: UnkernelCloudConfiguration? = nil) async -> UnkernelCloudTestResult {
+        MainThreadGuard.assertOffMain()
+        let startedAt = ContinuousClock.now
+        let config = configuration ?? cloudConfig
+        guard let config else {
+            return UnkernelCloudTestResult(ok: false, latencyMs: 0, message: "No cloud provider configured.")
+        }
+        guard let baseURL = UnkernelCloudConfiguration.validatedCloudURL(config.baseURL) else {
+            return UnkernelCloudTestResult(ok: false, latencyMs: 0, message: "Cloud base URL must start with https://.")
+        }
+        if config.provider.requiresAPIKey, (config.apiKey?.isEmpty ?? true) {
+            return UnkernelCloudTestResult(ok: false, latencyMs: 0, message: "API key is required for \(config.provider.displayName).")
+        }
+        guard let modelsURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: "/models", rawQuery: nil) else {
+            return UnkernelCloudTestResult(ok: false, latencyMs: 0, message: "Invalid cloud endpoint URL.")
+        }
+
+        var req = URLRequest(url: modelsURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        Self.applyCloudHeaders(to: &req, config: config, accept: "application/json")
+
+        do {
+            let (data, response) = try await urlSession.data(for: req)
+            let latencyMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+            guard let http = response as? HTTPURLResponse else {
+                return UnkernelCloudTestResult(ok: false, latencyMs: latencyMs, message: "Non-HTTP response from \(config.provider.displayName).")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let envelope = Self.extractCloudErrorEnvelope(provider: config.provider, status: http.statusCode, data: data)
+                let summary: String
+                switch http.statusCode {
+                case 401:
+                    summary = "Invalid API key (HTTP 401)."
+                case 403:
+                    summary = "Access forbidden (HTTP 403)."
+                case 429:
+                    summary = "Rate limited (HTTP 429)."
+                default:
+                    summary = "HTTP \(http.statusCode): \(envelope.error.message)"
+                }
+                return UnkernelCloudTestResult(ok: false, latencyMs: latencyMs, message: summary)
+            }
+            let models = Self.parseCloudModelsList(data: data, provider: config.provider)
+            let count = models.count
+            let detail = count > 0
+                ? "Connected (\(latencyMs)ms · \(count) \(count == 1 ? "model" : "models"))"
+                : "Connected (\(latencyMs)ms)"
+            return UnkernelCloudTestResult(ok: true, latencyMs: latencyMs, modelCount: count, message: detail)
+        } catch {
+            let latencyMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+            return UnkernelCloudTestResult(
+                ok: false,
+                latencyMs: latencyMs,
+                message: "Connection failed: \(error.localizedDescription)"
+            )
+        }
     }
 
     /// Injects a concrete on-device MLX runtime backend (e.g., `MLXLocalModelBackend` from the app target).
@@ -348,6 +458,7 @@ public actor UnkernelLLMServer {
             port: boundPort,
             appleStatus: cachedAppleStatus,
             mlxStatus: cachedMLXStatus,
+            cloudStatus: cachedCloudStatus,
             lanBaseURL: lanBaseURL,
             lanModelName: lanModelName,
             requestsServed: requestsServed,
@@ -516,6 +627,8 @@ public actor UnkernelLLMServer {
         let mlxDirectory: URL?
         let mlxOptions: LocalModelInferenceOptions
         let mlxStatus: UnkernelLocalMLXStatus
+        let cloudConfig: UnkernelCloudConfiguration?
+        let cloudStatus: UnkernelCloudStatus
         let lanBaseURL: URL?
         let lanAPIKey: String?
         let urlSession: URLSession
@@ -530,6 +643,8 @@ public actor UnkernelLLMServer {
             mlxDirectory: mlxDirectory,
             mlxOptions: mlxOptions,
             mlxStatus: cachedMLXStatus,
+            cloudConfig: cloudConfig,
+            cloudStatus: cachedCloudStatus,
             lanBaseURL: lanBaseURL,
             lanAPIKey: lanAPIKey,
             urlSession: urlSession
@@ -610,6 +725,9 @@ public actor UnkernelLLMServer {
                 "apple_context_size": .int(status.appleStatus.contextSize),
                 "mlx_ready": .bool(status.mlxStatus.ready),
                 "mlx_model": status.mlxStatus.modelID.map(OpenAIJSONValue.string) ?? .null,
+                "cloud_configured": .bool(status.cloudStatus.configured),
+                "cloud_provider": .string(status.cloudStatus.provider.rawValue),
+                "cloud_model": status.cloudStatus.modelID.isEmpty ? .null : .string(status.cloudStatus.modelID),
                 "lan_configured": .bool(status.lanBaseURL != nil),
             ]
             await writer.sendEncodableJSON(status: 200, value: payload)
@@ -718,6 +836,51 @@ public actor UnkernelLLMServer {
             }
             await recordRequestServed()
             await handleLANPassThrough(request: request, suffix: "/responses", writer: writer)
+
+        case "/cloud/v1/models":
+            guard request.method == "GET" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /cloud/v1/models",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleCloudModels(request: request, writer: writer)
+
+        case "/cloud/v1/chat/completions":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /cloud/v1/chat/completions",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleCloudChatCompletions(request: request, writer: writer)
+
+        case "/cloud/v1/responses":
+            guard request.method == "POST" else {
+                await writer.sendError(
+                    status: 405,
+                    envelope: OpenAIErrorEnvelope(
+                        message: "Method \(request.method) not allowed on /cloud/v1/responses",
+                        type: "invalid_request_error",
+                        code: "method_not_allowed"
+                    )
+                )
+                return
+            }
+            await recordRequestServed()
+            await handleCloudOpenAIPassThrough(request: request, suffix: "/responses", writer: writer)
 
         default:
             await writer.sendError(
@@ -1911,6 +2074,663 @@ public actor UnkernelLLMServer {
             await recordError(err.openAIErrorEnvelope.error.message)
             await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
             emitLANRequestTelemetry(
+                startedAt: startedAt,
+                stream: isStreamingResponse,
+                ok: false,
+                status: err.httpStatus,
+                ttftMs: isStreamingResponse ? ttftMs : nil,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: error
+            )
+        }
+    }
+
+    // MARK: - Cloud Proxy Routes (`/cloud/v1/*`)
+
+    private nonisolated static func applyCloudHeaders(
+        to request: inout URLRequest,
+        config: UnkernelCloudConfiguration,
+        accept: String? = nil
+    ) {
+        if let accept, !accept.isEmpty {
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+        }
+        if config.provider.usesAnthropicMessagesProtocol {
+            request.setValue(AnthropicMessagesAdapter.apiVersion, forHTTPHeaderField: "anthropic-version")
+            if let key = config.apiKey, !key.isEmpty {
+                request.setValue(key, forHTTPHeaderField: "x-api-key")
+            }
+        } else {
+            if let key = config.apiKey, !key.isEmpty {
+                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
+            if config.provider == .openrouter {
+                request.setValue("https://capybaraharmony.com", forHTTPHeaderField: "HTTP-Referer")
+                request.setValue("Cobalt", forHTTPHeaderField: "X-Title")
+            }
+        }
+    }
+
+    internal nonisolated static func parseCloudModelsList(
+        data: Data,
+        provider: UnkernelCloudProvider
+    ) -> [UnkernelCloudModelDescriptor] {
+        guard let decoded = try? JSONDecoder().decode(OpenAIJSONValue.self, from: data),
+              let items = decoded.objectValue?["data"]?.arrayValue
+        else {
+            return []
+        }
+
+        var seen: Set<String> = []
+        var parsed: [UnkernelCloudModelDescriptor] = []
+        for item in items {
+            guard let obj = item.objectValue,
+                  let rawID = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty,
+                  seen.insert(rawID).inserted
+            else {
+                continue
+            }
+
+            let fallback = provider.metadata(for: rawID)
+            let displayName = obj["display_name"]?.stringValue
+                ?? obj["name"]?.stringValue
+                ?? fallback.displayName
+            let contextWindow = obj["context_length"]?.intValue
+                ?? obj["context_window"]?.intValue
+                ?? obj["top_provider"]?.objectValue?["context_length"]?.intValue
+                ?? fallback.contextWindow
+
+            let supportsTools: Bool
+            if let supportedParams = obj["supported_parameters"]?.arrayValue {
+                let paramNames = Set(supportedParams.compactMap { $0.stringValue?.lowercased() })
+                supportsTools = paramNames.contains("tools") || paramNames.contains("tool_choice")
+            } else {
+                supportsTools = obj["supports_tool_use"]?.boolValue ?? fallback.supportsToolUse
+            }
+
+            let supportsVision: Bool
+            if let arch = obj["architecture"]?.objectValue {
+                if let inputs = arch["input_modalities"]?.arrayValue {
+                    supportsVision = inputs.contains { $0.stringValue?.lowercased() == "image" }
+                } else if let modality = arch["modality"]?.stringValue?.lowercased() {
+                    supportsVision = modality.contains("image")
+                } else {
+                    supportsVision = fallback.supportsVision
+                }
+            } else {
+                supportsVision = obj["supports_vision"]?.boolValue ?? fallback.supportsVision
+            }
+
+            parsed.append(
+                UnkernelCloudModelDescriptor(
+                    id: rawID,
+                    displayName: displayName,
+                    contextWindow: contextWindow,
+                    supportsToolUse: supportsTools,
+                    supportsVision: supportsVision
+                )
+            )
+        }
+
+        // Keep curated models first (in curated order), followed by remaining models alphabetically.
+        let curatedOrder = Dictionary(uniqueKeysWithValues: provider.curatedModels.enumerated().map { ($1.id.lowercased(), $0) })
+        return parsed.sorted { lhs, rhs in
+            let lRank = curatedOrder[lhs.id.lowercased()]
+            let rRank = curatedOrder[rhs.id.lowercased()]
+            switch (lRank, rRank) {
+            case let (l?, r?): return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return lhs.id.localizedCaseInsensitiveCompare(rhs.id) == .orderedAscending
+            }
+        }
+    }
+
+    private nonisolated static func extractCloudErrorEnvelope(
+        provider: UnkernelCloudProvider,
+        status: Int,
+        data: Data
+    ) -> OpenAIErrorEnvelope {
+        if provider.usesAnthropicMessagesProtocol {
+            return AnthropicMessagesAdapter.translateErrorEnvelope(status: status, data: data)
+        }
+        if let openAI = try? JSONDecoder().decode(OpenAIErrorEnvelope.self, from: data) {
+            return openAI
+        }
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let message = raw.isEmpty ? "\(provider.displayName) returned HTTP \(status)." : String(raw.prefix(400))
+        return OpenAIErrorEnvelope(message: message, type: "upstream_error", code: "http_\(status)")
+    }
+
+    private nonisolated func emitCloudRequestTelemetry(
+        provider: UnkernelCloudProvider,
+        model: String,
+        startedAt: ContinuousClock.Instant,
+        stream: Bool,
+        ok: Bool,
+        status: Int,
+        ttftMs: Int? = nil,
+        messagesCount: Int,
+        toolsCount: Int,
+        error: (any Error)? = nil
+    ) {
+        var values: [String: TelemetryValue] = [
+            "backend": .string("cloud_proxy"),
+            "cloud_provider": .string(provider.rawValue),
+            "model": .string(model),
+            "stream": .bool(stream),
+            "ok": .bool(ok),
+            "status": .int(status),
+            "ms": .int(UnkernelTelemetry.elapsedMs(since: startedAt)),
+            "tools_count": .int(toolsCount),
+            "messages_count": .int(messagesCount),
+        ]
+        if let ttftMs {
+            values["ttft_ms"] = .int(ttftMs)
+        }
+        if let error {
+            values["error_code"] = .string(UnkernelTelemetry.errorCode(error))
+        }
+        UnkernelTelemetry.capture("unkernel_llm_request", values)
+    }
+
+    private nonisolated func handleCloudModels(
+        request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let context = await snapshotRouteContext()
+        guard context.cloudStatus.configured,
+              let config = context.cloudConfig,
+              let baseURL = UnkernelCloudConfiguration.validatedCloudURL(config.baseURL)
+        else {
+            let err = UnkernelLLMError.cloudUnconfigured(context.cloudStatus.reason ?? "Cloud provider is not configured.")
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        if config.provider.usesAnthropicMessagesProtocol {
+            guard let modelsURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: "/models", rawQuery: request.rawQuery) else {
+                let err = UnkernelLLMError.invalidRequest("Could not construct upstream Anthropic models URL.")
+                await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                return
+            }
+            var upstreamRequest = URLRequest(url: modelsURL)
+            upstreamRequest.httpMethod = "GET"
+            upstreamRequest.timeoutInterval = 20
+            Self.applyCloudHeaders(to: &upstreamRequest, config: config, accept: "application/json")
+            do {
+                let (data, response) = try await context.urlSession.data(for: upstreamRequest)
+                guard let http = response as? HTTPURLResponse else {
+                    let err = UnkernelLLMError.upstreamError(status: 502, message: "Anthropic returned a non-HTTP response.")
+                    await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                    return
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    let envelope = AnthropicMessagesAdapter.translateErrorEnvelope(status: http.statusCode, data: data)
+                    await writer.sendError(status: http.statusCode, envelope: envelope)
+                    return
+                }
+                let translated = AnthropicMessagesAdapter.translateModelsResponse(data)
+                await writer.sendEncodableJSON(status: 200, value: translated)
+            } catch {
+                let err = UnkernelLLMError.upstreamError(
+                    status: 502,
+                    message: "Failed to reach Anthropic (\(baseURL.host ?? "api.anthropic.com")): \(error.localizedDescription)"
+                )
+                await recordError(err.openAIErrorEnvelope.error.message)
+                await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            }
+            return
+        }
+
+        await handleCloudOpenAIPassThrough(request: request, suffix: "/models", writer: writer)
+    }
+
+    private nonisolated func handleCloudChatCompletions(
+        request: LLMHTTPRequest,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let context = await snapshotRouteContext()
+        guard context.cloudStatus.configured,
+              let config = context.cloudConfig
+        else {
+            let err = UnkernelLLMError.cloudUnconfigured(context.cloudStatus.reason ?? "Cloud provider is not configured.")
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        if config.provider.usesAnthropicMessagesProtocol {
+            await handleCloudAnthropicChatCompletions(request: request, config: config, context: context, writer: writer)
+        } else {
+            await handleCloudOpenAIPassThrough(request: request, suffix: "/chat/completions", writer: writer)
+        }
+    }
+
+    private nonisolated func handleCloudAnthropicChatCompletions(
+        request: LLMHTTPRequest,
+        config: UnkernelCloudConfiguration,
+        context: RouteContext,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        guard let baseURL = UnkernelCloudConfiguration.validatedCloudURL(config.baseURL),
+              let messagesURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: "/messages", rawQuery: nil)
+        else {
+            let err = UnkernelLLMError.invalidRequest("Could not construct upstream Anthropic messages URL.")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let completionRequest: OpenAIChatCompletionRequest
+        do {
+            completionRequest = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
+        } catch {
+            let err = UnkernelLLMError.invalidRequest("Invalid JSON request body: \(error.localizedDescription)")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        let modelName = completionRequest.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? config.modelID
+            : completionRequest.model
+        let isStream = completionRequest.stream == true
+        let messagesCount = completionRequest.messages.count
+        let toolsCount = completionRequest.tools?.count ?? 0
+
+        let anthropicBody: Data
+        do {
+            anthropicBody = try AnthropicMessagesAdapter.translateRequest(completionRequest, fallbackModel: config.modelID)
+        } catch {
+            let llmErr = Self.asLLMError(error)
+            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
+            emitCloudRequestTelemetry(
+                provider: config.provider,
+                model: modelName,
+                startedAt: startedAt,
+                stream: isStream,
+                ok: false,
+                status: llmErr.httpStatus,
+                messagesCount: messagesCount,
+                toolsCount: toolsCount,
+                error: llmErr
+            )
+            return
+        }
+
+        var upstreamRequest = URLRequest(url: messagesURL)
+        upstreamRequest.httpMethod = "POST"
+        upstreamRequest.timeoutInterval = 300
+        upstreamRequest.httpBody = anthropicBody
+        upstreamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        Self.applyCloudHeaders(
+            to: &upstreamRequest,
+            config: config,
+            accept: isStream ? "text/event-stream" : "application/json"
+        )
+
+        let stallTimer = Self.startStallWarningTimer(
+            backend: "cloud_anthropic",
+            messagesCount: messagesCount,
+            toolsCount: toolsCount
+        )
+        defer { stallTimer.cancel() }
+
+        var ttftMs: Int?
+        do {
+            if isStream {
+                let (bytes, response) = try await context.urlSession.bytes(for: upstreamRequest)
+                stallTimer.cancel()
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    let err = UnkernelLLMError.upstreamError(status: 502, message: "Anthropic returned a non-HTTP response.")
+                    await recordError(err.openAIErrorEnvelope.error.message)
+                    await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                    emitCloudRequestTelemetry(
+                        provider: config.provider,
+                        model: modelName,
+                        startedAt: startedAt,
+                        stream: true,
+                        ok: false,
+                        status: err.httpStatus,
+                        messagesCount: messagesCount,
+                        toolsCount: toolsCount,
+                        error: err
+                    )
+                    return
+                }
+
+                guard (200..<300).contains(httpResponse.statusCode) else {
+                    var errData = Data()
+                    for try await byte in bytes {
+                        errData.append(byte)
+                        if errData.count >= 65_536 { break }
+                    }
+                    let envelope = AnthropicMessagesAdapter.translateErrorEnvelope(status: httpResponse.statusCode, data: errData)
+                    await recordError(envelope.error.message)
+                    await writer.sendError(status: httpResponse.statusCode, envelope: envelope)
+                    emitCloudRequestTelemetry(
+                        provider: config.provider,
+                        model: modelName,
+                        startedAt: startedAt,
+                        stream: true,
+                        ok: false,
+                        status: httpResponse.statusCode,
+                        messagesCount: messagesCount,
+                        toolsCount: toolsCount,
+                        error: UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: envelope.error.message)
+                    )
+                    return
+                }
+
+                try await writer.sendChunkedHead(
+                    status: 200,
+                    contentType: "text/event-stream; charset=utf-8",
+                    extraHeaders: [
+                        ("Cache-Control", "no-cache"),
+                        ("X-Accel-Buffering", "no"),
+                    ]
+                )
+
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.withoutEscapingSlashes]
+                var translator = AnthropicSSETranslator(fallbackModel: modelName)
+                var lineBuffer = Data()
+                var sentDone = false
+
+                func emitOutputs(_ outputs: [AnthropicSSETranslator.Output]) async throws {
+                    for output in outputs {
+                        switch output {
+                        case let .chunk(chunk):
+                            if ttftMs == nil {
+                                ttftMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+                            }
+                            let encoded = try encoder.encode(chunk)
+                            var sse = Data("data: ".utf8)
+                            sse.append(encoded)
+                            sse.append(Data("\n\n".utf8))
+                            try await writer.sendChunk(sse)
+                        case let .error(envelope):
+                            if let encoded = try? encoder.encode(envelope) {
+                                var sse = Data("data: ".utf8)
+                                sse.append(encoded)
+                                sse.append(Data("\n\ndata: [DONE]\n\n".utf8))
+                                try await writer.sendChunk(sse)
+                            }
+                            sentDone = true
+                        case .done:
+                            if !sentDone {
+                                try await writer.sendChunk(Data("data: [DONE]\n\n".utf8))
+                                sentDone = true
+                            }
+                        }
+                    }
+                }
+
+                func processLine(_ rawLineData: Data) async throws {
+                    guard var line = String(data: rawLineData, encoding: .utf8) else { return }
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    guard line.hasPrefix("data:") else { return }
+                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    guard !payload.isEmpty else { return }
+                    let outputs = translator.consumeEventData(payload)
+                    try await emitOutputs(outputs)
+                }
+
+                for try await byte in bytes {
+                    if byte == 0x0A {
+                        try await processLine(lineBuffer)
+                        lineBuffer.removeAll(keepingCapacity: true)
+                        if sentDone { break }
+                    } else {
+                        lineBuffer.append(byte)
+                    }
+                }
+                if !sentDone, !lineBuffer.isEmpty {
+                    try await processLine(lineBuffer)
+                }
+                if !sentDone {
+                    try await emitOutputs(translator.finishIfNeeded())
+                }
+                try await writer.finishChunkedResponse()
+
+                emitCloudRequestTelemetry(
+                    provider: config.provider,
+                    model: modelName,
+                    startedAt: startedAt,
+                    stream: true,
+                    ok: true,
+                    status: 200,
+                    ttftMs: ttftMs,
+                    messagesCount: messagesCount,
+                    toolsCount: toolsCount
+                )
+            } else {
+                let (data, response) = try await context.urlSession.data(for: upstreamRequest)
+                stallTimer.cancel()
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    let err = UnkernelLLMError.upstreamError(status: 502, message: "Anthropic returned a non-HTTP response.")
+                    await recordError(err.openAIErrorEnvelope.error.message)
+                    await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                    return
+                }
+                guard (200..<300).contains(httpResponse.statusCode) else {
+                    let envelope = AnthropicMessagesAdapter.translateErrorEnvelope(status: httpResponse.statusCode, data: data)
+                    await recordError(envelope.error.message)
+                    await writer.sendError(status: httpResponse.statusCode, envelope: envelope)
+                    emitCloudRequestTelemetry(
+                        provider: config.provider,
+                        model: modelName,
+                        startedAt: startedAt,
+                        stream: false,
+                        ok: false,
+                        status: httpResponse.statusCode,
+                        messagesCount: messagesCount,
+                        toolsCount: toolsCount,
+                        error: UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: envelope.error.message)
+                    )
+                    return
+                }
+                let translated = try AnthropicMessagesAdapter.translateResponse(data, fallbackModel: modelName)
+                await writer.sendEncodableJSON(status: 200, value: translated)
+                emitCloudRequestTelemetry(
+                    provider: config.provider,
+                    model: modelName,
+                    startedAt: startedAt,
+                    stream: false,
+                    ok: true,
+                    status: 200,
+                    messagesCount: messagesCount,
+                    toolsCount: toolsCount
+                )
+            }
+        } catch {
+            stallTimer.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitCloudRequestTelemetry(
+                    provider: config.provider,
+                    model: modelName,
+                    startedAt: startedAt,
+                    stream: isStream,
+                    ok: false,
+                    status: 499,
+                    ttftMs: ttftMs,
+                    messagesCount: messagesCount,
+                    toolsCount: toolsCount,
+                    error: CancellationError()
+                )
+                return
+            }
+            let err = UnkernelLLMError.upstreamError(
+                status: 502,
+                message: "Failed to reach \(config.provider.displayName): \(error.localizedDescription)"
+            )
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitCloudRequestTelemetry(
+                provider: config.provider,
+                model: modelName,
+                startedAt: startedAt,
+                stream: isStream,
+                ok: false,
+                status: err.httpStatus,
+                ttftMs: ttftMs,
+                messagesCount: messagesCount,
+                toolsCount: toolsCount,
+                error: error
+            )
+        }
+    }
+
+    private nonisolated func handleCloudOpenAIPassThrough(
+        request: LLMHTTPRequest,
+        suffix: String,
+        writer: LLMHTTPResponseWriter
+    ) async {
+        let startedAt = ContinuousClock.now
+        let reqStats = Self.parseLANRequestStats(body: request.body)
+        let context = await snapshotRouteContext()
+        guard context.cloudStatus.configured,
+              let config = context.cloudConfig,
+              let baseURL = UnkernelCloudConfiguration.validatedCloudURL(config.baseURL)
+        else {
+            let err = UnkernelLLMError.cloudUnconfigured(context.cloudStatus.reason ?? "Cloud provider is not configured.")
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        guard let upstreamURL = Self.buildUpstreamURL(baseURL: baseURL, suffix: suffix, rawQuery: request.rawQuery) else {
+            let err = UnkernelLLMError.invalidRequest("Could not construct upstream cloud model URL.")
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        var upstreamRequest = URLRequest(url: upstreamURL)
+        upstreamRequest.httpMethod = request.method
+        upstreamRequest.timeoutInterval = 300
+        if !request.body.isEmpty {
+            upstreamRequest.httpBody = request.body
+        }
+        if let contentType = request.headers["content-type"] {
+            upstreamRequest.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        } else if request.method == "POST" {
+            upstreamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let openAIBeta = request.headers["openai-beta"] {
+            upstreamRequest.setValue(openAIBeta, forHTTPHeaderField: "OpenAI-Beta")
+        }
+        // Always inject host Keychain credentials — never trust or forward guest Authorization headers.
+        Self.applyCloudHeaders(to: &upstreamRequest, config: config, accept: request.headers["accept"])
+
+        var isStreamingResponse = reqStats.stream
+        var ttftMs: Int?
+        let stallTimer: Task<Void, Never>? = (suffix == "/chat/completions" || suffix == "/responses")
+            ? Self.startStallWarningTimer(
+                backend: "cloud_\(config.provider.rawValue)",
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount
+            )
+            : nil
+        defer { stallTimer?.cancel() }
+
+        do {
+            let (bytes, response) = try await context.urlSession.bytes(for: upstreamRequest)
+            stallTimer?.cancel()
+            guard let httpResponse = response as? HTTPURLResponse else {
+                let err = UnkernelLLMError.upstreamError(status: 502, message: "Upstream cloud server returned a non-HTTP response.")
+                await recordError(err.openAIErrorEnvelope.error.message)
+                await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+                emitCloudRequestTelemetry(
+                    provider: config.provider,
+                    model: config.modelID,
+                    startedAt: startedAt,
+                    stream: isStreamingResponse,
+                    ok: false,
+                    status: err.httpStatus,
+                    messagesCount: reqStats.messagesCount,
+                    toolsCount: reqStats.toolsCount,
+                    error: err
+                )
+                return
+            }
+
+            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/json; charset=utf-8"
+            var extraHeaders: [(String, String)] = [
+                ("Cache-Control", "no-cache"),
+            ]
+            if contentType.lowercased().contains("text/event-stream") {
+                isStreamingResponse = true
+                extraHeaders.append(("X-Accel-Buffering", "no"))
+            }
+
+            try await writer.sendChunkedHead(
+                status: httpResponse.statusCode,
+                contentType: contentType,
+                extraHeaders: extraHeaders
+            )
+
+            var chunkBuffer = Data()
+            chunkBuffer.reserveCapacity(4096)
+
+            for try await byte in bytes {
+                if isStreamingResponse && ttftMs == nil {
+                    ttftMs = UnkernelTelemetry.elapsedMs(since: startedAt)
+                }
+                chunkBuffer.append(byte)
+                if byte == 0x0A || chunkBuffer.count >= 4096 {
+                    try await writer.sendChunk(chunkBuffer)
+                    chunkBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+
+            if !chunkBuffer.isEmpty {
+                try await writer.sendChunk(chunkBuffer)
+            }
+            try await writer.finishChunkedResponse()
+
+            let ok = (200..<300).contains(httpResponse.statusCode)
+            emitCloudRequestTelemetry(
+                provider: config.provider,
+                model: config.modelID,
+                startedAt: startedAt,
+                stream: isStreamingResponse,
+                ok: ok,
+                status: httpResponse.statusCode,
+                ttftMs: isStreamingResponse ? ttftMs : nil,
+                messagesCount: reqStats.messagesCount,
+                toolsCount: reqStats.toolsCount,
+                error: ok ? nil : UnkernelLLMError.upstreamError(status: httpResponse.statusCode, message: "")
+            )
+        } catch {
+            stallTimer?.cancel()
+            if Self.isClientDisconnectError(error) {
+                emitCloudRequestTelemetry(
+                    provider: config.provider,
+                    model: config.modelID,
+                    startedAt: startedAt,
+                    stream: isStreamingResponse,
+                    ok: false,
+                    status: 499,
+                    ttftMs: isStreamingResponse ? ttftMs : nil,
+                    messagesCount: reqStats.messagesCount,
+                    toolsCount: reqStats.toolsCount,
+                    error: CancellationError()
+                )
+                return
+            }
+            let err = UnkernelLLMError.upstreamError(
+                status: 502,
+                message: "Failed to reach \(config.provider.displayName) (\(baseURL.host ?? baseURL.absoluteString)): \(error.localizedDescription)"
+            )
+            await recordError(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            emitCloudRequestTelemetry(
+                provider: config.provider,
+                model: config.modelID,
                 startedAt: startedAt,
                 stream: isStreamingResponse,
                 ok: false,

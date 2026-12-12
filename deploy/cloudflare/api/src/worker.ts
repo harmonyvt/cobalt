@@ -56,10 +56,14 @@ export interface WorkerEnv {
     // Rich link pages (section 22): https://<share host>/ (a plain var). The Worker answers that host
     // itself, before the gate. Absent or empty: no pages, `share_base_url: null`.
     SHARE_BASE_URL?: string;
-    // Roast captions (section 25): the Anthropic key and optional AI Gateway URL (secrets), the model.
+    // Unified Cloudflare AI Gateway URL (root or `/anthropic`); preferred over legacy `ROAST_BASE_URL`.
+    AI_GATEWAY_BASE_URL?: string;
+    // Roast captions (section 25): the Anthropic key and legacy optional AI Gateway URL (secrets), the model.
     ANTHROPIC_API_KEY?: string;
     ROAST_BASE_URL?: string;
     ROAST_MODEL?: string;
+    // Swarm runner model override (defaults to Haiku 5.5 independently of CHAT_MODEL).
+    SWARM_MODEL?: string;
     // AI video titles (section 53): the OpenRouter key (a secret), the model, and "0" to turn them off.
     OPENROUTER_API_KEY?: string;
     // PostHog (section 58, src/posthog.ts): empty or missing turns every event off

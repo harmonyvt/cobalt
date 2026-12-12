@@ -42,8 +42,12 @@ struct ChatComposer: View {
         // level with the button instead of at the bottom of a taller row with a gap above it
         .padding(.horizontal, 4)
         .padding(.vertical, 4)
-        // one floating glass pill, like the tab bar it replaces in a thread
+        // one floating glass pill, like the tab bar it replaces in a thread, accented in Cloud Cobalt Blue
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(ChatIdentityPalette.cloudRuntime.opacity(0.32), lineWidth: 0.9)
+        )
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)
@@ -84,7 +88,7 @@ struct ChatComposer: View {
         Button { attaching = true } label: {
             Label(Copy.ChatActivity.attach, systemImage: Symbol.chatAttach)
         }
-        .buttonStyle(.cobaltIcon(.small))
+        .buttonStyle(.cobaltIcon(.small, tint: ChatIdentityPalette.cloudRuntime))
         .disabled(draft.postIDs.count >= ChatRule.attachmentLimit)
         .sheet(isPresented: $attaching) {
             ChatAttachSheet(model: model, already: draft.postIDs) { ids in
@@ -94,11 +98,11 @@ struct ChatComposer: View {
     }
 
     private var sendButton: some View {
-        // the composer's one filled icon: an arrow in a solid circle; while a reply comes it pulses and stays off
+        // the composer's one filled icon: an arrow in a solid Cobalt Blue circle; while a reply comes it pulses and stays off
         Button(action: submit) {
             Label(Copy.Chat.send, systemImage: Symbol.chatSendArrow)
         }
-        .buttonStyle(.cobaltIcon(.small, prominent: true, state: busy ? .working : .idle))
+        .buttonStyle(.cobaltIcon(.small, tint: ChatIdentityPalette.cloudRuntime, prominent: true, state: busy ? .working : .idle))
         .disabled(!canSend)
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityLabel(busy ? Copy.Chat.sending : Copy.Chat.send)

@@ -880,8 +880,8 @@ public final class AppModel {
         identifier.hasPrefix(BackgroundSessionID.prefix)
     }
 
-    /// Syncs `UnkernelLLMServer` and `/mnt/io/.fx/settings.json` with the current preset, LAN config,
-    /// and selected downloaded MLX model (resolving its installed directory off-main).
+    /// Syncs `UnkernelLLMServer` and `/mnt/io/.fx/settings.json` with the current preset, Cloud Keychain config,
+    /// LAN config, and selected downloaded MLX model (resolving its installed directory off-main).
     public func syncUnkernelLLMSettings() async {
         let trimmedLANURL = settings.unkernelLANLLMURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let lanURL = trimmedLANURL.isEmpty ? nil : URL(string: trimmedLANURL)
@@ -895,6 +895,7 @@ public final class AppModel {
             mlxDescriptor = nil
             mlxDirectory = nil
         }
+        let cloudConfig = settings.unkernelCloudConfiguration()
         await unkernel.applyLLMSettings(
             preset: settings.unkernelLLMPreset,
             lanBaseURL: lanURL,
@@ -902,7 +903,8 @@ public final class AppModel {
             lanAPIKey: nil,
             mlxDescriptor: mlxDescriptor,
             mlxDirectory: mlxDirectory,
-            mlxOptions: settings.localModelInferenceOptions
+            mlxOptions: settings.localModelInferenceOptions,
+            cloudConfig: cloudConfig
         )
     }
 

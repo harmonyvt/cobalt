@@ -18,6 +18,15 @@ struct UnkernelSettingsSection: View {
     @State private var smokeReport: UnkernelSmokeReport?
     @State private var actionError: String?
 
+    @State private var cloudAPIKeyDraft = ""
+    @State private var cloudKeyError: String?
+    @State private var cloudKeyNote: String?
+    @State private var fetchedCloudModels: [UnkernelCloudProvider: [UnkernelCloudModelDescriptor]] = [:]
+    @State private var fetchingCloudModels = false
+    @State private var cloudModelsError: String?
+    @State private var testingCloudConnection = false
+    @State private var cloudTestResult: UnkernelCloudTestResult?
+
     private static let idleChoices: [(label: String, seconds: Int)] = [
         ("30s", 30),
         ("60s", 60),
@@ -42,6 +51,22 @@ struct UnkernelSettingsSection: View {
 
     private var lanConfigKey: String {
         "\(model.settings.unkernelLANLLMURL)|\(model.settings.unkernelLANLLMModel)"
+    }
+
+    private var cloudConfigKey: String {
+        "\(model.settings.unkernelCloudProvider.rawValue)|\(model.settings.unkernelCloudCustomURL)|\(model.settings.unkernelCloudModel)|\(model.settings.unkernelCloudKeyRevision)"
+    }
+
+    private var activeCloudProvider: UnkernelCloudProvider {
+        model.settings.unkernelCloudProvider
+    }
+
+    private var availableCloudModels: [UnkernelCloudModelDescriptor] {
+        let fetched = fetchedCloudModels[activeCloudProvider] ?? []
+        if !fetched.isEmpty {
+            return fetched
+        }
+        return activeCloudProvider.curatedModels
     }
 
     var body: some View {
@@ -78,6 +103,19 @@ struct UnkernelSettingsSection: View {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             await syncLLMSettings()
+        }
+        .task(id: cloudConfigKey) {
+            guard snap.isSupported, model.settings.unkernelLLMPreset == .cloud else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            await syncLLMSettings()
+        }
+        .onChange(of: model.settings.unkernelCloudProvider) { _, _ in
+            cloudAPIKeyDraft = ""
+            cloudKeyError = nil
+            cloudKeyNote = nil
+            cloudModelsError = nil
+            cloudTestResult = nil
         }
         .confirmationDialog(
             "restart on-device linux?",
@@ -444,7 +482,7 @@ struct UnkernelSettingsSection: View {
                 .font(CobaltType.captionSmall)
                 .foregroundStyle(.secondary)
         case .cloud:
-            EmptyView()
+            cloudProviderControls
         }
 
         Button {
@@ -533,6 +571,316 @@ struct UnkernelSettingsSection: View {
             return "afm 3 core advanced · \(ctxK)k ctx · 0 mb jetsam"
         }
         return "afm 3 core · \(ctxK)k ctx · 0 mb jetsam"
+    }
+
+    // MARK: - Cloud Provider Controls
+
+    @ViewBuilder
+    private var cloudProviderControls: some View {
+        let provider = activeCloudProvider
+        let hasKey = model.settings.hasUnkernelCloudAPIKey(for: provider)
+
+        cloudStatusBadge
+
+        Picker(selection: Binding(
+            get: { model.settings.unkernelCloudProvider },
+            set: { next in
+                guard model.settings.unkernelCloudProvider != next else { return }
+                model.settings.unkernelCloudProvider = next
+                Analytics.event("unkernel_settings_changed", values: [
+                    "setting": .string("fx_cloud_provider"),
+                    "value_str": .string(next.rawValue),
+                ])
+            }
+        )) {
+            ForEach(UnkernelCloudProvider.allCases) { item in
+                Text(item.displayName.lowercased()).tag(item)
+            }
+        } label: {
+            Label("cloud provider", systemImage: "cloud")
+        }
+        .accessibilityIdentifier("settings.unkernel.cloudProvider")
+
+        if provider == .custom {
+            LabeledContent {
+                TextField(
+                    "base url",
+                    text: Binding(
+                        get: { model.settings.unkernelCloudCustomURL },
+                        set: { model.settings.unkernelCloudCustomURL = $0 }
+                    ),
+                    prompt: Text("https://api.example.com/v1")
+                )
+                .font(Font.cobalt(12))
+                .multilineTextAlignment(.trailing)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+                .onSubmit { Task { await syncLLMSettings() } }
+            } label: {
+                Label("base url", systemImage: "link")
+            }
+            .accessibilityIdentifier("settings.unkernel.cloudCustomURL")
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("api key", systemImage: hasKey ? "lock.fill" : "key")
+                Spacer(minLength: 6)
+                Text(hasKey ? "saved in keychain" : (provider.requiresAPIKey ? "required" : "optional"))
+                    .font(CobaltType.badge)
+                    .foregroundStyle(hasKey ? CobaltColor.success : .secondary)
+            }
+
+            HStack(spacing: 8) {
+                SecureField(
+                    hasKey ? "paste new key to replace" : provider.apiKeyPlaceholder,
+                    text: $cloudAPIKeyDraft
+                )
+                .font(Font.cobalt(12))
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .onSubmit {
+                    saveCloudAPIKey()
+                }
+                .accessibilityIdentifier("settings.unkernel.cloudAPIKey")
+
+                if !cloudAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("save") {
+                        saveCloudAPIKey()
+                    }
+                    .font(CobaltType.captionSmall)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(CobaltColor.linkBlue)
+                    .accessibilityIdentifier("settings.unkernel.cloudAPIKeySave")
+                }
+
+                if hasKey {
+                    Button("clear", role: .destructive) {
+                        clearCloudAPIKey()
+                    }
+                    .font(CobaltType.captionSmall)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("settings.unkernel.cloudAPIKeyClear")
+                }
+            }
+
+            if let cloudKeyNote {
+                Text(cloudKeyNote)
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.success)
+            }
+            if let cloudKeyError {
+                SettingsRows.problem(cloudKeyError)
+            }
+        }
+        .padding(.vertical, 2)
+
+        if !availableCloudModels.isEmpty {
+            let currentModel = model.settings.unkernelCloudModel
+            Picker(selection: Binding(
+                get: { currentModel },
+                set: { next in
+                    guard !next.isEmpty else { return }
+                    model.settings.unkernelCloudModel = next
+                }
+            )) {
+                if !currentModel.isEmpty,
+                   !availableCloudModels.contains(where: { $0.id == currentModel })
+                {
+                    Text("\(currentModel) (custom)").tag(currentModel)
+                }
+                ForEach(availableCloudModels) { desc in
+                    Text(desc.displayName == desc.id ? desc.id : "\(desc.displayName) · \(desc.id)")
+                        .tag(desc.id)
+                }
+            } label: {
+                Label("preset model", systemImage: "cpu")
+            }
+            .accessibilityIdentifier("settings.unkernel.cloudModelPicker")
+        }
+
+        LabeledContent {
+            TextField(
+                "model id",
+                text: Binding(
+                    get: { model.settings.unkernelCloudModel },
+                    set: { model.settings.unkernelCloudModel = $0 }
+                ),
+                prompt: Text(provider.defaultModelID.isEmpty ? "e.g. gpt-5" : provider.defaultModelID)
+            )
+            .font(Font.cobalt(12))
+            .multilineTextAlignment(.trailing)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            .onSubmit { Task { await syncLLMSettings() } }
+        } label: {
+            Label("model id", systemImage: "cube")
+        }
+        .accessibilityIdentifier("settings.unkernel.cloudModelID")
+
+        HStack(spacing: 12) {
+            Button {
+                Task { await refreshCloudModels() }
+            } label: {
+                if fetchingCloudModels {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("fetching models…")
+                    }
+                } else {
+                    Label("refresh /models", systemImage: "arrow.clockwise")
+                }
+            }
+            .font(CobaltType.captionSmall)
+            .buttonStyle(.borderless)
+            .disabled(fetchingCloudModels || testingCloudConnection)
+            .accessibilityIdentifier("settings.unkernel.cloudRefreshModels")
+
+            Spacer(minLength: 6)
+
+            Button {
+                Task { await runCloudConnectionTest() }
+            } label: {
+                if testingCloudConnection {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("testing…")
+                    }
+                } else {
+                    Label("test connection", systemImage: "bolt.horizontal")
+                }
+            }
+            .font(CobaltType.captionSmall)
+            .buttonStyle(.borderless)
+            .foregroundStyle(CobaltColor.linkBlue)
+            .disabled(testingCloudConnection || fetchingCloudModels)
+            .accessibilityIdentifier("settings.unkernel.cloudTestConnection")
+        }
+
+        if let cloudModelsError {
+            SettingsRows.problem(cloudModelsError)
+        }
+
+        if let result = cloudTestResult {
+            HStack(spacing: 6) {
+                Image(systemName: result.ok ? Symbol.done : Symbol.error)
+                    .foregroundStyle(result.ok ? CobaltColor.success : CobaltColor.errorText)
+                Text(result.message.lowercased())
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(result.ok ? CobaltColor.success : CobaltColor.errorText)
+                    .monospacedDigit()
+            }
+            .accessibilityIdentifier("settings.unkernel.cloudTestResult")
+        }
+
+        Text("keys stay in apple keychain on this device — proxied safely via cobalt-llm.internal/cloud/v1")
+            .font(CobaltType.captionSmall)
+            .foregroundStyle(.secondary)
+    }
+
+    private var cloudStatusBadge: some View {
+        let cloud = store.llmStatus.cloudStatus
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(cloud.configured ? CobaltColor.success : CobaltColor.collection)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(cloudStatusBadgeText(cloud))
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(cloud.configured ? CobaltColor.text : CobaltColor.collection)
+                    .monospacedDigit()
+            }
+            if !cloud.configured, let reason = cloud.reason, !reason.isEmpty {
+                Text(reason.lowercased())
+                    .font(CobaltType.badge)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("settings.unkernel.cloudModelBadge")
+    }
+
+    private func cloudStatusBadgeText(_ cloud: UnkernelCloudStatus) -> String {
+        if cloud.configured {
+            let ctx = TerminalLLMStatusFormatter.formatCloudContext(cloud.contextWindow)
+            let slug = TerminalLLMStatusFormatter.shortCloudModelName(cloud.modelID)
+            return "\(cloud.provider.shortName) · \(slug) · \(ctx) ctx · keychain"
+        }
+        return "\(cloud.provider.shortName) · setup needed"
+    }
+
+    private func saveCloudAPIKey() {
+        cloudKeyError = nil
+        cloudKeyNote = nil
+        cloudTestResult = nil
+        let trimmed = cloudAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try model.settings.setUnkernelCloudAPIKey(trimmed, for: activeCloudProvider)
+            cloudAPIKeyDraft = ""
+            cloudKeyNote = "saved \(activeCloudProvider.shortName) key in keychain"
+            Task { await syncLLMSettings() }
+        } catch {
+            cloudKeyError = "could not save key in keychain: \(error.localizedDescription.lowercased())"
+        }
+    }
+
+    private func clearCloudAPIKey() {
+        cloudKeyError = nil
+        cloudKeyNote = nil
+        cloudTestResult = nil
+        cloudAPIKeyDraft = ""
+        model.settings.clearUnkernelCloudAPIKey(for: activeCloudProvider)
+        Task { await syncLLMSettings() }
+    }
+
+    private func currentCloudConfigForAction() -> UnkernelCloudConfiguration {
+        let draftKey = cloudAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.settings.unkernelCloudConfiguration(
+            for: activeCloudProvider,
+            apiKeyOverride: draftKey.isEmpty ? nil : draftKey
+        )
+    }
+
+    private func refreshCloudModels() async {
+        fetchingCloudModels = true
+        cloudModelsError = nil
+        defer { fetchingCloudModels = false }
+        let provider = activeCloudProvider
+        let config = currentCloudConfigForAction()
+        do {
+            let models = try await store.fetchCloudModels(configuration: config)
+            fetchedCloudModels[provider] = models
+            if model.settings.unkernelCloudModel.isEmpty, let first = models.first {
+                model.settings.unkernelCloudModel = first.id
+            }
+            cloudTestResult = UnkernelCloudTestResult(
+                ok: true,
+                latencyMs: 0,
+                modelCount: models.count,
+                message: "loaded \(models.count) \(models.count == 1 ? "model" : "models") from \(provider.shortName)"
+            )
+        } catch {
+            cloudModelsError = error.localizedDescription.lowercased()
+        }
+    }
+
+    private func runCloudConnectionTest() async {
+        testingCloudConnection = true
+        cloudTestResult = nil
+        cloudModelsError = nil
+        defer { testingCloudConnection = false }
+        let config = currentCloudConfigForAction()
+        cloudTestResult = await store.testCloudConnection(configuration: config)
     }
 
     // MARK: - Quick Actions

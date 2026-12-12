@@ -225,6 +225,9 @@ public struct Capabilities: Sendable, Codable, Equatable {
     /// `posthog` (APP-API-CONTRACT 58): the PostHog project the app's SDK sends to (session replay on iPhone and iPad,
     /// events everywhere). Only answered to a valid key; nil when absent, and the SDK never starts.
     public var postHog: PostHogProject? = nil
+    /// `chat`: public Cloud Library Chat model & provider metadata advertised by `GET /capabilities` so the app can
+    /// render an unmistakable Cloud identity badge (`cloud · haiku 5.5`). Nil on older servers.
+    public var chatInfo: CloudChatInfo? = nil
 
     /// The link to hand out for a public file: its rich link page when the server has them, else the file's own URL.
     /// Anything that is not one of this server's public files is returned as is.
@@ -245,6 +248,48 @@ public struct Capabilities: Sendable, Codable, Equatable {
         kind: .unreachable, cobaltVersion: nil, studio: false, upload: false, library: false,
         saveProgress: false, renderProgress: false, finishesUnpolled: false,
         limits: .fork, mediaBaseURL: nil, key: .unknown, keyName: nil, livePush: false, notifyBridge: false, crop: false)
+}
+
+/// Cloud Library Chat provider/model metadata advertised by `GET /capabilities`.
+public struct CloudChatInfo: Sendable, Codable, Equatable {
+    public var provider: String
+    public var model: String
+    public var gateway: Bool
+
+    public init(provider: String, model: String, gateway: Bool) {
+        self.provider = provider
+        self.model = model
+        self.gateway = gateway
+    }
+
+    /// Concise lowercase model label for badges/pills (e.g. `"claude-haiku-5-5"` -> `"haiku 5.5"`).
+    public var shortModelLabel: String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "claude" }
+        let slug = TerminalLLMStatusFormatter.shortCloudModelName(trimmed)
+        if slug.hasPrefix("claude-") {
+            let rest = String(slug.dropFirst("claude-".count))
+            // Turn trailing "-5-5" / "-4-5" version dashes into spaces + dot ("haiku-5-5" -> "haiku 5.5")
+            let parts = rest.split(separator: "-")
+            if parts.count >= 3,
+               let minor = parts.last, minor.allSatisfy(\.isNumber),
+               let major = parts.dropLast().last, major.allSatisfy(\.isNumber) {
+                let family = parts.dropLast(2).joined(separator: " ")
+                return "\(family) \(major).\(minor)"
+            }
+            return rest.replacingOccurrences(of: "-", with: " ")
+        }
+        return slug
+    }
+
+    /// Human-readable provider route label (e.g. `"cloudflare ai gateway"` or `"anthropic"`).
+    public var providerLabel: String {
+        if gateway || provider == "cloudflare-ai-gateway" {
+            return "cloudflare ai gateway"
+        }
+        let cleaned = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cleaned.isEmpty ? "server" : cleaned.replacingOccurrences(of: "-", with: " ")
+    }
 }
 
 /// The PostHog project from `GET /capabilities` (APP-API-CONTRACT 58). The token is PostHog's write-only project token.
