@@ -119,6 +119,8 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     private(set) var isPaused = false
     private(set) var isMuted = false
     var layoutMode: TVStageLayoutMode = .spotlight
+    private(set) var preferredShowChat = true
+    private(set) var handoffRevision = 0
 
     let audioMixer = TwitchMultiAudioMixer()
 
@@ -166,7 +168,15 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
 
     // MARK: - Starting & Updating Streams
 
-    func start(channels rawChannels: [String], store: TwitchStore) {
+    func start(
+        channels rawChannels: [String],
+        store: TwitchStore,
+        focusedChannel: String? = nil,
+        layoutMode desiredLayout: TVStageLayoutMode? = nil,
+        chatFilter: TVHandoffChatFilter? = nil,
+        audioMixAll: Bool? = nil,
+        showChat: Bool? = nil
+    ) {
         twitchStore = store
         activeAuthToken = store.session?.accessToken
 
@@ -182,6 +192,13 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         guard !normalized.isEmpty else {
             stopAll()
             return
+        }
+
+        if let desiredLayout {
+            layoutMode = desiredLayout
+        }
+        if let showChat {
+            preferredShowChat = showChat
         }
 
         let previous = activeChannels
@@ -208,9 +225,29 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             }
         }
 
+        // Resolve desired spotlight slot from explicit focusedChannel (if present) or existing spotlight.
+        let desiredSpotlight: TwitchStreamSlot
+        if let rawFocus = focusedChannel {
+            let focusKey = StreamAddress.canonicalKey(for: rawFocus)
+            if let idx = normalized.firstIndex(of: focusKey), idx < slotsToRun.count {
+                desiredSpotlight = slotsToRun[idx]
+            } else {
+                desiredSpotlight = .a
+            }
+        } else {
+            desiredSpotlight = slotsToRun.contains(audioMixer.spotlightSlot) ? audioMixer.spotlightSlot : .a
+        }
+
         // Configure equal-power audio mixer.
-        let desiredSpotlight = slotsToRun.contains(audioMixer.spotlightSlot) ? audioMixer.spotlightSlot : .a
         audioMixer.configure(slotCount: normalized.count, spotlight: desiredSpotlight, animated: false)
+        if let audioMixAll, normalized.count >= 2 {
+            isMuted = false
+            if audioMixAll {
+                audioMixer.mixAllEqually(animated: false)
+            } else {
+                audioMixer.followSpotlight(animated: false)
+            }
+        }
         audioMixer.syncToTarget(animated: false)
 
         // Sync TwitchStore live chat (single or merged combined chat).
@@ -218,7 +255,26 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             store.open(normalized[0])
         } else {
             store.openMulti(channels: normalized, focusedChannel: channel(for: desiredSpotlight))
+            if let chatFilter {
+                store.combinedChat.setFilter(chatFilter.asChatFilter)
+            }
         }
+    }
+
+    /// Applies an incoming multi-stream handoff payload from iPhone or Mac.
+    func applyHandoff(_ payload: TVHandoffPayload, store: TwitchStore) {
+        guard let normalized = payload.normalized() else { return }
+        isMuted = false
+        start(
+            channels: normalized.channels,
+            store: store,
+            focusedChannel: normalized.focusedChannel,
+            layoutMode: normalized.layoutMode == .grid ? .grid : .spotlight,
+            chatFilter: normalized.chatFilter,
+            audioMixAll: normalized.audioMixAll,
+            showChat: normalized.showChat
+        )
+        handoffRevision &+= 1
     }
 
     func stopAll() {

@@ -48,6 +48,7 @@ private struct TVRootShell: View {
     @State private var selectedTab: TVTab = .wallpaper
     @State private var wallpaperModel = TVWallpaperModel()
     @State private var streamHost = TVStreamHost()
+    @State private var handoffReceiver = TVHandoffReceiver()
     @State private var isPureWallpaper = false
     @State private var isWatchingFullscreen = false
     @State private var lifecycleSnapshot = AppLifecycle.shared.snapshot
@@ -59,6 +60,20 @@ private struct TVRootShell: View {
     private var shouldKeepScreenAwake: Bool {
         (selectedTab == .wallpaper && wallpaperModel.phase == .running && !wallpaperModel.snapshot.isPaused)
             || (isWatchingFullscreen && !streamHost.activeChannels.isEmpty && !streamHost.isPaused)
+    }
+
+    private var currentPresenceMode: TVPresenceMode {
+        if isWatchingFullscreen && !streamHost.activeChannels.isEmpty {
+            return .watching
+        }
+        if isPureWallpaper || selectedTab == .wallpaper {
+            return .wallpaper
+        }
+        switch selectedTab {
+        case .wallpaper: return .wallpaper
+        case .watch: return .watchLobby
+        case .account: return .account
+        }
     }
 
     var body: some View {
@@ -123,15 +138,41 @@ private struct TVRootShell: View {
             }
         }
         .environment(\.lifecycle, lifecycleSnapshot)
+        .overlay(alignment: .top) {
+            if let message = handoffReceiver.lastBannerMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: "play.tv.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(TVColor.focus)
+                    Text(message)
+                        .font(TVFont.mono(20, weight: .semibold))
+                        .foregroundStyle(TVColor.text)
+                }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 14)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(TVColor.focus.opacity(0.45), lineWidth: 1.5))
+                .padding(.top, 36)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: handoffReceiver.lastBannerMessage)
         .task {
             for await next in AppLifecycle.shared.snapshots() where next != lifecycleSnapshot {
                 lifecycleSnapshot = next
             }
         }
         .task {
+            handoffReceiver.onHandoff = { payload in
+                applyIncomingHandoff(payload)
+            }
+            handoffReceiver.updatePresence(mode: currentPresenceMode, channels: streamHost.activeChannels)
+            handoffReceiver.start(client: appModel.apiClient, isSignedIn: isSignedIn)
             await appModel.refreshServer()
+            handoffReceiver.updateAuth(client: appModel.apiClient, isSignedIn: isSignedIn)
             if isSignedIn {
                 await appModel.twitch.load(force: false)
+                handoffReceiver.checkCloudPending()
             }
         }
         .onChange(of: selectedTab) { _, next in
@@ -139,19 +180,45 @@ private struct TVRootShell: View {
             if next != .wallpaper {
                 wallpaperModel.deactivate()
             }
+            syncPresence()
+        }
+        .onChange(of: isPureWallpaper) { _, _ in
+            syncPresence()
         }
         .onChange(of: isWatchingFullscreen) { _, watching in
             if watching {
                 wallpaperModel.deactivate()
             }
             updateIdleTimer()
+            syncPresence()
+        }
+        .onChange(of: streamHost.activeChannels) { _, _ in
+            syncPresence()
+        }
+        .onChange(of: isSignedIn) { _, signedIn in
+            handoffReceiver.updateAuth(client: appModel.apiClient, isSignedIn: signedIn)
         }
         .onChange(of: shouldKeepScreenAwake) { _, _ in
             updateIdleTimer()
         }
         .onAppear {
             updateIdleTimer()
+            syncPresence()
         }
+    }
+
+    private func applyIncomingHandoff(_ payload: TVHandoffPayload) {
+        isPureWallpaper = false
+        wallpaperModel.deactivate()
+        selectedTab = .watch
+        streamHost.applyHandoff(payload, store: appModel.twitch)
+        isWatchingFullscreen = !streamHost.activeChannels.isEmpty
+        updateIdleTimer()
+        syncPresence()
+    }
+
+    private func syncPresence() {
+        handoffReceiver.updatePresence(mode: currentPresenceMode, channels: streamHost.activeChannels)
     }
 
     private func updateIdleTimer() {

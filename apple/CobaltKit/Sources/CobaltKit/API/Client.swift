@@ -395,6 +395,10 @@ public protocol CobaltClient: Sendable {
     func removeItemAudioLevel(id: String) async throws -> AudioLevelRemoval
     /// `POST /audio/backfill`: queue a background backfill sweep of unmeasured/unleveled videos.
     func backfillAudioLoudness(limit: Int?) async throws -> AudioBackfillResult
+    // Apple TV multi-stream handoff (optional server pending queue, 10-minute TTL). Defaulted below so fakes compile.
+    func putTVHandoff(_ payload: TVHandoffPayload) async throws -> Date
+    func fetchPendingTVHandoff(consume: Bool) async throws -> TVHandoffPayload?
+    func clearPendingTVHandoff() async throws
 }
 
 extension CobaltClient {
@@ -593,6 +597,9 @@ extension CobaltClient {
     public func levelItemAudio(id: String, target: AudioTargetLufs?) async throws -> AudioLevelQueued { throw PipelineFailure.unsupported }
     public func removeItemAudioLevel(id: String) async throws -> AudioLevelRemoval { throw PipelineFailure.unsupported }
     public func backfillAudioLoudness(limit: Int?) async throws -> AudioBackfillResult { throw PipelineFailure.unsupported }
+    public func putTVHandoff(_ payload: TVHandoffPayload) async throws -> Date { throw PipelineFailure.unsupported }
+    public func fetchPendingTVHandoff(consume: Bool) async throws -> TVHandoffPayload? { nil }
+    public func clearPendingTVHandoff() async throws {}
 }
 
 extension CobaltClient {

@@ -273,6 +273,9 @@ public final class AppModel {
     @ObservationIgnored let ctx: PipelineContext
     @ObservationIgnored let makeClient: @MainActor (Settings) -> any CobaltClient
 
+    /// Active API client (HTTP, Hybrid, or Preview). Used by cross-device features such as Apple TV handoff.
+    public var apiClient: any CobaltClient { ctx.client }
+
     init(
         context: PipelineContext, library: LibraryModel, photosSync: PhotosSync? = nil, macFolder: MacFolder? = nil,
         savePull: SavePull? = nil, offlineDownloads: OfflineDownloads? = nil, ledger: JobLedger? = nil,

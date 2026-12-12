@@ -72,6 +72,7 @@ struct TwitchStreamPage: View {
     private var store: TwitchStore { model.twitch }
     private var clipStore: TwitchClipDraftStore { model.twitchClips }
     private var host: TwitchPlayerHost { .shared }
+    private var tvHandoff: TwitchTVHandoff { .shared }
     private var login: String { channels.first ?? "" }
     private var secondaryLogin: String? { channels.count >= 2 ? channels[1] : nil }
     private var primaryDisplayName: String { store.displayName(for: login) }
@@ -365,10 +366,13 @@ struct TwitchStreamPage: View {
         // The TV (70.5): while this page is up (single-stream), a mirrored screen shows capystore's own window.
         .background(TwitchTVAccessory(enabled: !isDualStream && TwitchTV.shared.wanted).frame(width: 0, height: 0))
         .onChange(of: login) { TwitchTV.shared.refresh() }
-        .sheet(isPresented: $choosingTV) {
-            TwitchTVSheet().presentationDetents([.medium, .large])
-        }
         #endif
+        .sheet(isPresented: $choosingTV) {
+            TwitchTVSheet(context: makeTVHandoffContext())
+            #if os(iOS)
+                .presentationDetents([.medium, .large])
+            #endif
+        }
     }
 
     private var isChatVisible: Bool {
@@ -410,6 +414,48 @@ struct TwitchStreamPage: View {
         store.setChatVisible(visible)
         store.combinedChat.setChatVisible(visible)
         host.setMinimizedBarMode(shape == .bar)
+    }
+
+    private func makeTVHandoffContext() -> TwitchTVHandoffContext {
+        let layout: TVHandoffLayoutMode
+        if channels.count >= 3 {
+            layout = host.multiStageMode == .grid ? .grid : .spotlight
+        } else if channels.count == 2 {
+            layout = host.dualStageMode == .split5050 ? .grid : .spotlight
+        } else {
+            layout = .spotlight
+        }
+
+        let chatFilter: TVHandoffChatFilter = isDualStream
+            ? TVHandoffChatFilter(chatFilter: store.combinedChat.filter)
+            : .all
+
+        let audioMixAll: Bool
+        if channels.count >= 3 {
+            if case .multi = host.multiMixer.mode { audioMixAll = true } else { audioMixAll = false }
+        } else if channels.count == 2 {
+            let g = host.dualMixer.gains
+            audioMixAll = !g.primaryMuted && !g.secondaryMuted && g.louderSlot == nil
+        } else {
+            audioMixAll = false
+        }
+
+        let names = Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
+        let signedIn = model.settings.apiKey() != nil && model.capabilities.key != .invalid
+        let canPauseLocally = host.isPlaying
+
+        return TwitchTVHandoffContext(
+            channels: channels,
+            focusedChannel: host.focusedChannel ?? login,
+            layoutMode: layout,
+            chatFilter: chatFilter,
+            showChat: true,
+            audioMixAll: audioMixAll,
+            channelDisplayNames: names,
+            canUseCloudFallback: signedIn,
+            client: model.apiClient,
+            onPauseLocal: canPauseLocally ? { host.setPaused(true) } : nil
+        )
     }
 
     /// Synchronizes `TwitchStore` and `PaneKeepAlive` for 1...4 streams without dropping surviving live channels.
@@ -561,6 +607,20 @@ struct TwitchStreamPage: View {
                 }
                 .duoVisibilityPriority(isDualStream ? .low : .automatic)
             }
+
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    choosingTV = true
+                } label: {
+                    Label(
+                        Copy.Twitch.putOnTV,
+                        systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.putOnTV : Symbol.Twitch.tv
+                    )
+                }
+                .tint(tvHandoff.hasOnlineTV ? TwitchTVPalette.online : (onTV ? TwitchTVPalette.tv : nil))
+                .accessibilityIdentifier("twitch.toolbar.tv")
+            }
+            .duoVisibilityPriority(tvHandoff.hasOnlineTV ? .high : .automatic)
 
             ToolbarItem(placement: .automatic) {
                 DuoToolbarButton(
@@ -717,6 +777,10 @@ struct TwitchStreamPage: View {
                 }
             }
             Divider()
+            Button(Copy.Twitch.putOnTV, systemImage: Symbol.Twitch.appleTV) {
+                choosingTV = true
+            }
+            Divider()
             ForEach(channels, id: \.self) { ch in
                 let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
                 Button("\(openLabel) (\(store.displayName(for: ch)))", systemImage: Symbol.Twitch.open) {
@@ -738,11 +802,9 @@ struct TwitchStreamPage: View {
                 .disabled(store.offlineEmotes.isSyncing(login))
             }
             Divider()
-            #if os(iOS)
-            Button(Copy.Twitch.watchOnTV, systemImage: Symbol.Twitch.tv) {
+            Button(Copy.Twitch.putOnTV, systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.appleTV : Symbol.Twitch.tv) {
                 choosingTV = true
             }
-            #endif
             if StreamAddress.platform(for: login).supportsEmbedFallback {
                 Button(
                     host.activeMode == .lowLatency ? Copy.Twitch.playerEmbed : Copy.Twitch.playerLowLatency,
@@ -1667,6 +1729,7 @@ struct TwitchStreamPage: View {
             totalDrafts: clipStore.drafts.count,
             canClip: store.canClip, clipState: store.clipState, offline: offline,
             onTV: onTV,
+            appleTVOnline: tvHandoff.hasOnlineTV,
             isFavorite: store.isFavorite(login),
             onToggleFavorite: { toggleFavorite(login) },
             onPlayPause: { host.setPaused(host.isPlaying) },
@@ -2028,18 +2091,24 @@ struct TwitchStreamPage: View {
 
                     TwitchFloatingJumpToLiveButton(host: host)
 
-                    #if os(iOS)
                     Button { choosingTV = true } label: {
-                        Image(systemName: Symbol.Twitch.tv)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(onTV ? TwitchTVPalette.tv : .white)
-                            .frame(width: Metrics.hit, height: Metrics.hit)
-                            .contentShape(Rectangle())
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: tvHandoff.hasOnlineTV ? Symbol.Twitch.putOnTV : Symbol.Twitch.tv)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(onTV ? TwitchTVPalette.tv : .white)
+                                .frame(width: Metrics.hit, height: Metrics.hit)
+                            if tvHandoff.hasOnlineTV {
+                                Circle()
+                                    .fill(TwitchTVPalette.online)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -9, y: 9)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Copy.Twitch.watchOnTV)
+                    .accessibilityLabel(Copy.Twitch.putOnTV)
                     .accessibilityIdentifier("twitch.tv")
-                    #endif
 
                     Button(action: enterFullscreen) {
                         Image(systemName: Symbol.Twitch.fullscreenEnter)
@@ -2795,6 +2864,7 @@ private struct TwitchStreamBar: View {
     let clipState: TwitchStore.ClipState
     let offline: Bool
     let onTV: Bool
+    let appleTVOnline: Bool
     let isFavorite: Bool
     let onToggleFavorite: () -> Void
     let onPlayPause: () -> Void
@@ -3043,13 +3113,15 @@ private struct TwitchStreamBar: View {
 
                 TwitchStreamBarJumpButton(host: host)
 
-                #if os(iOS)
                 Button(action: onTVTap) {
-                    Label(Copy.Twitch.watchOnTV, systemImage: Symbol.Twitch.tv)
+                    Label(
+                        Copy.Twitch.putOnTV,
+                        systemImage: appleTVOnline ? Symbol.Twitch.putOnTV : Symbol.Twitch.tv
+                    )
                 }
-                .buttonStyle(.cobaltIcon(.small, tint: onTV ? TwitchTVPalette.tv : nil))
+                .buttonStyle(.cobaltIcon(.small, tint: appleTVOnline ? TwitchTVPalette.online : (onTV ? TwitchTVPalette.tv : nil)))
+                .help(Copy.Twitch.putOnTV)
                 .accessibilityIdentifier("twitch.tv")
-                #endif
 
                 Button(action: onFullscreen) {
                     Label(Copy.Twitch.fullscreenEnter, systemImage: Symbol.Twitch.fullscreenEnter)
@@ -3093,6 +3165,7 @@ private final class TwitchWatch: PaneKeptObject {
     func begin() {
         guard !started else { return }
         started = true
+        TwitchTVHandoff.shared.beginObserving()
         #if os(iOS)
         if channels.count == 1 {
             TwitchTV.shared.watchStarted(model)
@@ -3109,6 +3182,7 @@ private final class TwitchWatch: PaneKeptObject {
         }
         guard started else { return }
         started = false
+        TwitchTVHandoff.shared.endObserving()
         #if os(iOS)
         if !stillHoldingStream {
             TwitchTV.shared.watchEnded()
