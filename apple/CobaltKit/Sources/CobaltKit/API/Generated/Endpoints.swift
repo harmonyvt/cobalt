@@ -991,6 +991,21 @@ enum Endpoints {
         APIEndpoint(op: "studio.line.notify.delete", method: "DELETE", path: "/studio/line/notify", auth: .key)
     }
 
+    /// `PUT /tv/handoff` (op `tv.handoff.put`, auth key): Queue a multi-stream handoff payload for Apple TV (10-minute TTL).
+    static func tvHandoffPut() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "tv.handoff.put", method: "PUT", path: "/tv/handoff", auth: .key)
+    }
+
+    /// `GET /tv/handoff` (op `tv.handoff.get`, auth key): Read (and optionally consume) a pending Apple TV multi-stream handoff.
+    static func tvHandoffGet() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "tv.handoff.get", method: "GET", path: "/tv/handoff", auth: .key)
+    }
+
+    /// `DELETE /tv/handoff` (op `tv.handoff.delete`, auth key): Clear any pending Apple TV multi-stream handoff.
+    static func tvHandoffDelete() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "tv.handoff.delete", method: "DELETE", path: "/tv/handoff", auth: .key)
+    }
+
     /// `GET /capabilities` (op `capabilities`, auth open): What this server can do (GET /capabilities).
     static func capabilities() -> APIEndpoint<APIUntyped> {
         APIEndpoint(op: "capabilities", method: "GET", path: "/capabilities", auth: .open)

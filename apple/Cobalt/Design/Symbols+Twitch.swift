@@ -27,8 +27,10 @@ extension Symbol {
         static let jumpToLive = "forward.end.fill"
         static let chat = "bubble.left.and.bubble.right"
         static let channels = "list.bullet"
-        // the stream on a TV (70.5)
+        // the stream on a TV (70.5) & Apple TV handoff
         static let tv = "tv"
+        static let appleTV = "appletv.fill"
+        static let putOnTV = "play.tv.fill"
         static let airPlay = "airplayvideo"
         static let dim = "moon"
         static let undim = "sun.max"

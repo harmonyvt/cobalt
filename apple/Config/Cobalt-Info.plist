@@ -52,13 +52,14 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_capystore-mcp._tcp</string>
+		<string>_capystore-tv._tcp</string>
 	</array>
 	<key>NSCrossWebsiteTrackingUsageDescription</key>
 	<string>lets you stay signed in to twitch in the stream player, so your subscriptions work there.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>capystore asks for face id before showing hidden posts.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>capystore can expose an optional local mcp server on your wi-fi so tools like claude code or t3 code can run commands in your on-device linux kernel.</string>
+	<string>capystore uses your local wi-fi to find your apple tv for instant multi-stream handoff and to expose an optional local mcp server.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>capystore saves videos you choose to your photos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

@@ -104,6 +104,32 @@ extension Copy {
         static let tvBrand = "capystore"
         static let tvIdle = "pick a channel on the phone"
         static let toLive = "to live"
+        // Apple TV multi-stream handoff ("Put on TV")
+        static let putOnTV = "put on tv"
+        static let appleTVTitle = "apple tv"
+        static let appleTVOnlineBadge = "online"
+        static let appleTVOfflineBadge = "app closed"
+        static let appleTVLiveBody = "opens these streams and merged chat natively on apple tv — even if it's on wallpaper."
+        static let appleTVOfflineHint = "apple tv app isn't open on wi-fi right now. queue these streams and they'll launch the moment you open capystore on apple tv."
+        static let appleTVOfflineSignedOut = "open capystore on your apple tv on the same wi-fi for instant handoff, or sign in to queue streams for later."
+        static let appleTVMultiNotice = "multi-stream plays natively on apple tv with merged chat. screen mirroring and airplay are single-stream only."
+        static let appleTVPauseHere = "pause here"
+        static func appleTVSend(count: Int) -> String {
+            count <= 1 ? "put on apple tv" : "put \(count) streams on apple tv"
+        }
+        static func appleTVQueue(count: Int) -> String {
+            count <= 1 ? "queue for apple tv" : "queue \(count) streams for apple tv"
+        }
+        static func appleTVSending(_ name: String) -> String { "sending to \(name)…" }
+        static func appleTVSent(_ name: String, count: Int) -> String {
+            let what = count <= 1 ? "stream" : "\(count) streams"
+            return "playing \(what) on \(name)"
+        }
+        static func appleTVQueued(count: Int) -> String {
+            let what = count <= 1 ? "stream" : "\(count) streams"
+            return "queued \(what) · open capystore on apple tv within 10 min"
+        }
+        static let appleTVOfflineNoAccount = "no apple tv found on wi-fi. open capystore on apple tv or sign in to queue."
 
         // MARK: chat
 

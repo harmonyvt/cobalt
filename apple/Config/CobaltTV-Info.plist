@@ -27,6 +27,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_capystore-tv._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>capystore advertises this apple tv on your local wi-fi so your iphone or mac can hand off multi-streams right to your tv.</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>IBMPlexMono-Regular.ttf</string>

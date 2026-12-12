@@ -101,9 +101,10 @@ targets:
         # cookie through if WebKit blocks it (the app's web views only ever show Twitch's player).
         NSCrossWebsiteTrackingUsageDescription: lets you stay signed in to twitch in the stream player, so your subscriptions work there.
         NSFaceIDUsageDescription: capystore asks for face id before showing hidden posts.
-        NSLocalNetworkUsageDescription: capystore can expose an optional local mcp server on your wi-fi so tools like claude code or t3 code can run commands in your on-device linux kernel.
+        NSLocalNetworkUsageDescription: capystore uses your local wi-fi to find your apple tv for instant multi-stream handoff and to expose an optional local mcp server.
         NSBonjourServices:
           - _capystore-mcp._tcp
+          - _capystore-tv._tcp
         NSPhotoLibraryAddUsageDescription: capystore saves videos you choose to your photos.
         # The photos album (CONTRACT-SYNC.md decision 7): putting an asset in an album needs full
         # read-write access. The app target only; the share extension stays add-only.
@@ -436,6 +437,9 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
+        NSLocalNetworkUsageDescription: capystore advertises this apple tv on your local wi-fi so your iphone or mac can hand off multi-streams right to your tv.
+        NSBonjourServices:
+          - _capystore-tv._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UIAppFonts:

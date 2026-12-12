@@ -80,6 +80,11 @@ struct TVWatchStageView: View {
         }
         .animation(.easeInOut(duration: 0.22), value: showHUD)
         .onAppear {
+            showChat = host.preferredShowChat
+            store.setChatVisible(showChat)
+        }
+        .onChange(of: host.handoffRevision) { _, _ in
+            showChat = host.preferredShowChat
             store.setChatVisible(showChat)
         }
         .onChange(of: showChat) { _, visible in

@@ -1157,6 +1157,18 @@ public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileReq
         try await remote.backfillAudioLoudness(limit: limit)
     }
 
+    public func putTVHandoff(_ payload: TVHandoffPayload) async throws -> Date {
+        try await remote.putTVHandoff(payload)
+    }
+
+    public func fetchPendingTVHandoff(consume: Bool) async throws -> TVHandoffPayload? {
+        try await remote.fetchPendingTVHandoff(consume: consume)
+    }
+
+    public func clearPendingTVHandoff() async throws {
+        try await remote.clearPendingTVHandoff()
+    }
+
     // MARK: - RemoteFileRequests
 
     /// Returns `nil` for local `file://` URLs and local studio sessions; forwards remote URLs to `remote`.
