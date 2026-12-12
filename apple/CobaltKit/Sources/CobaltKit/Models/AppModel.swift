@@ -492,6 +492,8 @@ public final class AppModel {
             }
             await unkernelEngine.registerLifecycle(with: .shared)
             await unkernelStore.relay.registerLifecycle(with: .shared)
+            unkernelStore.acp.registerLifecycle(with: .shared)
+            await unkernelStore.acp.loadThreadsIfNeeded()
             await localModelsStore.downloads.boot()
             await model.syncUnkernelLLMSettings()
             if settings.unkernelLocalMcpEnabled || settings.unkernelRelayEnabled {

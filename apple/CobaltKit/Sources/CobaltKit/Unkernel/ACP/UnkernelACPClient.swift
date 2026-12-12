@@ -75,6 +75,9 @@ public actor UnkernelACPClient {
     private var toolCallStartTimes: [String: Date] = [:]
     private var mirroredToolCallIDs: Set<String> = []
     private var recentStderrLines: [String] = []
+    private var supportsLoadSession = false
+    private var desiredResumeSessionId: String?
+    private var needsContextHydration = false
 
     public init(
         engine: UnkernelEngine,
@@ -131,6 +134,114 @@ public actor UnkernelACPClient {
         llmPreset = preset
     }
 
+    /// Returns the active working directory associated with the current thread/session.
+    public func currentCwd() -> String {
+        lastCwd
+    }
+
+    /// Restores a saved thread's transcript and session metadata without booting the VM.
+    ///
+    /// If the client is already connected to the same live `acpSessionId`, keeps the connection intact;
+    /// otherwise tears down any prior session pipe and prepares either native `session/load` resume or
+    /// compact prior-turn context hydration on the next `sendPrompt`.
+    @discardableResult
+    public func restoreThread(
+        messages: [UnkernelACPMessage],
+        acpSessionId: String?,
+        cwd: String = "/mnt/io",
+        lastError: String? = nil
+    ) async -> UnkernelACPSnapshot {
+        MainThreadGuard.assertOffMain()
+
+        let normalizedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultCwd : cwd
+        let sanitizedMessages = messages.map { msg -> UnkernelACPMessage in
+            var copy = msg
+            copy.isStreaming = false
+            return copy
+        }
+
+        if activePromptRequestID != nil {
+            await cancelPrompt()
+        }
+
+        if let acpSessionId, !acpSessionId.isEmpty,
+           snapshot.acpSessionId == acpSessionId,
+           pipeSessionId != nil,
+           snapshot.state == .ready
+        {
+            lastCwd = normalizedCwd
+            snapshot.messages = sanitizedMessages
+            snapshot.lastError = lastError
+            snapshot.pendingPermission = nil
+            desiredResumeSessionId = nil
+            needsContextHydration = false
+            publishSnapshot()
+            return snapshot
+        }
+
+        await teardownPipeWithoutPublishing()
+
+        lastCwd = normalizedCwd
+        snapshot.messages = sanitizedMessages
+        snapshot.acpSessionId = nil
+        snapshot.pendingPermission = nil
+        snapshot.lastError = lastError
+        activeAssistantMessageID = nil
+        activePromptRequestID = nil
+        toolCallStartTimes.removeAll()
+        mirroredToolCallIDs.removeAll()
+        desiredResumeSessionId = (acpSessionId?.isEmpty == false) ? acpSessionId : nil
+        needsContextHydration = !sanitizedMessages.isEmpty
+        setState(.idle)
+        publishSnapshot()
+        return snapshot
+    }
+
+    /// Resets in-memory conversation state for a brand new empty thread without booting the VM.
+    @discardableResult
+    public func prepareForNewThread(cwd: String? = nil) async -> UnkernelACPSnapshot {
+        MainThreadGuard.assertOffMain()
+
+        if activePromptRequestID != nil {
+            await cancelPrompt()
+        }
+
+        await teardownPipeWithoutPublishing()
+
+        if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastCwd = cwd
+        }
+        snapshot.messages.removeAll()
+        snapshot.acpSessionId = nil
+        snapshot.pendingPermission = nil
+        snapshot.lastError = nil
+        activeAssistantMessageID = nil
+        activePromptRequestID = nil
+        toolCallStartTimes.removeAll()
+        mirroredToolCallIDs.removeAll()
+        desiredResumeSessionId = nil
+        needsContextHydration = false
+        setState(.idle)
+        publishSnapshot()
+        return snapshot
+    }
+
+    private func teardownPipeWithoutPublishing() async {
+        let closingPipe = pipeSessionId
+        pipeSessionId = nil
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
+        firstActivityWatchdogTask?.cancel()
+        firstActivityWatchdogTask = nil
+        failAllPendingRequests(with: UnkernelACPError.cancelled)
+        pendingPermissionRawIDs.removeAll()
+        activePromptRequestID = nil
+        finishActiveAssistantMessage()
+        if let closingPipe {
+            try? await engine.closeACP(sessionId: closingPipe)
+        }
+    }
+
     // MARK: - Lifecycle & Protocol Intents
 
     /// Spawns the guest ACP process (`fx acp`) and performs the ACP `v1` `initialize` → `session/new` handshake.
@@ -183,7 +294,7 @@ public actor UnkernelACPClient {
         startEventLoop(stream: eventStream, expectedPipeID: newPipeID)
 
         do {
-            let (initResultData, sessionResultData) = try await EngineClock.measure("unkernel.acp.connect") {
+            let resumedViaSessionLoad = try await EngineClock.measure("unkernel.acp.connect") { () async throws -> Bool in
                 let info = try await self.engine.openACP(
                     sessionId: newPipeID,
                     cmd: self.defaultCommand,
@@ -213,8 +324,40 @@ public actor UnkernelACPClient {
                     ],
                     timeoutSeconds: self.requestTimeoutSeconds
                 )
+                self.applyInitializeResult(initData)
 
-                // 2. JSON-RPC `session/new`
+                // 2. Try native `session/load` if the agent advertises support and we have a saved sessionId.
+                if self.supportsLoadSession,
+                   let resumeId = self.desiredResumeSessionId,
+                   !resumeId.isEmpty
+                {
+                    do {
+                        let loadData = try await self.sendRequest(
+                            method: "session/load",
+                            params: [
+                                "sessionId": resumeId,
+                                "cwd": targetCwd,
+                                "mcpServers": [Any](),
+                            ],
+                            timeoutSeconds: self.requestTimeoutSeconds
+                        )
+                        if let parsed = try? Self.parseSessionID(from: loadData) {
+                            self.snapshot.acpSessionId = parsed
+                        } else {
+                            self.snapshot.acpSessionId = resumeId
+                        }
+                        self.desiredResumeSessionId = nil
+                        self.needsContextHydration = false
+                        return true
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Agent rejected or lost the session (e.g. VM restarted): fall through to `session/new`
+                        // and rely on compact prior-turn context hydration on the next prompt.
+                    }
+                }
+
+                // 3. JSON-RPC `session/new`
                 let sessionData = try await self.sendRequest(
                     method: "session/new",
                     params: [
@@ -223,10 +366,14 @@ public actor UnkernelACPClient {
                     ],
                     timeoutSeconds: self.requestTimeoutSeconds
                 )
-                return (initData, sessionData)
+                try self.applyNewSessionResult(sessionData)
+                self.desiredResumeSessionId = nil
+                if !self.snapshot.messages.isEmpty {
+                    self.needsContextHydration = true
+                }
+                return false
             }
-            applyInitializeResult(initResultData)
-            try applyNewSessionResult(sessionResultData)
+            _ = resumedViaSessionLoad
 
             setState(.ready)
             snapshot.lastError = nil
@@ -281,6 +428,14 @@ public actor UnkernelACPClient {
 
         guard let acpSessionId = snapshot.acpSessionId else {
             throw UnkernelACPError.notConnected
+        }
+
+        let priorMessages = snapshot.messages
+        let wirePromptText: String
+        if needsContextHydration && !priorMessages.isEmpty {
+            wirePromptText = Self.buildContinuationPrompt(userPrompt: cleaned, priorMessages: priorMessages)
+        } else {
+            wirePromptText = cleaned
         }
 
         let userMsg = UnkernelACPMessage(
@@ -348,7 +503,7 @@ public actor UnkernelACPClient {
                     params: [
                         "sessionId": acpSessionId,
                         "prompt": [
-                            ["type": "text", "text": cleaned],
+                            ["type": "text", "text": wirePromptText],
                         ],
                     ],
                     timeoutSeconds: self.promptTimeoutSeconds
@@ -373,6 +528,7 @@ public actor UnkernelACPClient {
 
             finishActiveAssistantMessage()
             activePromptRequestID = nil
+            needsContextHydration = false
             snapshot.pendingPermission = nil
             pendingPermissionRawIDs.removeAll()
             if pipeSessionId != nil && snapshot.state != .closed {
@@ -720,6 +876,8 @@ public actor UnkernelACPClient {
         pendingPermissionRawIDs.removeAll()
         toolCallStartTimes.removeAll()
         mirroredToolCallIDs.removeAll()
+        desiredResumeSessionId = nil
+        needsContextHydration = false
 
         if pipeSessionId == nil || snapshot.state == .closed || snapshot.state == .idle || snapshot.state == .errored {
             publishSnapshot()
@@ -770,6 +928,10 @@ public actor UnkernelACPClient {
             try? await engine.closeACP(sessionId: closingPipe)
         }
 
+        if !snapshot.messages.isEmpty {
+            desiredResumeSessionId = snapshot.acpSessionId
+            needsContextHydration = true
+        }
         snapshot.acpSessionId = nil
         snapshot.pendingPermission = nil
         setState(.closed)
@@ -819,6 +981,10 @@ public actor UnkernelACPClient {
             activePromptRequestID = nil
             snapshot.pendingPermission = nil
             pendingPermissionRawIDs.removeAll()
+            if !snapshot.messages.isEmpty {
+                desiredResumeSessionId = snapshot.acpSessionId
+                needsContextHydration = true
+            }
             snapshot.acpSessionId = nil
 
             let stderrSummary = recentStderrLines.isEmpty ? nil : recentStderrLines.suffix(4).joined(separator: "\n")
@@ -1211,9 +1377,19 @@ public actor UnkernelACPClient {
         let topVersion = obj["agentVersion"] as? String
         snapshot.agentName = infoName ?? topName ?? snapshot.agentName ?? "fx"
         snapshot.agentVersion = infoVersion ?? topVersion ?? snapshot.agentVersion
+
+        let capabilities = (obj["agentCapabilities"] as? [String: Any])
+            ?? (obj["capabilities"] as? [String: Any])
+        supportsLoadSession = (capabilities?["loadSession"] as? Bool)
+            ?? (capabilities?["load_session"] as? Bool)
+            ?? false
     }
 
     private func applyNewSessionResult(_ data: Data) throws {
+        snapshot.acpSessionId = try Self.parseSessionID(from: data)
+    }
+
+    private static func parseSessionID(from data: Data) throws -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw UnkernelACPError.invalidResponse("session/new returned non-object result")
         }
@@ -1224,7 +1400,78 @@ public actor UnkernelACPClient {
         else {
             throw UnkernelACPError.invalidResponse("session/new response missing sessionId")
         }
-        snapshot.acpSessionId = sid
+        return sid
+    }
+
+    /// Builds a bounded, structured prior-turn context recap prepended to the next prompt when continuing
+    /// a saved thread in a fresh ACP session (when `session/load` is unavailable or expired).
+    public nonisolated static func buildContinuationPrompt(
+        userPrompt: String,
+        priorMessages: [UnkernelACPMessage],
+        maxContextChars: Int = 4000,
+        maxPerMessageChars: Int = 600
+    ) -> String {
+        var entries: [String] = []
+        for message in priorMessages {
+            let roleLabel: String
+            switch message.role {
+            case .user: roleLabel = "User"
+            case .assistant: roleLabel = "Assistant"
+            case .notice: continue
+            }
+
+            var parts: [String] = []
+            let trimmedText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedText.isEmpty {
+                parts.append(compactSnippet(trimmedText, limit: maxPerMessageChars))
+            }
+            if !message.toolCalls.isEmpty {
+                let toolSummaries = message.toolCalls.prefix(4).map { call -> String in
+                    let label = call.command ?? call.title
+                    return "\(compactSnippet(label, limit: 120)) [\(call.status.rawValue)]"
+                }
+                parts.append("Tools: \(toolSummaries.joined(separator: "; "))")
+            }
+            if !message.artifactPaths.isEmpty {
+                parts.append("Artifacts: \(message.artifactPaths.joined(separator: ", "))")
+            }
+            guard !parts.isEmpty else { continue }
+            entries.append("\(roleLabel): \(parts.joined(separator: " | "))")
+        }
+
+        guard !entries.isEmpty else { return userPrompt }
+
+        // Keep the most recent turns within the character budget so small on-device context windows stay safe.
+        var selectedReversed: [String] = []
+        var usedChars = 0
+        for entry in entries.reversed() {
+            let addition = entry.count + (selectedReversed.isEmpty ? 0 : 1)
+            if usedChars + addition > maxContextChars {
+                if selectedReversed.isEmpty {
+                    selectedReversed.append(compactSnippet(entry, limit: maxContextChars))
+                }
+                break
+            }
+            selectedReversed.append(entry)
+            usedChars += addition
+        }
+
+        let transcriptBlock = selectedReversed.reversed().joined(separator: "\n")
+        return """
+        [Prior conversation context from this thread]
+        \(transcriptBlock)
+        [End prior context — reply directly to the latest user message below]
+
+        \(userPrompt)
+        """
+    }
+
+    private nonisolated static func compactSnippet(_ text: String, limit: Int) -> String {
+        let collapsed = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard limit > 1, collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     // MARK: - JSON-RPC 2.0 Transport Helpers

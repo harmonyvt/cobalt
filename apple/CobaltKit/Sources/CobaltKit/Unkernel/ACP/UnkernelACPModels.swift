@@ -26,8 +26,8 @@ public enum UnkernelACPConnectionState: String, Sendable, Equatable {
 // MARK: - Tool Call, Permission & Plan Models
 
 /// One tool execution surfaced by `session/update` (`tool_call` / `tool_call_update`).
-public struct UnkernelACPToolCall: Sendable, Equatable, Identifiable {
-    public enum Status: String, Sendable, Equatable {
+public struct UnkernelACPToolCall: Sendable, Equatable, Identifiable, Codable {
+    public enum Status: String, Sendable, Equatable, Codable {
         case pending
         case inProgress
         case completed
@@ -106,8 +106,8 @@ public struct UnkernelACPPermissionRequest: Sendable, Equatable, Identifiable {
 }
 
 /// One step in the agent's current execution plan (`session/update` variant `plan`).
-public struct UnkernelACPPlanStep: Sendable, Equatable, Identifiable {
-    public enum Status: String, Sendable, Equatable {
+public struct UnkernelACPPlanStep: Sendable, Equatable, Identifiable, Codable {
+    public enum Status: String, Sendable, Equatable, Codable {
         case pending
         case inProgress
         case completed
@@ -132,8 +132,8 @@ public struct UnkernelACPPlanStep: Sendable, Equatable, Identifiable {
 // MARK: - Chat Message & Snapshot
 
 /// One message in an Unkernel ACP conversation (user prompt, streaming assistant turn, or agent notice).
-public struct UnkernelACPMessage: Sendable, Equatable, Identifiable {
-    public enum Role: String, Sendable, Equatable {
+public struct UnkernelACPMessage: Sendable, Equatable, Identifiable, Codable {
+    public enum Role: String, Sendable, Equatable, Codable {
         case user
         case assistant
         case notice

@@ -22,6 +22,7 @@ struct TerminalScreen: View {
     @State private var showRuntimePopover = false
     @State private var showModelSwitcher = false
     @State private var showModelPicker = false
+    @State private var showFxThreads = false
     @State private var confirmRestart = false
     @State private var controller = TerminalWebController()
     @State private var containerSize: CGSize = .zero
@@ -258,10 +259,17 @@ struct TerminalScreen: View {
 
             DuoOverflowToolbarMenu("more") {
                 if store.terminalPrimaryPane == .chat || (!isRegularLayout && store.terminalCompactPane == .chat) {
-                    Button("new fx chat", systemImage: Symbol.reset) {
-                        Task { await resetFxConversation() }
+                    Button(
+                        store.acp.threads.isEmpty ? "fx threads" : "fx threads (\(store.acp.threads.count))",
+                        systemImage: Symbol.chat
+                    ) {
+                        showFxThreads = true
                     }
-                    .disabled(store.acp.snapshot.isActive || (store.acp.snapshot.messages.isEmpty && store.acp.snapshot.state == .idle))
+
+                    Button("new fx thread", systemImage: Symbol.chatNew) {
+                        Task { await startNewFxThread() }
+                    }
+                    .disabled(store.acp.snapshot.isActive)
 
                     Button("switch local model", systemImage: "sparkles") {
                         showModelSwitcher = true
@@ -637,6 +645,7 @@ struct TerminalScreen: View {
         TerminalFxChatView(
             model: model,
             isTabletopFold: isTabletopFold,
+            showThreadsSheet: $showFxThreads,
             onOpenInShell: {
                 switchToSection(.shell)
             },
@@ -781,12 +790,11 @@ struct TerminalScreen: View {
         }
     }
 
-    private func resetFxConversation() async {
-        if store.acp.snapshot.state == .idle || store.acp.snapshot.state == .closed || store.acp.snapshot.state == .errored {
-            await store.acp.disconnect()
-        } else {
-            _ = try? await store.acp.resetSession()
-        }
+    private func startNewFxThread() async {
+        let preset = model.settings.unkernelLLMPreset
+        let badge = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        store.acp.updateModelContext(preset: preset, modelLabel: badge)
+        _ = await store.acp.createNewThread(cwd: "/mnt/io")
         await store.clearLLMError()
     }
 

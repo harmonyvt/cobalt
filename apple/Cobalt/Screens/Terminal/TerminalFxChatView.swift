@@ -1,12 +1,16 @@
 import CobaltKit
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Rich native `fx acp` Chat UI inside `TerminalScreen`, unified with Capystore's `ChatThreadScreen`
 /// visual language (folded `ChatActivityView`-style stepper, floating Liquid Glass composer over a
-/// scroll-fade gradient, and actionable inline turn error recovery).
+/// scroll-fade gradient, multi-thread history switcher, and actionable inline turn error recovery).
 struct TerminalFxChatView: View {
     let model: AppModel
     var isTabletopFold: Bool = false
+    @Binding var showThreadsSheet: Bool
     let onOpenInShell: () -> Void
     let onOpenInFiles: () -> Void
     var onOpenRuntime: () -> Void = {}
@@ -70,10 +74,64 @@ struct TerminalFxChatView: View {
             }
         }
         .background(CobaltColor.bg)
+        #if os(iOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if composerFocused {
+                    Spacer()
+                    Button("dismiss keyboard", systemImage: "keyboard.chevron.compact.down") {
+                        dismissKeyboard()
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("terminal.fx.keyboard.dismiss")
+                }
+            }
+        }
+        #endif
+        .sheet(isPresented: $showThreadsSheet) {
+            TerminalFxThreadsSheet(
+                threads: acp.threads,
+                activeThreadId: acp.activeThreadId,
+                isStreaming: isStreaming,
+                onSelect: { thread in
+                    Task {
+                        await acp.selectThread(id: thread.id)
+                        await store.clearLLMError()
+                    }
+                },
+                onCreateNew: {
+                    Task { await startNewThread() }
+                },
+                onRename: { thread, newTitle in
+                    Task {
+                        _ = await acp.renameThread(id: thread.id, title: newTitle)
+                    }
+                },
+                onDelete: { thread in
+                    Task {
+                        await acp.deleteThread(id: thread.id)
+                    }
+                }
+            )
+        }
         .task {
             acp.startObserving()
+            acp.registerLifecycle()
+            syncModelContext()
+            await acp.loadThreadsIfNeeded()
             model.localModels.startObserving()
             await store.refreshInstalledImages()
+        }
+        .onChange(of: acp.activeThreadId) { _, _ in
+            localError = nil
+            lastSentPrompt = nil
+            bootStage = .idle
+        }
+        .onChange(of: model.settings.unkernelLLMPreset) { _, _ in
+            syncModelContext()
+        }
+        .onChange(of: llmStatus.mlxStatus.displayName) { _, _ in
+            syncModelContext()
         }
         .onChange(of: llmStatus.turnTelemetry.errorSequence) { _, nextSeq in
             handleFreshLLMErrorIfNeeded(sequence: nextSeq)
@@ -115,21 +173,90 @@ struct TerminalFxChatView: View {
     // MARK: - Layouts (Standard vs Duo Tabletop)
 
     private var standardChatLayout: some View {
-        transcriptScrollView
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                composerDock
-                    .frame(maxWidth: 760)
-                    .frame(maxWidth: .infinity)
-                    .background {
-                        LinearGradient(
-                            colors: [CobaltColor.bg.opacity(0), CobaltColor.bg],
-                            startPoint: .top,
-                            endPoint: UnitPoint(x: 0.5, y: 0.45)
-                        )
-                        .ignoresSafeArea(edges: .bottom)
-                        .allowsHitTesting(false)
+        VStack(spacing: 0) {
+            threadContextBar
+            Divider().overlay(CobaltColor.hairline)
+            transcriptScrollView
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    composerDock
+                        .frame(maxWidth: 760)
+                        .frame(maxWidth: .infinity)
+                        .background {
+                            LinearGradient(
+                                colors: [CobaltColor.bg.opacity(0), CobaltColor.bg],
+                                startPoint: .top,
+                                endPoint: UnitPoint(x: 0.5, y: 0.45)
+                            )
+                            .ignoresSafeArea(edges: .bottom)
+                            .allowsHitTesting(false)
+                        }
+                }
+        }
+    }
+
+    /// Slim Liquid Glass thread bar allowing 1-tap switching across persisted local threads and `+` new thread.
+    private var threadContextBar: some View {
+        let title = acp.activeThread?.displayTitle ?? UnkernelFxThread.defaultTitle
+        let count = acp.threads.count
+
+        return HStack(spacing: 8) {
+            Button {
+                showThreadsSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: Symbol.chat)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(CobaltColor.caption)
+                    Text(title)
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if count > 1 {
+                        Text("· \(count)")
+                            .font(CobaltType.badge)
+                            .monospacedDigit()
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(1)
                     }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(CobaltColor.caption)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .glassEffect(.regular.interactive(), in: .capsule)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("fx threads, \(title)")
+            .accessibilityIdentifier("terminal.fx.threads.switcher")
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await startNewThread() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("new")
+                        .font(CobaltType.badge)
+                }
+                .foregroundStyle(CobaltColor.text)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .disabled(isStreaming)
+            .opacity(isStreaming ? 0.45 : 1)
+            .accessibilityLabel("new fx thread")
+            .accessibilityIdentifier("terminal.fx.threads.newButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
     }
 
     private var tabletopChatLayout: some View {
@@ -152,6 +279,34 @@ struct TerminalFxChatView: View {
     private var tabletopQuickControls: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                Button {
+                    showThreadsSheet = true
+                } label: {
+                    Label(
+                        acp.threads.count > 1 ? "threads · \(acp.threads.count)" : "threads",
+                        systemImage: Symbol.chat
+                    )
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.text)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await startNewThread() }
+                } label: {
+                    Label("new", systemImage: "plus")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .disabled(isStreaming)
+
                 Button(action: onSwitchModel) {
                     Label(
                         TerminalLLMStatusFormatter.toolbarBadge(
@@ -381,6 +536,18 @@ struct TerminalFxChatView: View {
                 .accessibilityLabel("ask fx in local linux")
                 .accessibilityIdentifier("terminal.fx.composer")
 
+            #if os(iOS)
+            if composerFocused {
+                Button(action: dismissKeyboard) {
+                    Label("dismiss keyboard", systemImage: "keyboard.chevron.compact.down")
+                }
+                .buttonStyle(.cobaltIcon(.small))
+                .accessibilityLabel("dismiss keyboard")
+                .accessibilityIdentifier("terminal.fx.dismissKeyboard")
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+            #endif
+
             if isStreaming {
                 Button {
                     Task { await acp.cancelPrompt() }
@@ -410,13 +577,44 @@ struct TerminalFxChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)
+        #if os(iOS)
+        .animation(Motion.card, value: composerFocused)
+        #endif
     }
 
     // MARK: - Intents & Fast-Fail Error Resolution
 
+    private func dismissKeyboard() {
+        composerFocused = false
+        #if os(iOS)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+    }
+
+    private func syncModelContext() {
+        let preset = model.settings.unkernelLLMPreset
+        let badge = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        acp.updateModelContext(preset: preset, modelLabel: badge)
+    }
+
+    private func startNewThread() async {
+        guard !isStreaming else { return }
+        syncModelContext()
+        localError = nil
+        lastSentPrompt = nil
+        await store.clearLLMError()
+        if acpSnap.messages.isEmpty && activeTurnError == nil {
+            composerFocused = true
+            return
+        }
+        _ = await acp.createNewThread(cwd: "/mnt/io")
+        composerFocused = true
+    }
+
     private func send(_ prompt: String) async {
         guard !prompt.isEmpty, !sending else { return }
         sending = true
+        syncModelContext()
         lastSentPrompt = prompt
         localError = nil
         turnStartErrorSeq = llmStatus.turnTelemetry.errorSequence
@@ -435,7 +633,7 @@ struct TerminalFxChatView: View {
             }
             if acp.snapshot.state != .ready && acp.snapshot.state != .streaming && acp.snapshot.state != .waitingPermission {
                 bootStage = .startingFx
-                _ = try await acp.connect(cwd: "/mnt/io")
+                _ = try await acp.connect(cwd: acp.activeThread?.cwd ?? "/mnt/io")
             }
             bootStage = .sending
             _ = try await acp.sendPrompt(prompt)
