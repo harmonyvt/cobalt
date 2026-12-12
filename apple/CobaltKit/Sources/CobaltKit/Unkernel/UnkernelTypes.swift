@@ -268,6 +268,8 @@ public struct UnkernelSnapshot: Sendable, Equatable {
     public var ramMB: Int
     public var memoryCapMB: Int
     public var jetsamLimitMB: Int?
+    /// Live Cobalt host process physical footprint in MiB (`task_vm_info.phys_footprint`), populated off-main.
+    public var hostFootprintMB: Int?
     public var jitStats: UnkernelJITStats
     public var activePTYs: [UnkernelPTYInfo]
     public var services: UnkernelServiceStatus
@@ -288,6 +290,7 @@ public struct UnkernelSnapshot: Sendable, Equatable {
         ramMB: Int = 0,
         memoryCapMB: Int = 512,
         jetsamLimitMB: Int? = nil,
+        hostFootprintMB: Int? = nil,
         jitStats: UnkernelJITStats = .empty,
         activePTYs: [UnkernelPTYInfo] = [],
         services: UnkernelServiceStatus = .empty,
@@ -305,6 +308,7 @@ public struct UnkernelSnapshot: Sendable, Equatable {
         self.ramMB = ramMB
         self.memoryCapMB = memoryCapMB
         self.jetsamLimitMB = jetsamLimitMB
+        self.hostFootprintMB = hostFootprintMB
         self.jitStats = jitStats
         self.activePTYs = activePTYs
         self.services = services
