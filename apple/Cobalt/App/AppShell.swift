@@ -375,8 +375,10 @@ struct AppShell: View {
         #else
         NavigationSplitView {
             List(selection: sidebarSelection) {
-                let macTabs = model.visibleTabs.filter { $0 != .settings }
-                    + ((model.unkernel.snapshot.isSupported || model.isPreview) ? [AppTab.terminal] : [])
+                let macTabs = ShellTabLayout.macSidebarTabs(
+                    visibleTabs: model.visibleTabs,
+                    includeTerminal: model.unkernel.snapshot.isSupported || model.isPreview
+                )
                 ForEach(macTabs, id: \.self) { tab in
                     Label(Copy.tab(tab), systemImage: icon(for: tab))
                         .font(Font.cobalt(13, .regular, relativeTo: .body))
@@ -427,7 +429,7 @@ struct AppShell: View {
     @ViewBuilder
     private var iosTabs: some View {
         if sizeClass == .compact {
-            // Compact width (iPhone, Duo Outer, narrow Split View): four tabs, no "more" (see `PhoneTabs`)
+            // Compact width (iPhone, Duo Outer, narrow Split View): five tabs, no "more" (see `PhoneTabs`)
             PhoneTabs(model: model) { tab in
                 tabScreen(tab)
             }
@@ -449,7 +451,11 @@ struct AppShell: View {
                             }
                         }
                     }
-                    .badge(model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel))
+                    .badge(ShellTabLayout.wideToolsBadgeCount(
+                        secondaryTabs: secondary,
+                        swarmsWaiting: model.swarms.waitingCount,
+                        unkernelBadge: UnkernelNavStatus.badgeCount(for: model.unkernel)
+                    ))
 
                     TabSection(Copy.PhoneNav.tools) {
                         ForEach(secondary, id: \.self) { tab in
@@ -469,34 +475,24 @@ struct AppShell: View {
             .modifier(PaneBarAccessory(model: model))
         } else {
             // Regular width without a sidebar (iPhone Duo unfolded portrait/landscape, narrow iPad):
-            // strictly 4 top-level tabs matching PhoneTabs (Save, Library, Live, Tools) on the vertical rail.
-            RegularFourTabs(model: model) { tab in
+            // 5 top-level tabs matching PhoneTabs (Capture, Library, Chat, Live, Tools) on the vertical rail.
+            RegularFiveTabs(model: model) { tab in
                 tabScreen(tab)
             }
         }
     }
 
-    /// The primary top-level tabs shown directly in the bar / Duo Vertical Controls rail (at most 3 + Tools = 4).
+    /// The primary top-level tabs shown directly in the wide iPad bar (at most 4 + Tools = 5): Save, Library, Chat, Live.
     private var regularPrimaryTabs: [AppTab] {
-        let visible = model.visibleTabs.filter { $0 != .queue && $0 != .tools }
-        var primary: [AppTab] = []
-        for candidate in [AppTab.save, .library] where visible.contains(candidate) {
-            primary.append(candidate)
-        }
-        if let live = [AppTab.twitch, .stage, .sevenTv].first(where: { visible.contains($0) }) {
-            primary.append(live)
-        }
-        return primary
+        ShellTabLayout.regularPrimaryTabs(visibleTabs: model.visibleTabs)
     }
 
     /// Secondary workspaces tucked into the sidebar section and reachable in one tap from `RegularToolsHub`.
     private var regularSecondaryTabs: [AppTab] {
-        let primary = Set(regularPrimaryTabs)
-        var list = model.visibleTabs.filter { $0 != .queue && $0 != .tools && !primary.contains($0) }
-        if model.unkernel.snapshot.isSupported || model.isPreview {
-            list.append(.terminal)
-        }
-        return list
+        ShellTabLayout.regularSecondaryTabs(
+            visibleTabs: model.visibleTabs,
+            includeTerminal: model.unkernel.snapshot.isSupported || model.isPreview
+        )
     }
     #endif
 
@@ -681,11 +677,11 @@ private struct QueueTabRedirect: ViewModifier {
     }
 }
 
-/// Regular-width four-tab shell for non-sidebar canvases (iPhone Duo unfolded portrait 669 pt & landscape 951 pt,
-/// narrow iPad). Mirrors the compact 4-tab vertical rail (Save, Library, Live, Tools) with consistent
-/// `PhoneRootToolbar` (Activity pill + Settings gear), unified `CobaltSettingsSheet`, and fold-safe 2-column
-/// `RegularToolsHub` so folding/unfolding an iPhone Duo keeps the exact same 4 tabs and navigation rhythm.
-private struct RegularFourTabs<Screen: View>: View {
+/// Regular-width five-tab shell for non-sidebar canvases (iPhone Duo unfolded portrait 669 pt & landscape 951 pt,
+/// narrow iPad). Mirrors the compact 5-tab bar (Capture, Library, Chat, Live, Tools) on the vertical rail with
+/// consistent `PhoneRootToolbar` (Activity pill + Settings gear), unified `CobaltSettingsSheet`, and fold-safe 2-column
+/// `RegularToolsHub` so folding/unfolding an iPhone Duo keeps the exact same 5 tabs and navigation rhythm.
+private struct RegularFiveTabs<Screen: View>: View {
     let model: AppModel
     @ViewBuilder let screen: (AppTab) -> Screen
 
@@ -709,6 +705,10 @@ private struct RegularFourTabs<Screen: View>: View {
         } else if initial == .library {
             nav.slot = .library
             _toolsPath = State(initialValue: [])
+        } else if let segment = AssistantSegment(tab: initial) {
+            nav.slot = .chat
+            nav.assistants = segment
+            _toolsPath = State(initialValue: [])
         } else if liveTabs.contains(initial) {
             nav.slot = .live
             if let segment = LiveSegment(tab: initial) { nav.live = segment }
@@ -727,36 +727,30 @@ private struct RegularFourTabs<Screen: View>: View {
             nav.slot = .capture
             _toolsPath = State(initialValue: [])
         }
+        if model.capabilities.kind != .unreachable {
+            nav.settle(with: model)
+        }
         _nav = State(initialValue: nav)
     }
 
-    private var hasLiveTab: Bool {
-        LiveSegment.allCases.contains { $0.tab.isAvailable(with: model.capabilities) }
-    }
-
-    /// Secondary workspaces tucked into `RegularToolsHub` (Save, Library, Live segments, Queue, and Settings sheet excluded).
+    /// Secondary workspaces tucked into `RegularToolsHub` (Save, Library, Chat/Swarms, Live segments, Queue, and Settings sheet excluded).
     private var toolsTabs: [AppTab] {
-        let excluded: Set<AppTab> = [.save, .library, .stage, .twitch, .sevenTv, .queue, .tools, .settings]
-        var list = model.visibleTabs.filter { !excluded.contains($0) }
-        if model.unkernel.snapshot.isSupported || model.isPreview {
-            list.append(.terminal)
-        }
-        return list
+        ShellTabLayout.regularRailToolsTabs(
+            visibleTabs: model.visibleTabs,
+            includeTerminal: model.unkernel.snapshot.isSupported || model.isPreview
+        )
     }
 
     private var slots: [PhoneSlot] {
-        var list: [PhoneSlot] = [.capture]
-        if AppTab.library.isAvailable(with: model.capabilities) { list.append(.library) }
-        if hasLiveTab { list.append(.live) }
-        if !toolsTabs.isEmpty { list.append(.tools) }
-        return list
+        ShellTabLayout.regularRailSlots(capabilities: model.capabilities, hasTools: !toolsTabs.isEmpty)
     }
 
     private var activeTab: AppTab {
         switch nav.slot {
         case .capture: return .save
         case .library: return .library
-        case .live: return nav.live.tab
+        case .chat: return nav.resolvedAssistants(for: model.capabilities).tab
+        case .live: return nav.resolvedLive(for: model.capabilities).tab
         case .tools: return toolsPath.last ?? .tools
         }
     }
@@ -768,7 +762,11 @@ private struct RegularFourTabs<Screen: View>: View {
                 Tab(slot.title, systemImage: slot.symbol, value: slot) {
                     root(slot)
                 }
-                .badge(slot == .tools ? model.swarms.waitingCount + UnkernelNavStatus.badgeCount(for: model.unkernel) : 0)
+                .badge(PhoneNavState.badgeCount(
+                    for: slot,
+                    swarmsWaiting: model.swarms.waitingCount,
+                    unkernelBadge: UnkernelNavStatus.badgeCount(for: model.unkernel)
+                ))
             }
         }
         .environment(nav)
@@ -786,6 +784,10 @@ private struct RegularFourTabs<Screen: View>: View {
         }
         .onChange(of: model.capabilities) { _, _ in
             if !slots.contains(nav.slot) { nav.slot = .capture }
+            let clampedAssistants = nav.resolvedAssistants(for: model.capabilities)
+            if nav.assistants != clampedAssistants { nav.assistants = clampedAssistants }
+            let clampedLive = nav.resolvedLive(for: model.capabilities)
+            if nav.live != clampedLive { nav.live = clampedLive }
             if nav.slot == .tools, let top = toolsPath.last, !toolsTabs.contains(top) { toolsPath = [] }
         }
     }
@@ -802,6 +804,10 @@ private struct RegularFourTabs<Screen: View>: View {
         case .library:
             // LibraryScreen brings its own NavigationStack and pushes MediaDetail inside it so the Duo rail stays visible.
             screen(.library)
+        case .chat:
+            NavigationStack {
+                AssistantsScreen(model: model) { half in screen(half.tab) }
+            }
         case .live:
             NavigationStack {
                 LiveScreen(model: model) { segment in screen(segment.tab) }
@@ -825,6 +831,12 @@ private struct RegularFourTabs<Screen: View>: View {
             nav.slot = .capture
         case .library:
             nav.slot = .library
+        case .chat:
+            nav.slot = .chat
+            nav.assistants = .chat
+        case .swarms:
+            nav.slot = .chat
+            nav.assistants = .swarms
         case .stage, .twitch, .sevenTv:
             nav.slot = .live
             if let segment = LiveSegment(tab: tab) { nav.live = segment }
@@ -844,7 +856,7 @@ private struct RegularFourTabs<Screen: View>: View {
 }
 
 /// Clean fold-safe hub for secondary workspaces on iOS `.regular` (iPhone Duo unfolded & iPad),
-/// keeping the top-level tab bar / Duo Vertical Controls rail crisp at 4 items.
+/// keeping the top-level tab bar / Duo Vertical Controls rail crisp at 5 items.
 private struct RegularToolsHub: View {
     let model: AppModel
     let tabs: [AppTab]
@@ -961,7 +973,7 @@ private struct RegularToolsHub: View {
     private func detailText(for tab: AppTab) -> String? {
         switch tab {
         case .links: return Copy.PhoneNav.toolsLinksNote
-        case .chat, .swarms: return Copy.PhoneNav.toolsAssistantsNote
+        case .swarms: return Copy.PhoneNav.toolsSwarmsNote
         case .booru: return Copy.PhoneNav.toolsBooruNote
         case .names: return Copy.PhoneNav.toolsNamesNote
         case .terminal: return UnkernelNavStatus.statusLine(for: model.unkernel)

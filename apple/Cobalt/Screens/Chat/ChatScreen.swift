@@ -12,6 +12,9 @@ struct ChatScreen: View {
     let tier: Tier
 
     @Environment(\.shell) private var shell
+    #if os(iOS)
+    @Environment(\.phoneHeaderOwnsActivity) private var phoneHeaderOwnsActivity
+    #endif
     @State private var controller: ChatController
 
     init(model: AppModel, tier: Tier) {
@@ -46,8 +49,44 @@ struct ChatScreen: View {
             .navigationTitle(Copy.Chat.title)
             .toolbar {
                 #if os(iOS)
-                QueueToolbarItem(model: model)
-                #endif
+                if phoneHeaderOwnsActivity {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
+                            .labelStyle(.iconOnly)
+                            .disabled(controller.making)
+                            .accessibilityIdentifier("chat.newChat.toolbar")
+                    }
+                    .duoVisibilityPriority(.high)
+                    if canOpenLocalFx {
+                        ToolbarItem(placement: .topBarLeading) {
+                            DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
+                                openLocalFxChat()
+                            }
+                            .help("open local fx chat in terminal")
+                            .accessibilityIdentifier("chat.localFx.toolbar")
+                        }
+                        .duoVisibilityPriority(.automatic)
+                    }
+                } else {
+                    QueueToolbarItem(model: model)
+                    if canOpenLocalFx {
+                        ToolbarItem(placement: .primaryAction) {
+                            DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
+                                openLocalFxChat()
+                            }
+                            .help("open local fx chat in terminal")
+                            .accessibilityIdentifier("chat.localFx.toolbar")
+                        }
+                        .duoVisibilityPriority(.automatic)
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
+                            .labelStyle(.iconOnly)
+                            .disabled(controller.making)
+                    }
+                    .duoVisibilityPriority(.high)
+                }
+                #else
                 if canOpenLocalFx {
                     ToolbarItem(placement: .primaryAction) {
                         DuoToolbarButton(title: "local fx", systemImage: Symbol.PhoneNav.terminal) {
@@ -62,12 +101,9 @@ struct ChatScreen: View {
                     Button(Copy.Chat.newChat, systemImage: Symbol.chatNew) { controller.newChat(shell: shell) }
                         .labelStyle(.iconOnly)
                         .disabled(controller.making)
-                        #if os(macOS)
                         .keyboardShortcut("n", modifiers: .command)
                         .help(Copy.Chat.newChat)
-                        #endif
                 }
-                #if os(macOS)
                 ToolbarItem(placement: .primaryAction) {
                     Button(Copy.Chat.refresh, systemImage: Symbol.retry) { Task { await store.refresh() } }
                         .labelStyle(.iconOnly)
@@ -81,6 +117,9 @@ struct ChatScreen: View {
             // a thread is pushed on the tab's own stack, whatever the width; the pane stays free for what the AI made
             .navigationDestination(item: openedThread) { route in
                 ChatThreadScreen(model: model, threadID: route.id, tier: tier)
+                    #if os(iOS)
+                    .environment(\.phoneHeaderOwnsActivity, false)
+                    #endif
             }
             .chatPresentations(controller)
     }

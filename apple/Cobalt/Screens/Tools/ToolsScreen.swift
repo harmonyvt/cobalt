@@ -3,8 +3,7 @@ import CobaltKit
 import SwiftUI
 
 /// The tools tab's list (apple 04-PHASE4 4.1): the secondary workspaces, grouped, each row pushing its screen onto the tab's
-/// one navigation stack (`PhoneNavState.path`). A row shows only where the server has the screen. The swarms that wait for the owner
-/// are counted on the "chat & swarms" row and on the tab itself.
+/// one navigation stack (`PhoneNavState.path`). A row shows only where the server has the screen.
 struct ToolsScreen: View {
     let model: AppModel
 
@@ -13,13 +12,6 @@ struct ToolsScreen: View {
             if ToolsDestination.links.isAvailable(model) {
                 Section(Copy.PhoneNav.sectionShare) {
                     row(.links, title: Copy.PhoneNav.toolsLinks, note: Copy.PhoneNav.toolsLinksNote, symbol: Symbol.links)
-                }
-            }
-            if ToolsDestination.assistants.isAvailable(model) {
-                Section(Copy.PhoneNav.sectionAssistants) {
-                    row(
-                        .assistants, title: Copy.PhoneNav.toolsAssistants, note: Copy.PhoneNav.toolsAssistantsNote, symbol: Symbol.chat,
-                        badge: model.swarms.waitingCount)
                 }
             }
             if ToolsDestination.editor.isAvailable(model) {
@@ -78,8 +70,10 @@ struct ToolsScreen: View {
     }
 }
 
-/// The tools row "chat & swarms": chat and the swarms under one toggle, the one last open first. With only one of the two on
-/// the server it is that screen alone, no toggle. The swarms that wait are counted in the toggle's word.
+/// The top-level chat tab root (`PhoneTabs` and `RegularFiveTabs`): chat and swarms under one segmented picker, matching
+/// `LiveScreen`'s pattern. With only one of the two on the server it shows that screen alone, no picker. The bar is the
+/// shell's (`PhoneRootToolbar`: pill, gear) for both halves; `ChatScreen`'s own `QueueToolbarItem` is silenced via
+/// `phoneHeaderOwnsActivity` while its actions move to `.topBarLeading` so the gear stays rightmost.
 struct AssistantsScreen<Content: View>: View {
     let model: AppModel
     @Environment(PhoneNavState.self) private var nav: PhoneNavState?
@@ -92,7 +86,7 @@ struct AssistantsScreen<Content: View>: View {
 
     var body: some View {
         let available = halves
-        let current = available.contains(nav?.assistants ?? .chat) ? (nav?.assistants ?? .chat) : (available.first ?? .chat)
+        let current = nav?.resolvedAssistants(for: model.capabilities) ?? (available.first ?? .chat)
         VStack(spacing: 0) {
             if available.count > 1 {
                 PhoneSegmentBar(
@@ -109,13 +103,15 @@ struct AssistantsScreen<Content: View>: View {
                                 a11y: waiting > 0 ? Copy.PhoneNav.swarmsWaitingA11y(waiting) : nil)
                         }
                     },
-                    identifier: "tools.assistants.segments")
+                    identifier: "chat.segments")
             }
             half(current)
                 .id(current)
         }
         .background(CobaltColor.bg)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { PhoneRootToolbar(model: model) }
+        .environment(\.phoneHeaderOwnsActivity, true)
     }
 }
 #endif
