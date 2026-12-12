@@ -1,5 +1,8 @@
 import CobaltKit
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // The composer at the foot of a thread (APP-API-CONTRACT section 27.4): chips for the posts attached to the next message
 // ("ask about this" leaves one there), a multi-line field (1 to 4000 characters) and the send button. Send is off while the
@@ -28,6 +31,11 @@ struct ChatComposer: View {
             HStack(alignment: .bottom, spacing: 4) {
                 attachButton
                 field
+                #if os(iOS)
+                if focus.wrappedValue {
+                    dismissKeyboardButton
+                }
+                #endif
                 sendButton
             }
             if draft.text.count >= 3_500 {
@@ -48,6 +56,21 @@ struct ChatComposer: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .animation(Motion.card, value: draft.postIDs)
+        #if os(iOS)
+        .animation(Motion.card, value: focus.wrappedValue)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focus.wrappedValue {
+                    Spacer()
+                    Button("dismiss keyboard", systemImage: "keyboard.chevron.compact.down") {
+                        dismissKeyboard()
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("chat.composer.keyboard.dismiss")
+                }
+            }
+        }
+        #endif
     }
 
     // MARK: the field
@@ -109,6 +132,23 @@ struct ChatComposer: View {
         guard let cleaned, !busy else { return }
         send(cleaned)
     }
+
+    #if os(iOS)
+    private var dismissKeyboardButton: some View {
+        Button(action: dismissKeyboard) {
+            Label("dismiss keyboard", systemImage: "keyboard.chevron.compact.down")
+        }
+        .buttonStyle(.cobaltIcon(.small))
+        .accessibilityLabel("dismiss keyboard")
+        .accessibilityIdentifier("chat.composer.dismissKeyboard")
+        .transition(.scale(scale: 0.85).combined(with: .opacity))
+    }
+
+    private func dismissKeyboard() {
+        focus.wrappedValue = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+    #endif
 
     // MARK: the attached posts
 

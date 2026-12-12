@@ -126,7 +126,11 @@ public final class UnkernelStore {
         let resolvedLLM = llmServer ?? UnkernelLLMServer()
         self.llmServer = resolvedLLM
         self.downloader = downloader
-        self.acp = acp ?? UnkernelACPStore(engine: engine, llmServer: resolvedLLM)
+        self.acp = acp ?? UnkernelACPStore(
+            engine: engine,
+            llmServer: resolvedLLM,
+            threadStore: RunningTests.now ? .inMemory() : UnkernelFxThreadStore()
+        )
         self.snapshot = initialSnapshot
         self.activities = initialActivities
         self.latestRunningMCPActivity = initialActivities.first(where: { $0.running && $0.caller.isMCP })
@@ -182,6 +186,7 @@ public final class UnkernelStore {
             localMcp: mcp,
             relay: relay,
             llmServer: llm,
+            acp: UnkernelACPStore(engine: engine, llmServer: llm, threadStore: .inMemory()),
             deviceId: "preview-device"
         )
     }
@@ -573,6 +578,18 @@ public final class UnkernelStore {
         if status != llmStatus {
             llmStatus = status
         }
+
+        let resolvedModelLabel: String? = switch preset {
+        case .appleLocal:
+            status.appleStatus.available ? "apple local" : nil
+        case .onDeviceMLX:
+            status.mlxStatus.displayName?.lowercased() ?? mlxDescriptor?.displayName.lowercased()
+        case .macLan:
+            status.lanModelName.isEmpty ? nil : "lan · \(status.lanModelName.lowercased())"
+        case .cloud:
+            "cloud"
+        }
+        acp.updateModelContext(preset: preset, modelLabel: resolvedModelLabel)
 
         try? await engine.syncFxSettings(
             preset: preset,
