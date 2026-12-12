@@ -59,20 +59,32 @@ struct LocalModelFileLedgerEntry: Sendable, Codable {
     var taskID: Int?
     var resumeFileName: String?
     var retries: Int
+    /// Optional for backward-compatible decoding of existing `ledger.json` files on disk.
+    /// Tracks whether the in-flight task was started from `resumeData` so a failed resume attempt
+    /// always discards stale CDN `resumeData` and falls back to a fresh Hugging Face `resolve/` request.
+    var usedResumeData: Bool?
 }
 
 // MARK: - Download Manager Actor (Off-Main)
 
 /// Off-main actor managing reliable multi-GB on-device MLX model downloads via
 /// `URLSessionConfiguration.background`, durable ledger persistence, synchronous temp-file
-/// staging, `resumeData` pause/resume, stale-CDN redirect retry, streaming SHA-256 verification,
-/// and atomic staging → installed promotion.
+/// staging, `resumeData` pause/resume, stale-CDN redirect retry with bounded exponential backoff,
+/// streaming SHA-256 verification, and atomic staging → installed promotion.
 public actor LocalModelDownloadManager {
     public static let immediateSessionID = BackgroundSessionID.localModels
     public static let wifiOnlySessionID = BackgroundSessionID.localModelsWifi
     public static let maxFileRetries = 5
     public static let maxConcurrentFilesPerModel = 2
     public static let minimumDiskHeadroomBytes: Int64 = 1_000_000_000 // 1 GB headroom
+    public static let retryBackoffBaseSeconds: Double = 2.0
+    public static let retryBackoffMaxSeconds: Double = 30.0
+
+    public static func defaultRetryDelay(attempt: Int) -> Duration {
+        let clamped = max(1, attempt)
+        let seconds = min(retryBackoffMaxSeconds, retryBackoffBaseSeconds * pow(2.0, Double(clamped - 1)))
+        return .seconds(seconds)
+    }
 
     private let rootDirectory: URL
     private let stagingDirectory: URL
@@ -85,6 +97,8 @@ public actor LocalModelDownloadManager {
     private let backgroundExecution: any LocalModelBackgroundExecution
     private let diskAvailableProvider: @Sendable (URL) -> Int64?
     private let deviceProfileProvider: @Sendable () -> LocalModelDeviceProfile
+    private let retryDelayProvider: @Sendable (Int) -> Duration
+    private let retrySleep: @Sendable (Duration) async throws -> Void
 
     private var bridge: DownloadEventBridge!
     private var immediateSession: (any LocalModelDownloadSession)?
@@ -92,6 +106,7 @@ public actor LocalModelDownloadManager {
 
     private var ledger: LocalModelLedger = LocalModelLedger()
     private var verifyProgressByModel: [String: Double] = [:]
+    private var retryTasks: [String: Task<Void, Never>] = [:]
     private var loadedModelID: String?
     private var didBoot = false
     private var lastProgressPublishByModel: [String: ContinuousClock.Instant] = [:]
@@ -105,7 +120,9 @@ public actor LocalModelDownloadManager {
         manifestFetcher: (any LocalModelManifestFetcher)? = nil,
         backgroundExecution: (any LocalModelBackgroundExecution)? = nil,
         diskAvailableProvider: (@Sendable (URL) -> Int64?)? = nil,
-        deviceProfileProvider: (@Sendable () -> LocalModelDeviceProfile)? = nil
+        deviceProfileProvider: (@Sendable () -> LocalModelDeviceProfile)? = nil,
+        retryDelayProvider: (@Sendable (Int) -> Duration)? = nil,
+        retrySleep: (@Sendable (Duration) async throws -> Void)? = nil
     ) {
         let root = rootDirectory ?? LocalModelDiskHelper.defaultRootDirectory()
         self.rootDirectory = root
@@ -118,6 +135,8 @@ public actor LocalModelDownloadManager {
         self.backgroundExecution = backgroundExecution ?? SystemLocalModelBackgroundExecution()
         self.diskAvailableProvider = diskAvailableProvider ?? { LocalModelDiskHelper.availableDiskBytes(at: $0) }
         self.deviceProfileProvider = deviceProfileProvider ?? { LocalModelDeviceProfile.current() }
+        self.retryDelayProvider = retryDelayProvider ?? { Self.defaultRetryDelay(attempt: $0) }
+        self.retrySleep = retrySleep ?? { try await Task.sleep(for: $0) }
         self.bridge = DownloadEventBridge(stagingDirectory: self.stagingDirectory)
     }
 
@@ -138,7 +157,7 @@ public actor LocalModelDownloadManager {
 
         loadLedgerFromDisk()
         reconcileInstalledDirectories()
-        attachBackgroundSessions(allowsCellular: true)
+        attachBackgroundSessions()
         await reconcileLiveTasksOnLaunch()
         publishSnapshotIfChanged()
     }
@@ -226,11 +245,11 @@ public actor LocalModelDownloadManager {
 
     /// Starts a reliable background download for `modelID`.
     /// - Parameters:
-    ///   - allowsCellular: When `true`, uses the immediate session with cellular allowed.
-    ///   - waitForWiFi: When `true`, schedules on the Wi-Fi-only discretionary background session.
+    ///   - allowsCellular: When `true` (and `waitForWiFi` is `false`), uses the immediate session with cellular allowed.
+    ///   - waitForWiFi: When `true` (or `allowsCellular` is `false`), schedules on the non-discretionary Wi-Fi-only background session.
     public func startDownload(
         modelID: String,
-        allowsCellular: Bool = false,
+        allowsCellular: Bool = true,
         waitForWiFi: Bool = false
     ) async throws {
         MainThreadGuard.assertOffMain()
@@ -240,10 +259,29 @@ public actor LocalModelDownloadManager {
         }
         guard !descriptor.isBuiltIn else { return }
 
-        if let existing = ledger.entries[modelID], existing.phase == .paused {
-            try await resumeDownload(modelID: modelID, allowsCellular: allowsCellular, waitForWiFi: waitForWiFi)
-            return
+        if let existing = ledger.entries[modelID] {
+            switch existing.phase {
+            case .resolving, .downloading, .verifying:
+                return
+            case .paused:
+                try await resumeDownload(modelID: modelID, allowsCellular: allowsCellular, waitForWiFi: waitForWiFi)
+                return
+            case .failed:
+                cancelRetryTasks(for: modelID)
+                let oldSession = sessionFor(entry: existing)
+                for file in existing.files {
+                    if let taskID = file.taskID {
+                        oldSession.cancel(taskID: taskID)
+                    }
+                    removeResumeFile(file.resumeFileName)
+                }
+            case .available, .installed:
+                break
+            }
         }
+
+        let wifiOnly = waitForWiFi || !allowsCellular
+        let effectiveCellular = !wifiOnly
 
         // Transition immediately to `.resolving` so the UI shows feedback while HF tree API answers.
         ledger.entries[modelID] = LocalModelLedgerEntry(
@@ -251,8 +289,8 @@ public actor LocalModelDownloadManager {
             repoID: descriptor.repoID,
             revision: descriptor.pinnedRevision,
             phase: .resolving,
-            waitingForWiFi: waitForWiFi,
-            allowsCellular: allowsCellular,
+            waitingForWiFi: wifiOnly,
+            allowsCellular: effectiveCellular,
             files: [],
             installedBytes: 0,
             errorMessage: nil
@@ -276,6 +314,7 @@ public actor LocalModelDownloadManager {
             }
 
             let modelStaging = stagingDirectory.appendingPathComponent(safeFolderName(modelID), isDirectory: true)
+            try? FileManager.default.removeItem(at: modelStaging)
             try LocalModelDiskHelper.ensureDirectoryExcludedFromBackup(modelStaging)
 
             let fileEntries = manifest.files.map { file in
@@ -288,7 +327,8 @@ public actor LocalModelDownloadManager {
                     status: .pending,
                     taskID: nil,
                     resumeFileName: nil,
-                    retries: 0
+                    retries: 0,
+                    usedResumeData: false
                 )
             }
 
@@ -297,18 +337,44 @@ public actor LocalModelDownloadManager {
                 repoID: manifest.repoID,
                 revision: manifest.revision,
                 phase: .downloading,
-                waitingForWiFi: waitForWiFi,
-                allowsCellular: allowsCellular,
+                waitingForWiFi: wifiOnly,
+                allowsCellular: effectiveCellular,
                 files: fileEntries,
                 installedBytes: 0,
                 errorMessage: nil
             )
             persistLedger()
+            emitTelemetry(
+                stage: "start",
+                modelID: modelID,
+                values: [
+                    "file_count": .int(fileEntries.count),
+                    "total_mb": .int(Int((Double(manifest.totalBytes) / 1_000_000.0).rounded())),
+                    "wifi_only": .bool(wifiOnly),
+                    "allows_cellular": .bool(effectiveCellular),
+                ]
+            )
             enqueueNextFiles(for: modelID)
             publishSnapshotIfChanged()
         } catch {
+            let nsError = error as NSError
+            var telemetry: [String: TelemetryValue] = [
+                "error_code": .string(UnkernelTelemetry.errorCode(error)),
+                "error_domain": .string(nsError.domain),
+                "error_code_num": .int(nsError.code),
+                "wifi_only": .bool(wifiOnly),
+                "allows_cellular": .bool(effectiveCellular),
+            ]
+            if case let LocalModelDownloadError.httpError(status, _) = error {
+                telemetry["http_status"] = .int(status)
+            }
+            if let reason = LocalModelDownloadFailure.networkUnavailableReasonName(from: error) {
+                telemetry["network_unavailable_reason"] = .string(reason)
+            }
+            emitTelemetry(stage: "manifest_error", modelID: modelID, values: telemetry)
+
             ledger.entries[modelID]?.phase = .failed
-            ledger.entries[modelID]?.errorMessage = error.localizedDescription
+            ledger.entries[modelID]?.errorMessage = Self.userFacingManifestErrorMessage(error)
             persistLedger()
             publishSnapshotIfChanged()
             throw error
@@ -323,6 +389,7 @@ public actor LocalModelDownloadManager {
               entry.phase == .downloading || entry.phase == .resolving
         else { return }
 
+        cancelRetryTasks(for: modelID)
         let session = sessionFor(entry: entry)
         entry.phase = .paused
         entry.errorMessage = nil
@@ -336,6 +403,7 @@ public actor LocalModelDownloadManager {
                 }
             }
             entry.files[idx].taskID = nil
+            entry.files[idx].usedResumeData = false
             entry.files[idx].status = .paused
         }
 
@@ -353,10 +421,12 @@ public actor LocalModelDownloadManager {
         MainThreadGuard.assertOffMain()
         if !didBoot { await boot() }
         guard var entry = ledger.entries[modelID] else {
-            try await startDownload(modelID: modelID, allowsCellular: allowsCellular ?? false, waitForWiFi: waitForWiFi ?? false)
+            try await startDownload(modelID: modelID, allowsCellular: allowsCellular ?? true, waitForWiFi: waitForWiFi ?? false)
             return
         }
         guard entry.phase == .paused || entry.phase == .failed else { return }
+
+        cancelRetryTasks(for: modelID)
 
         if entry.files.isEmpty {
             try await startDownload(
@@ -369,13 +439,23 @@ public actor LocalModelDownloadManager {
 
         if let allowsCellular { entry.allowsCellular = allowsCellular }
         if let waitForWiFi { entry.waitingForWiFi = waitForWiFi }
+        let wifiOnly = entry.waitingForWiFi || !entry.allowsCellular
+        entry.waitingForWiFi = wifiOnly
+        entry.allowsCellular = !wifiOnly
         entry.phase = .downloading
         entry.errorMessage = nil
 
         for idx in entry.files.indices where entry.files[idx].status == .paused || entry.files[idx].status == .failed {
+            if entry.files[idx].status == .failed {
+                // Failed shards always retry fresh from the canonical Hugging Face URL.
+                removeResumeFile(entry.files[idx].resumeFileName)
+                entry.files[idx].resumeFileName = nil
+                entry.files[idx].bytesWritten = 0
+            }
             entry.files[idx].status = .pending
             entry.files[idx].retries = 0
             entry.files[idx].taskID = nil
+            entry.files[idx].usedResumeData = false
         }
 
         ledger.entries[modelID] = entry
@@ -388,6 +468,7 @@ public actor LocalModelDownloadManager {
     public func cancelDownload(modelID: String) async {
         MainThreadGuard.assertOffMain()
         if !didBoot { await boot() }
+        cancelRetryTasks(for: modelID)
         if let entry = ledger.entries[modelID] {
             let session = sessionFor(entry: entry)
             for file in entry.files {
@@ -421,28 +502,30 @@ public actor LocalModelDownloadManager {
 
     // MARK: - Internal Session Queueing
 
-    private func attachBackgroundSessions(allowsCellular: Bool) {
+    private func attachBackgroundSessions() {
         if immediateSession == nil {
             immediateSession = transport.session(
                 identifier: Self.immediateSessionID,
-                allowsCellular: allowsCellular,
+                allowsCellular: true,
                 discretionary: false,
                 events: bridge
             )
         }
         if wifiSession == nil {
+            // Non-discretionary Wi-Fi-only session: starts immediately when on Wi-Fi (never stalls waiting
+            // for power/idle), and waits for Wi-Fi without touching cellular when off Wi-Fi.
             wifiSession = transport.session(
                 identifier: Self.wifiOnlySessionID,
                 allowsCellular: false,
-                discretionary: true,
+                discretionary: false,
                 events: bridge
             )
         }
     }
 
     private func sessionFor(entry: LocalModelLedgerEntry) -> any LocalModelDownloadSession {
-        attachBackgroundSessions(allowsCellular: entry.allowsCellular)
-        if entry.waitingForWiFi, let wifi = wifiSession {
+        attachBackgroundSessions()
+        if entry.waitingForWiFi || !entry.allowsCellular, let wifi = wifiSession {
             return wifi
         }
         return immediateSession!
@@ -460,18 +543,27 @@ public actor LocalModelDownloadManager {
             let file = entry.files[idx]
             let label = Self.taskLabel(modelID: modelID, filePath: file.path)
 
-            if let resumeName = file.resumeFileName, let resumeData = loadResumeData(resumeName) {
+            // Do not bypass a scheduled exponential backoff timer for this shard.
+            if retryTasks[label] != nil {
+                continue
+            }
+
+            if let resumeName = file.resumeFileName, let resumeData = loadResumeData(resumeName), !resumeData.isEmpty {
                 let taskID = session.resume(resumeData, label: label, expectedBytes: file.expectedBytes)
                 removeResumeFile(resumeName)
                 entry.files[idx].resumeFileName = nil
                 entry.files[idx].taskID = taskID
+                entry.files[idx].usedResumeData = true
                 entry.files[idx].status = .downloading
                 activeCount += 1
             } else if let url = URL(string: file.urlString) {
+                removeResumeFile(file.resumeFileName)
+                entry.files[idx].resumeFileName = nil
                 var req = URLRequest(url: url)
                 req.setValue("Cobalt/1.0 (Apple; MLX)", forHTTPHeaderField: "User-Agent")
                 let taskID = session.start(req, label: label, expectedBytes: file.expectedBytes)
                 entry.files[idx].taskID = taskID
+                entry.files[idx].usedResumeData = false
                 entry.files[idx].status = .downloading
                 activeCount += 1
             } else {
@@ -483,14 +575,83 @@ public actor LocalModelDownloadManager {
         persistLedger()
     }
 
+    private func scheduleRetry(modelID: String, filePath: String, delay: Duration) {
+        let label = Self.taskLabel(modelID: modelID, filePath: filePath)
+        retryTasks[label]?.cancel()
+        let sleepFn = retrySleep
+        retryTasks[label] = Task { [weak self] in
+            do {
+                try await sleepFn(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.executeScheduledRetry(modelID: modelID, filePath: filePath, label: label)
+        }
+    }
+
+    private func executeScheduledRetry(modelID: String, filePath: String, label: String) {
+        retryTasks.removeValue(forKey: label)
+        guard let entry = ledger.entries[modelID],
+              entry.phase == .downloading,
+              let idx = entry.files.firstIndex(where: { $0.path == filePath }),
+              entry.files[idx].status == .pending
+        else { return }
+        enqueueNextFiles(for: modelID)
+        publishSnapshotIfChanged()
+    }
+
+    private func cancelRetryTasks(for modelID: String) {
+        let prefix = "\(modelID)|"
+        let matching = retryTasks.keys.filter { $0.hasPrefix(prefix) }
+        for key in matching {
+            retryTasks[key]?.cancel()
+            retryTasks.removeValue(forKey: key)
+        }
+    }
+
+    private func pauseOtherInFlightFiles(modelID: String, excludingPath: String) async {
+        guard let entry = ledger.entries[modelID] else { return }
+        let session = sessionFor(entry: entry)
+        let targets: [(path: String, taskID: Int)] = entry.files.compactMap { file in
+            guard file.path != excludingPath, file.status == .downloading, let taskID = file.taskID else { return nil }
+            return (file.path, taskID)
+        }
+        guard !targets.isEmpty else { return }
+
+        for target in targets {
+            let resumeData = await session.pause(taskID: target.taskID)
+            guard var current = ledger.entries[modelID],
+                  current.phase == .failed,
+                  let idx = current.files.firstIndex(where: { $0.path == target.path }),
+                  current.files[idx].taskID == target.taskID
+            else { continue }
+
+            if let resumeData, !resumeData.isEmpty {
+                removeResumeFile(current.files[idx].resumeFileName)
+                current.files[idx].resumeFileName = saveResumeData(resumeData, modelID: modelID, filePath: target.path)
+            }
+            current.files[idx].taskID = nil
+            current.files[idx].usedResumeData = false
+            current.files[idx].status = .paused
+            ledger.entries[modelID] = current
+        }
+        persistLedger()
+        publishSnapshotIfChanged()
+    }
+
     // MARK: - Delegate Callbacks (called via DownloadEventBridge)
 
-    fileprivate func handleProgress(label: String, bytesWritten: Int64, totalExpected: Int64) {
+    fileprivate func handleProgress(taskID: Int, label: String, bytesWritten: Int64, totalExpected: Int64) {
         guard let (modelID, path) = Self.parseTaskLabel(label),
               var entry = ledger.entries[modelID],
               entry.phase == .downloading,
               let idx = entry.files.firstIndex(where: { $0.path == path })
         else { return }
+
+        if let currentTaskID = entry.files[idx].taskID, currentTaskID != taskID {
+            return
+        }
 
         entry.files[idx].bytesWritten = max(0, bytesWritten)
         if totalExpected > 0, entry.files[idx].expectedBytes <= 0 {
@@ -507,58 +668,170 @@ public actor LocalModelDownloadManager {
         publishSnapshotIfChanged()
     }
 
-    fileprivate func handleStagedFileCompleted(label: String, status: Int, stagedURL: URL?, moveError: String?) async {
+    fileprivate func handleStagedFileCompleted(
+        taskID: Int,
+        label: String,
+        status: Int,
+        incomingURL: URL?,
+        moveError: String?
+    ) async {
         guard let (modelID, path) = Self.parseTaskLabel(label),
               var entry = ledger.entries[modelID],
               let idx = entry.files.firstIndex(where: { $0.path == path })
-        else { return }
-
-        entry.files[idx].taskID = nil
-
-        if let moveError {
-            entry.files[idx].status = .failed
-            entry.phase = .failed
-            entry.errorMessage = moveError
-            ledger.entries[modelID] = entry
-            persistLedger()
-            publishSnapshotIfChanged()
+        else {
+            if let incomingURL { try? FileManager.default.removeItem(at: incomingURL) }
             return
         }
 
-        // Handle non-2xx HTTP status (e.g., expired signed CDN URL on resume -> retry fresh URL).
-        guard (200..<300).contains(status), stagedURL != nil else {
-            if let stagedURL {
-                try? FileManager.default.removeItem(at: stagedURL)
-            }
-            if (status == 403 || status == 410 || status == 416 || status >= 500),
-               entry.files[idx].retries < Self.maxFileRetries {
-                removeResumeFile(entry.files[idx].resumeFileName)
-                entry.files[idx].resumeFileName = nil
-                entry.files[idx].retries += 1
-                entry.files[idx].bytesWritten = 0
-                entry.files[idx].status = .pending
-                ledger.entries[modelID] = entry
-                persistLedger()
-                enqueueNextFiles(for: modelID)
-                publishSnapshotIfChanged()
-                return
-            }
+        // Ignore stale or duplicate completions (e.g. from a cancelled or superseded task).
+        guard entry.phase == .downloading,
+              entry.files[idx].status != .downloaded,
+              entry.files[idx].status != .verified,
+              entry.files[idx].taskID == nil || entry.files[idx].taskID == taskID
+        else {
+            if let incomingURL { try? FileManager.default.removeItem(at: incomingURL) }
+            return
+        }
+
+        let wasResumed = entry.files[idx].usedResumeData ?? false
+        entry.files[idx].taskID = nil
+        entry.files[idx].usedResumeData = false
+
+        if let moveError {
+            if let incomingURL { try? FileManager.default.removeItem(at: incomingURL) }
             entry.files[idx].status = .failed
             entry.phase = .failed
-            entry.errorMessage = "HTTP \(status) while downloading \(path)."
+            entry.errorMessage = moveError
+            cancelRetryTasks(for: modelID)
             ledger.entries[modelID] = entry
             persistLedger()
             publishSnapshotIfChanged()
+            emitTelemetry(
+                stage: "shard_error",
+                modelID: modelID,
+                values: [
+                    "file_path": .string(path),
+                    "file_count": .int(entry.files.count),
+                    "files_completed": .int(entry.filesCompleted),
+                    "retries": .int(entry.files[idx].retries),
+                    "used_resume": .bool(wasResumed),
+                    "http_status": .int(status),
+                    "error_code": .string("stage_move_failed"),
+                    "wifi_only": .bool(entry.waitingForWiFi),
+                ]
+            )
+            await pauseOtherInFlightFiles(modelID: modelID, excludingPath: path)
+            return
+        }
+
+        // Handle non-2xx HTTP status (e.g., expired signed CDN URL on resume, rate limit, or 5xx -> retry fresh URL with backoff).
+        guard (200..<300).contains(status), let incomingURL else {
+            if let incomingURL {
+                try? FileManager.default.removeItem(at: incomingURL)
+            }
+            let retryableHTTP = (status == 403 || status == 408 || status == 410 || status == 416 || status == 429 || status >= 500)
+            removeResumeFile(entry.files[idx].resumeFileName)
+            entry.files[idx].resumeFileName = nil
+            entry.files[idx].bytesWritten = 0
+
+            if retryableHTTP, entry.files[idx].retries < Self.maxFileRetries {
+                entry.files[idx].retries += 1
+                entry.files[idx].status = .pending
+                let attempt = entry.files[idx].retries
+                let delay = retryDelayProvider(attempt)
+                ledger.entries[modelID] = entry
+                persistLedger()
+                emitTelemetry(
+                    stage: "shard_retry",
+                    modelID: modelID,
+                    values: [
+                        "file_path": .string(path),
+                        "file_count": .int(entry.files.count),
+                        "retry": .int(attempt),
+                        "backoff_s": .double(Self.durationSeconds(delay)),
+                        "used_resume": .bool(wasResumed),
+                        "discarded_resume": .bool(true),
+                        "http_status": .int(status),
+                        "wifi_only": .bool(entry.waitingForWiFi),
+                    ]
+                )
+                scheduleRetry(modelID: modelID, filePath: path, delay: delay)
+                publishSnapshotIfChanged()
+                return
+            }
+
+            entry.files[idx].status = .failed
+            entry.phase = .failed
+            entry.errorMessage = Self.userFacingHTTPErrorMessage(path: path, status: status)
+            cancelRetryTasks(for: modelID)
+            ledger.entries[modelID] = entry
+            persistLedger()
+            publishSnapshotIfChanged()
+            emitTelemetry(
+                stage: "shard_error",
+                modelID: modelID,
+                values: [
+                    "file_path": .string(path),
+                    "file_count": .int(entry.files.count),
+                    "files_completed": .int(entry.filesCompleted),
+                    "retries": .int(entry.files[idx].retries),
+                    "used_resume": .bool(wasResumed),
+                    "http_status": .int(status),
+                    "wifi_only": .bool(entry.waitingForWiFi),
+                ]
+            )
+            await pauseOtherInFlightFiles(modelID: modelID, excludingPath: path)
+            return
+        }
+
+        // Promote task-scoped incoming file into the canonical staged file path inside the actor.
+        let dest = stagingDirectory
+            .appendingPathComponent(safeFolderName(modelID), isDirectory: true)
+            .appendingPathComponent(path, isDirectory: false)
+        let parent = dest.deletingLastPathComponent()
+        let fm = FileManager.default
+        do {
+            if !fm.fileExists(atPath: parent.path) {
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            }
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.moveItem(at: incomingURL, to: dest)
+        } catch {
+            try? fm.removeItem(at: incomingURL)
+            let ns = error as NSError
+            entry.files[idx].status = .failed
+            entry.phase = .failed
+            entry.errorMessage = Self.userFacingStageMoveErrorMessage(path: path, error: error)
+            cancelRetryTasks(for: modelID)
+            ledger.entries[modelID] = entry
+            persistLedger()
+            publishSnapshotIfChanged()
+            emitTelemetry(
+                stage: "shard_error",
+                modelID: modelID,
+                values: [
+                    "file_path": .string(path),
+                    "file_count": .int(entry.files.count),
+                    "files_completed": .int(entry.filesCompleted),
+                    "retries": .int(entry.files[idx].retries),
+                    "used_resume": .bool(wasResumed),
+                    "error_domain": .string(ns.domain),
+                    "error_code_num": .int(ns.code),
+                    "error_code": .string("stage_move_failed"),
+                    "wifi_only": .bool(entry.waitingForWiFi),
+                ]
+            )
+            await pauseOtherInFlightFiles(modelID: modelID, excludingPath: path)
             return
         }
 
         entry.files[idx].status = .downloaded
-        if let stagedURL {
-            let actualSize = (try? stagedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? entry.files[idx].expectedBytes
-            entry.files[idx].bytesWritten = max(actualSize, entry.files[idx].expectedBytes)
-            if entry.files[idx].expectedBytes <= 0 {
-                entry.files[idx].expectedBytes = actualSize
-            }
+        let actualSize = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? entry.files[idx].expectedBytes
+        entry.files[idx].bytesWritten = max(actualSize, entry.files[idx].expectedBytes)
+        if entry.files[idx].expectedBytes <= 0 {
+            entry.files[idx].expectedBytes = actualSize
         }
         removeResumeFile(entry.files[idx].resumeFileName)
         entry.files[idx].resumeFileName = nil
@@ -574,58 +847,133 @@ public actor LocalModelDownloadManager {
     }
 
     fileprivate func handleTaskFailed(
+        taskID: Int,
         label: String,
-        status: Int?,
-        domain: String,
-        code: Int,
-        resumeData: Data?
-    ) {
+        failure: LocalModelDownloadFailure
+    ) async {
         guard let (modelID, path) = Self.parseTaskLabel(label),
               var entry = ledger.entries[modelID],
               let idx = entry.files.firstIndex(where: { $0.path == path })
         else { return }
 
-        // User-initiated pause/cancel already updated state; ignore NSURLErrorCancelled.
-        if domain == NSURLErrorDomain && code == NSURLErrorCancelled {
-            if entry.phase == .paused {
-                if let resumeData, !resumeData.isEmpty, entry.files[idx].resumeFileName == nil {
-                    entry.files[idx].resumeFileName = saveResumeData(resumeData, modelID: modelID, filePath: path)
-                    ledger.entries[modelID] = entry
-                    persistLedger()
-                    publishSnapshotIfChanged()
-                }
+        // User-initiated pause already updated state; preserve late resumeData if needed.
+        if entry.phase == .paused {
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled,
+               let resumeData = failure.resumeData, !resumeData.isEmpty,
+               entry.files[idx].resumeFileName == nil {
+                entry.files[idx].resumeFileName = saveResumeData(resumeData, modelID: modelID, filePath: path)
+                ledger.entries[modelID] = entry
+                persistLedger()
+                publishSnapshotIfChanged()
             }
             return
         }
 
-        entry.files[idx].taskID = nil
+        guard entry.phase == .downloading else { return }
 
-        // If HF's signed redirect URL expired (403/410) or range failed (416), discard stale resumeData.
-        let discardResume = (status == 403 || status == 410 || status == 416)
-        if !discardResume, let resumeData, !resumeData.isEmpty {
-            entry.files[idx].resumeFileName = saveResumeData(resumeData, modelID: modelID, filePath: path)
-        } else if discardResume {
+        // Ignore stale failures from an already-superseded task.
+        if let currentTaskID = entry.files[idx].taskID, currentTaskID != taskID {
+            return
+        }
+
+        // Plain user cancel when the shard is no longer marked downloading.
+        if failure.domain == NSURLErrorDomain,
+           failure.code == NSURLErrorCancelled,
+           failure.backgroundTaskCancelledReason == nil,
+           failure.resumeData == nil,
+           entry.files[idx].status != .downloading {
+            return
+        }
+
+        let wasResumed = entry.files[idx].usedResumeData ?? false
+        entry.files[idx].taskID = nil
+        entry.files[idx].usedResumeData = false
+
+        // Discard resumeData whenever:
+        // 1. This task was already a resume attempt (signed HF CDN URL expired or partial temp file invalid), OR
+        // 2. An HTTP 4xx status was returned (403/410/416/etc.), OR
+        // 3. The transport error is not a recoverable transient interruption (e.g. corrupt stream / file missing / POSIX error).
+        let is4xxStatus = failure.status.map { (400..<500).contains($0) } ?? false
+        let shouldDiscardResume = wasResumed || is4xxStatus || !Self.isResumeDataRecoverableError(failure)
+
+        var discardedResume = false
+        if shouldDiscardResume {
+            discardedResume = wasResumed || entry.files[idx].resumeFileName != nil || (failure.resumeData?.isEmpty == false)
             removeResumeFile(entry.files[idx].resumeFileName)
             entry.files[idx].resumeFileName = nil
             entry.files[idx].bytesWritten = 0
+        } else if let resumeData = failure.resumeData, !resumeData.isEmpty {
+            removeResumeFile(entry.files[idx].resumeFileName)
+            entry.files[idx].resumeFileName = saveResumeData(resumeData, modelID: modelID, filePath: path)
         }
 
-        if entry.files[idx].retries < Self.maxFileRetries {
+        let permanentFailure = Self.isPermanentFailure(failure)
+
+        if !permanentFailure, entry.files[idx].retries < Self.maxFileRetries {
             entry.files[idx].retries += 1
             entry.files[idx].status = .pending
+            let attempt = entry.files[idx].retries
+            let delay = retryDelayProvider(attempt)
             ledger.entries[modelID] = entry
             persistLedger()
-            enqueueNextFiles(for: modelID)
+
+            var telemetry: [String: TelemetryValue] = [
+                "file_path": .string(path),
+                "file_count": .int(entry.files.count),
+                "retry": .int(attempt),
+                "backoff_s": .double(Self.durationSeconds(delay)),
+                "used_resume": .bool(wasResumed),
+                "discarded_resume": .bool(discardedResume),
+                "error_domain": .string(failure.domain),
+                "error_code_num": .int(failure.code),
+                "wifi_only": .bool(entry.waitingForWiFi),
+            ]
+            if let status = failure.status {
+                telemetry["http_status"] = .int(status)
+            }
+            if let reason = failure.networkUnavailableReason {
+                telemetry["network_unavailable_reason"] = .string(reason)
+            }
+            if let bgReason = failure.backgroundTaskCancelledReason {
+                telemetry["bg_cancel_reason"] = .string(bgReason)
+            }
+            emitTelemetry(stage: "shard_retry", modelID: modelID, values: telemetry)
+
+            scheduleRetry(modelID: modelID, filePath: path, delay: delay)
             publishSnapshotIfChanged()
             return
         }
 
         entry.files[idx].status = .failed
         entry.phase = .failed
-        entry.errorMessage = "Download failed (\(domain) \(code)) on \(path). Tap resume to continue."
+        entry.errorMessage = Self.userFacingErrorMessage(path: path, failure: failure)
+        cancelRetryTasks(for: modelID)
         ledger.entries[modelID] = entry
         persistLedger()
         publishSnapshotIfChanged()
+
+        var telemetry: [String: TelemetryValue] = [
+            "file_path": .string(path),
+            "file_count": .int(entry.files.count),
+            "files_completed": .int(entry.filesCompleted),
+            "retries": .int(entry.files[idx].retries),
+            "used_resume": .bool(wasResumed),
+            "error_domain": .string(failure.domain),
+            "error_code_num": .int(failure.code),
+            "wifi_only": .bool(entry.waitingForWiFi),
+        ]
+        if let status = failure.status {
+            telemetry["http_status"] = .int(status)
+        }
+        if let reason = failure.networkUnavailableReason {
+            telemetry["network_unavailable_reason"] = .string(reason)
+        }
+        if let bgReason = failure.backgroundTaskCancelledReason {
+            telemetry["bg_cancel_reason"] = .string(bgReason)
+        }
+        emitTelemetry(stage: "shard_error", modelID: modelID, values: telemetry)
+
+        await pauseOtherInFlightFiles(modelID: modelID, excludingPath: path)
     }
 
     // MARK: - Streaming SHA-256 Verification & Atomic Promotion
@@ -680,9 +1028,16 @@ public actor LocalModelDownloadManager {
                 }
             }
 
+            // Remove any leftover task-scoped `.incoming-*.part` files before promoting the folder.
+            let fm = FileManager.default
+            if let contents = try? fm.contentsOfDirectory(at: modelStaging, includingPropertiesForKeys: nil) {
+                for url in contents where url.lastPathComponent.hasPrefix(".incoming-") {
+                    try? fm.removeItem(at: url)
+                }
+            }
+
             // Atomic promotion: .staging/<modelID> → Installed/<modelID>
             let finalDir = installedDirectory.appendingPathComponent(safeFolderName(modelID), isDirectory: true)
-            let fm = FileManager.default
             if fm.fileExists(atPath: finalDir.path) {
                 try fm.removeItem(at: finalDir)
             }
@@ -697,45 +1052,100 @@ public actor LocalModelDownloadManager {
             updated.phase = .installed
             updated.installedBytes = bytesOnDisk
             updated.errorMessage = nil
+            let totalRetries = updated.files.reduce(0) { $0 + $1.retries }
             for idx in updated.files.indices {
                 updated.files[idx].status = .verified
                 removeResumeFile(updated.files[idx].resumeFileName)
                 updated.files[idx].resumeFileName = nil
+                updated.files[idx].usedResumeData = false
             }
             verifyProgressByModel.removeValue(forKey: modelID)
             ledger.entries[modelID] = updated
             persistLedger()
             publishSnapshotIfChanged()
 
+            emitTelemetry(
+                stage: "complete",
+                modelID: modelID,
+                values: [
+                    "ok": .bool(true),
+                    "file_count": .int(updated.files.count),
+                    "installed_mb": .int(Int((Double(bytesOnDisk) / 1_000_000.0).rounded())),
+                    "total_retries": .int(totalRetries),
+                    "wifi_only": .bool(updated.waitingForWiFi),
+                ]
+            )
+
             await backgroundExecution.notifyDownloadReady(modelID: modelID, displayName: displayName)
         } catch let LocalModelDownloadError.checksumMismatch(badFile, expected, actual) {
-            // Re-download only the corrupted shard automatically if retries remain.
+            // Re-download only the corrupted shard automatically with backoff if retries remain.
             verifyProgressByModel.removeValue(forKey: modelID)
             if var updated = ledger.entries[modelID],
                let idx = updated.files.firstIndex(where: { $0.path == badFile }),
                updated.files[idx].retries < Self.maxFileRetries {
                 let badURL = modelStaging.appendingPathComponent(badFile, isDirectory: false)
                 try? FileManager.default.removeItem(at: badURL)
+                removeResumeFile(updated.files[idx].resumeFileName)
+                updated.files[idx].resumeFileName = nil
                 updated.files[idx].retries += 1
                 updated.files[idx].status = .pending
                 updated.files[idx].bytesWritten = 0
+                updated.files[idx].usedResumeData = false
                 updated.phase = .downloading
+                let attempt = updated.files[idx].retries
+                let delay = retryDelayProvider(attempt)
                 ledger.entries[modelID] = updated
                 persistLedger()
-                enqueueNextFiles(for: modelID)
+                emitTelemetry(
+                    stage: "shard_retry",
+                    modelID: modelID,
+                    values: [
+                        "file_path": .string(badFile),
+                        "file_count": .int(updated.files.count),
+                        "retry": .int(attempt),
+                        "backoff_s": .double(Self.durationSeconds(delay)),
+                        "discarded_resume": .bool(true),
+                        "error_code": .string("checksum_mismatch"),
+                        "wifi_only": .bool(updated.waitingForWiFi),
+                    ]
+                )
+                scheduleRetry(modelID: modelID, filePath: badFile, delay: delay)
                 publishSnapshotIfChanged()
                 return
             }
-            ledger.entries[modelID]?.phase = .failed
-            ledger.entries[modelID]?.errorMessage = LocalModelDownloadError.checksumMismatch(
+            let err = LocalModelDownloadError.checksumMismatch(
                 file: badFile,
                 expected: expected,
                 actual: actual
-            ).localizedDescription
+            )
+            emitTelemetry(
+                stage: "verify_error",
+                modelID: modelID,
+                values: [
+                    "file_path": .string(badFile),
+                    "file_count": .int(filesToCheck.count),
+                    "error_code": .string("checksum_mismatch"),
+                    "wifi_only": .bool(entry.waitingForWiFi),
+                ]
+            )
+            ledger.entries[modelID]?.phase = .failed
+            ledger.entries[modelID]?.errorMessage = err.localizedDescription
             persistLedger()
             publishSnapshotIfChanged()
         } catch {
             verifyProgressByModel.removeValue(forKey: modelID)
+            let ns = error as NSError
+            emitTelemetry(
+                stage: "verify_error",
+                modelID: modelID,
+                values: [
+                    "file_count": .int(filesToCheck.count),
+                    "error_code": .string(UnkernelTelemetry.errorCode(error)),
+                    "error_domain": .string(ns.domain),
+                    "error_code_num": .int(ns.code),
+                    "wifi_only": .bool(entry.waitingForWiFi),
+                ]
+            )
             ledger.entries[modelID]?.phase = .failed
             ledger.entries[modelID]?.errorMessage = error.localizedDescription
             persistLedger()
@@ -774,7 +1184,14 @@ public actor LocalModelDownloadManager {
         }
 
         var changed = false
-        for (modelID, var entry) in ledger.entries where entry.phase == .downloading || entry.phase == .verifying {
+        for (modelID, var entry) in ledger.entries {
+            if entry.phase == .resolving {
+                // Process died during manifest resolution before any shards started; clear so user isn't stuck spinning.
+                ledger.entries.removeValue(forKey: modelID)
+                changed = true
+                continue
+            }
+            guard entry.phase == .downloading || entry.phase == .verifying else { continue }
             if entry.phase == .verifying {
                 // Re-run verification cleanly after process death during SHA-256 pass.
                 Task { await self.verifyAndInstall(modelID: modelID) }
@@ -937,6 +1354,147 @@ public actor LocalModelDownloadManager {
         try? FileManager.default.removeItem(at: url)
     }
 
+    // MARK: - Telemetry & Actionable Error Classification
+
+    private func emitTelemetry(stage: String, modelID: String, values: [String: TelemetryValue] = [:]) {
+        let isCurated = LocalModelCatalog.curated.contains(where: { $0.id == modelID })
+        var payload = values
+        payload["stage"] = .string(stage)
+        payload["model_id"] = .string(isCurated ? modelID : "custom")
+        UnkernelTelemetry.capture("local_model_download", payload)
+    }
+
+    private static func durationSeconds(_ duration: Duration) -> Double {
+        let c = duration.components
+        return Double(c.seconds) + Double(c.attoseconds) / 1e18
+    }
+
+    static func isResumeDataRecoverableError(_ failure: LocalModelDownloadFailure) -> Bool {
+        guard failure.domain == NSURLErrorDomain else { return false }
+        switch failure.code {
+        case NSURLErrorTimedOut,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorNotConnectedToInternet,
+             NSURLErrorInternationalRoamingOff,
+             NSURLErrorCallIsActive,
+             NSURLErrorDataNotAllowed:
+            return true
+        case NSURLErrorCancelled:
+            return failure.backgroundTaskCancelledReason != "background_updates_disabled" && failure.resumeData != nil
+        default:
+            return false
+        }
+    }
+
+    static func isPermanentFailure(_ failure: LocalModelDownloadFailure) -> Bool {
+        if failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError {
+            return true
+        }
+        if failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOSPC) {
+            return true
+        }
+        if failure.backgroundTaskCancelledReason == "background_updates_disabled" {
+            return true
+        }
+        if let status = failure.status, status == 401 || status == 404 {
+            return true
+        }
+        return false
+    }
+
+    static func userFacingHTTPErrorMessage(path: String, status: Int) -> String {
+        switch status {
+        case 401, 403:
+            return "Hugging Face rejected \(path) (HTTP \(status)). Tap retry to refresh the download link."
+        case 404:
+            return "File \(path) was not found in this Hugging Face repository (HTTP 404)."
+        case 429:
+            return "Hugging Face rate-limited \(path) (HTTP 429). Wait a moment and tap retry."
+        case 500..<600:
+            return "Hugging Face CDN returned HTTP \(status) on \(path). Tap retry to continue."
+        default:
+            return "Download failed with HTTP \(status) on \(path). Tap retry to continue."
+        }
+    }
+
+    static func userFacingStageMoveErrorMessage(path: String, error: any Error) -> String {
+        let ns = error as NSError
+        if (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError)
+            || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)) {
+            return "Not enough free storage to save \(path). Free up space on this device and tap retry."
+        }
+        return "Could not save \(path) to local storage (\(ns.domain) \(ns.code)). Tap retry to continue."
+    }
+
+    static func userFacingManifestErrorMessage(_ error: any Error) -> String {
+        if let localErr = error as? LocalModelDownloadError {
+            return localErr.localizedDescription
+        }
+        let failure = LocalModelDownloadFailure.from(error: error)
+        return userFacingErrorMessage(path: "model manifest", failure: failure)
+    }
+
+    static func userFacingErrorMessage(path: String, failure: LocalModelDownloadFailure) -> String {
+        if let status = failure.status, !(200..<300).contains(status) {
+            return userFacingHTTPErrorMessage(path: path, status: status)
+        }
+        if let reason = failure.networkUnavailableReason {
+            switch reason {
+            case "constrained", "ultra_constrained":
+                return "Low Data Mode blocked \(path). Tap retry, or turn off Low Data Mode in Settings."
+            case "cellular", "expensive":
+                return "Wi-Fi is required for \(path). Connect to Wi-Fi or allow 5G downloads in model settings."
+            default:
+                break
+            }
+        }
+        if let bgReason = failure.backgroundTaskCancelledReason {
+            switch bgReason {
+            case "background_updates_disabled":
+                return "Background App Refresh is disabled for Capystore. Keep the app open or enable Background App Refresh, then tap retry."
+            case "insufficient_system_resources":
+                return "iOS paused the background download for \(path) due to low battery or system resources. Tap retry to continue."
+            case "user_force_quit":
+                return "Download was interrupted when the app closed on \(path). Tap retry to continue."
+            default:
+                break
+            }
+        }
+        if (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError)
+            || (failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOSPC)) {
+            return "Not enough free storage to save \(path). Free up space on this device and tap retry."
+        }
+        if failure.domain == NSURLErrorDomain {
+            switch failure.code {
+            case NSURLErrorNotConnectedToInternet:
+                return "No internet connection while downloading \(path). Check your network and tap retry."
+            case NSURLErrorTimedOut:
+                return "Connection timed out while downloading \(path). Tap retry to continue."
+            case NSURLErrorNetworkConnectionLost:
+                return "Network connection dropped while downloading \(path). Tap retry to continue."
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                return "Could not reach Hugging Face (DNS error \(failure.code)) for \(path). Check your network and tap retry."
+            case NSURLErrorCannotConnectToHost:
+                return "Could not connect to Hugging Face while downloading \(path). Tap retry to continue."
+            case NSURLErrorSecureConnectionFailed,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid:
+                return "Secure TLS connection to Hugging Face failed (\(failure.code)) on \(path). Check VPN or device clock and tap retry."
+            case NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff:
+                return "Cellular data is restricted for Capystore while downloading \(path). Connect to Wi-Fi or enable cellular data, then tap retry."
+            case NSURLErrorFileDoesNotExist, NSURLErrorResourceUnavailable:
+                return "Temporary download data expired for \(path). Tap retry to restart this file."
+            default:
+                break
+            }
+        }
+        return "Download failed (\(failure.domain) \(failure.code)) on \(path). Tap retry to continue."
+    }
+
     static func taskLabel(modelID: String, filePath: String) -> String {
         "\(modelID)|\(filePath)"
     }
@@ -955,59 +1513,67 @@ public actor LocalModelDownloadManager {
 /// Bridges synchronous `URLSessionDownloadDelegate` callbacks (especially `didFinishDownloadingTo:`,
 /// which MUST move the temporary file before returning) onto `LocalModelDownloadManager`.
 private final class DownloadEventBridge: LocalModelDownloadEvents, @unchecked Sendable {
+    private struct WeakManager {
+        weak var manager: LocalModelDownloadManager?
+    }
+
     private let stagingDirectory: URL
-    private let managerBox = Mutex<LocalModelDownloadManager?>(nil)
+    private let managerBox = Mutex<WeakManager>(WeakManager())
 
     init(stagingDirectory: URL) {
         self.stagingDirectory = stagingDirectory
     }
 
     func attach(manager: LocalModelDownloadManager) {
-        managerBox.withLock { $0 = manager }
+        managerBox.withLock { $0.manager = manager }
     }
 
     func progress(sessionID: String, taskID: Int, label: String, bytesWritten: Int64, totalExpected: Int64) {
-        guard let manager = managerBox.withLock({ $0 }) else { return }
+        guard let manager = managerBox.withLock({ $0.manager }) else { return }
         Task {
-            await manager.handleProgress(label: label, bytesWritten: bytesWritten, totalExpected: totalExpected)
+            await manager.handleProgress(taskID: taskID, label: label, bytesWritten: bytesWritten, totalExpected: totalExpected)
         }
     }
 
     func finished(sessionID: String, taskID: Int, label: String, status: Int, tempFile: URL) {
-        guard let manager = managerBox.withLock({ $0 }) else { return }
+        guard let manager = managerBox.withLock({ $0.manager }) else { return }
         guard let (modelID, filePath) = LocalModelDownloadManager.parseTaskLabel(label) else { return }
 
         // CRITICAL iOS rule: move `tempFile` synchronously BEFORE returning from `didFinishDownloadingTo:`.
-        var stagedURL: URL?
+        // Move to a task-scoped `.incoming-<taskID>-<uuid>.part` file so a stale task can never overwrite
+        // an already-staged shard; the actor validates `taskID` and promotes it atomically.
+        var incomingURL: URL?
         var moveError: String?
         if (200..<300).contains(status) {
             let safeModel = modelID.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-            let dest = stagingDirectory
-                .appendingPathComponent(safeModel, isDirectory: true)
-                .appendingPathComponent(filePath, isDirectory: false)
-            let parent = dest.deletingLastPathComponent()
+            let modelStaging = stagingDirectory.appendingPathComponent(safeModel, isDirectory: true)
+            let tempDest = modelStaging.appendingPathComponent(
+                ".incoming-\(taskID)-\(UUID().uuidString.prefix(8)).part",
+                isDirectory: false
+            )
             let fm = FileManager.default
             do {
-                if !fm.fileExists(atPath: parent.path) {
-                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                if !fm.fileExists(atPath: modelStaging.path) {
+                    try fm.createDirectory(at: modelStaging, withIntermediateDirectories: true)
                 }
-                if fm.fileExists(atPath: dest.path) {
-                    try fm.removeItem(at: dest)
+                if fm.fileExists(atPath: tempDest.path) {
+                    try fm.removeItem(at: tempDest)
                 }
-                try fm.moveItem(at: tempFile, to: dest)
-                stagedURL = dest
+                try fm.moveItem(at: tempFile, to: tempDest)
+                incomingURL = tempDest
             } catch {
-                moveError = "Failed to stage \(filePath): \(error.localizedDescription)"
+                moveError = LocalModelDownloadManager.userFacingStageMoveErrorMessage(path: filePath, error: error)
             }
         }
 
-        let capturedStaged = stagedURL
+        let capturedIncoming = incomingURL
         let capturedError = moveError
         Task {
             await manager.handleStagedFileCompleted(
+                taskID: taskID,
                 label: label,
                 status: status,
-                stagedURL: capturedStaged,
+                incomingURL: capturedIncoming,
                 moveError: capturedError
             )
         }
@@ -1017,19 +1583,14 @@ private final class DownloadEventBridge: LocalModelDownloadEvents, @unchecked Se
         sessionID: String,
         taskID: Int,
         label: String,
-        status: Int?,
-        domain: String,
-        code: Int,
-        resumeData: Data?
+        failure: LocalModelDownloadFailure
     ) {
-        guard let manager = managerBox.withLock({ $0 }) else { return }
+        guard let manager = managerBox.withLock({ $0.manager }) else { return }
         Task {
             await manager.handleTaskFailed(
+                taskID: taskID,
                 label: label,
-                status: status,
-                domain: domain,
-                code: code,
-                resumeData: resumeData
+                failure: failure
             )
         }
     }

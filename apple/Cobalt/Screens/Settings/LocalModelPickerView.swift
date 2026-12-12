@@ -324,6 +324,36 @@ struct LocalModelPickerView: View {
                     vmRunning: isUnkernelVMRunning
                 )
 
+                if item.phase == .failed, let err = item.errorMessage, !err.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(CobaltColor.errorText)
+                            Text(err.lowercased())
+                                .font(CobaltType.captionSmall)
+                                .foregroundStyle(CobaltColor.errorText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 8) {
+                            Button("retry") {
+                                Task { await store.resumeDownload(modelID: item.id) }
+                            }
+                            .font(CobaltType.badge)
+                            .buttonStyle(.borderedProminent)
+                            .tint(CobaltColor.collection)
+
+                            Button("clear", role: .destructive) {
+                                Task { await store.cancelDownload(modelID: item.id) }
+                            }
+                            .font(CobaltType.badge)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(12)
+                    .background(CobaltColor.error.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(CobaltColor.errorText.opacity(0.3), lineWidth: 1))
+                }
+
                 // Manifest & Runtime Details
                 VStack(alignment: .leading, spacing: 8) {
                     Text("manifest & runtime")
@@ -333,7 +363,7 @@ struct LocalModelPickerView: View {
                     inspectorKV("repo", desc.repoID)
                     inspectorKV("runtime", desc.parserHint)
                     inspectorKV("license", desc.licenseLabel)
-                    inspectorKV("background api", "…bg.local-models")
+                    inspectorKV("background api", item.waitingForWiFi ? "…bg.local-models.wifi" : "…bg.local-models")
                     inspectorKV("icloud backup", "excluded = true")
                     if let rev = item.resolvedRevision {
                         inspectorKV("pinned rev", String(rev.prefix(12)))
@@ -490,10 +520,11 @@ struct LocalModelPickerView: View {
         if !model.settings.localModelAllowCellular && descriptor.estimatedDownloadBytes >= 1_000_000_000 {
             cellularPromptModel = descriptor
         } else {
+            let allowsCellular = model.settings.localModelAllowCellular || descriptor.estimatedDownloadBytes < 1_000_000_000
             Task {
                 await store.startDownload(
                     modelID: descriptor.id,
-                    allowsCellular: model.settings.localModelAllowCellular,
+                    allowsCellular: allowsCellular,
                     waitForWiFi: false
                 )
             }
@@ -692,7 +723,7 @@ private struct LocalModelRowView: View {
 
             case .paused, .failed:
                 Button(action: onResume) {
-                    Text("resume")
+                    Text(item.phase == .failed ? "retry" : "resume")
                         .font(CobaltType.badge)
                         .foregroundStyle(CobaltColor.collection)
                         .padding(.horizontal, 12)
@@ -742,9 +773,15 @@ private struct LocalModelRowView: View {
         VStack(alignment: .leading, spacing: 5) {
             switch item.phase {
             case .resolving:
-                Text("resolving hugging face manifest…")
-                    .font(CobaltType.badge)
-                    .foregroundStyle(CobaltColor.linkBlue)
+                HStack {
+                    Text("resolving hugging face manifest…")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.linkBlue)
+                    Spacer()
+                    Button("cancel", role: .destructive, action: onCancel)
+                        .font(CobaltType.badge)
+                        .buttonStyle(.borderless)
+                }
 
             case .downloading:
                 HStack {
@@ -761,7 +798,7 @@ private struct LocalModelRowView: View {
                 ProgressView(value: item.downloadProgress)
                     .tint(CobaltColor.linkBlue)
                 HStack {
-                    Text(item.waitingForWiFi ? "● queued for wi-fi · background session" : "● background session · safe to leave app")
+                    Text(item.waitingForWiFi ? "● wi-fi only · background session" : "● background session · safe to leave app")
                         .font(CobaltType.badge)
                         .foregroundStyle(CobaltColor.success)
                     Spacer()
@@ -797,12 +834,16 @@ private struct LocalModelRowView: View {
                 }
 
             case .failed:
-                HStack(alignment: .top) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(CobaltColor.errorText)
+                        .padding(.top, 1)
                     Text((item.errorMessage ?? "download failed").lowercased())
                         .font(CobaltType.badge)
                         .foregroundStyle(CobaltColor.errorText)
                         .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                    Spacer(minLength: 6)
                     Button("clear", role: .destructive, action: onCancel)
                         .font(CobaltType.badge)
                         .buttonStyle(.borderless)

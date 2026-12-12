@@ -9,7 +9,7 @@ enum BackgroundSessionID {
     static let upload = prefix + "upload"
     /// Multi-GB on-device MLX model downloads (`LocalModelDownloadManager`).
     static let localModels = prefix + "local-models"
-    /// Discretionary Wi-Fi-only on-device MLX model downloads ("wait for wi-fi").
+    /// Non-discretionary Wi-Fi-only on-device MLX model downloads ("wait for wi-fi").
     static let localModelsWifi = prefix + "local-models.wifi"
     static func share(job: UUID) -> String { prefix + "share." + job.uuidString.lowercased() }
 
