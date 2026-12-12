@@ -552,9 +552,19 @@ export type TranscriptAnswer = {
     model: string | null;
     updated_at: number | null;
     lines: TranscriptLineOut[];
+    generated?: boolean;
+    note?: string;
 };
 
 export class TranscriptNotFound extends Error {}
+
+export type EnsureTranscriptDeps = {
+    db: D1Database;
+    originals: ReadBucket;
+    transcriber: Transcriber | null;
+    now: () => number;
+    probe?: (postKey: string) => Promise<{ ok: boolean; state?: string }>;
+};
 
 // The transcript of one post (`words: false` leaves the words out; `from`/`to` keep the lines that overlap them).
 export async function transcriptOf(
@@ -597,4 +607,67 @@ export async function transcriptOf(
             ...(opts.words === false ? {} : { words: l.w.map((w) => ({ text: w.t, start: w.s, end: w.e })) }),
         })),
     };
+}
+
+// Reads a post's transcript, and when it is still pending (not probed yet, or probed and waiting for the 15-minute
+// cron), runs the probe (via the Durable Object) and transcriber on the fly so the caller gets the lines right away.
+// Throws TranscriptNotFound when the post does not exist.
+export async function ensureTranscript(
+    d: EnsureTranscriptDeps,
+    key: string,
+    opts: { words?: boolean; from?: number; to?: number } = {},
+): Promise<TranscriptAnswer> {
+    const soundOn = !!d.transcriber;
+    const initial = await transcriptOf({ db: d.db, soundOn }, key, opts);
+    if (initial.state !== "pending" || !d.transcriber) return initial;
+
+    const leads = await postLeads(d.db, key);
+    const post = leads.get(key);
+    if (!post) throw new TranscriptNotFound(key);
+
+    let about: AboutRow | null = null;
+    try {
+        about = await d.db.prepare("SELECT * FROM media_about WHERE post_key = ?1").bind(key).first<AboutRow>();
+    } catch (e) {
+        if (/no such table/i.test(String(e))) return { ...initial, note: "transcript storage is not ready yet" };
+        throw e;
+    }
+
+    const readyForLead = (a: AboutRow | null) => !!a && a.item_id === post.lead.id && a.probe_state === "done";
+    if (!readyForLead(about)) {
+        if (!d.probe) return { ...initial, note: "audio has not been extracted yet; retry shortly" };
+        const pr = await d.probe(key).catch(() => ({ ok: false as const, state: undefined }));
+        if (!pr.ok) {
+            const after = await transcriptOf({ db: d.db, soundOn }, key, opts);
+            return after.state === "pending" ? { ...after, note: "audio extraction is temporarily unavailable; retry shortly" } : after;
+        }
+        if (pr.state === "busy") {
+            const after = await transcriptOf({ db: d.db, soundOn }, key, opts);
+            return after.state === "pending"
+                ? { ...after, note: "the media helper is busy; audio extraction is queued next — retry shortly" }
+                : after;
+        }
+        about = await d.db.prepare("SELECT * FROM media_about WHERE post_key = ?1").bind(key).first<AboutRow>();
+        if (!readyForLead(about)) {
+            const after = await transcriptOf({ db: d.db, soundOn }, key, opts);
+            return after.state === "pending" ? { ...after, note: "audio extraction failed transiently; retry shortly" } : after;
+        }
+    }
+
+    if (!about!.has_audio) return await transcriptOf({ db: d.db, soundOn }, key, opts);
+
+    // A concurrent request (or the cron) may have transcribed this probe while we waited for it.
+    let existing: TranscriptRow | null = null;
+    try {
+        existing = await heardTranscript(d.db, about!, transcriptModel(d.transcriber.model));
+    } catch (e) {
+        if (/no such table/i.test(String(e))) return { ...initial, note: "transcript storage is not ready yet" };
+        throw e;
+    }
+    if (existing) return await transcriptOf({ db: d.db, soundOn }, key, opts);
+
+    const heard = await hearOne(d.db, d.originals, d.transcriber, about!, d.now);
+    const after = await transcriptOf({ db: d.db, soundOn }, key, opts);
+    if (heard !== null) return { ...after, generated: true };
+    return after.state === "pending" ? { ...after, note: "transcription failed transiently; retry shortly" } : after;
 }

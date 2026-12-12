@@ -12,6 +12,7 @@ import {
     LINE_MAX_CHARS,
     LINE_MAX_SECONDS,
     MAX_WORDS,
+    ensureTranscript,
     indexMoments,
     linesOf,
     momentsOf,
@@ -580,5 +581,127 @@ describe("the speech model switch (47.1)", () => {
             "assemblyai",
         )!;
         expect((await t.transcribe(new Uint8Array(1))).lines!.map((l) => l.t)).toEqual(["yes", "no"]);
+    });
+});
+
+describe("on-the-fly transcription (ensureTranscript + generate=1)", () => {
+    it("transcribes an already-probed pending post without calling probe, and caches the result", async () => {
+        const w = world();
+        w.probed("postProbed");
+        const probe = vi.fn(async () => ({ ok: true, state: "done" }));
+        const r1 = await ensureTranscript({ db: w.d.db, originals: w.originals, transcriber: w.whisper, now: w.now, probe }, "postProbed");
+        expect(probe).not.toHaveBeenCalled();
+        expect(w.whisper.calls).toBe(1);
+        expect(r1).toMatchObject({ post_key: "postProbed", state: "done", generated: true, language: "en" });
+        expect(r1.lines).toHaveLength(3);
+        expect(aboutOf(w.db, "postProbed").transcript).toContain("fox in first class");
+        expect(transcriptRow(w.db, "postProbed").state).toBe("done");
+
+        // Second call hits the stored transcript directly without calling Whisper again.
+        const r2 = await ensureTranscript({ db: w.d.db, originals: w.originals, transcriber: w.whisper, now: w.now, probe }, "postProbed");
+        expect(w.whisper.calls).toBe(1);
+        expect(r2.state).toBe("done");
+        expect(r2.generated).toBeUndefined();
+    });
+
+    it("probes an unprobed brand-new video first, then transcribes it in one pass", async () => {
+        const w = world();
+        const itemId = addFile(w.db, { session_id: "postFresh" });
+        const probe = vi.fn(async (postKey: string) => {
+            expect(postKey).toBe("postFresh");
+            setAbout(w.db, "postFresh", itemId, { probe_state: "done", has_audio: 1, probe_at: w.now() });
+            w.originals.objects.set(`about/${itemId}/audio.mp3`, { bytes: Uint8Array.from([0x49, 0x44, 0x33]), contentType: "audio/mpeg", meta: {} });
+            return { ok: true, state: "done" };
+        });
+        const r = await ensureTranscript({ db: w.d.db, originals: w.originals, transcriber: w.whisper, now: w.now, probe }, "postFresh", { words: false, from: 4, to: 8 });
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(w.whisper.calls).toBe(1);
+        expect(r).toMatchObject({ post_key: "postFresh", state: "done", generated: true, language: "en" });
+        expect(r.lines).toEqual([{ start: 4.1, end: 7.9, text: "sir, you cannot bring the tail into the cabin." }]);
+    });
+
+    it("handles silent videos, helper busy, no_speech, and AI off cleanly", async () => {
+        const w = world();
+        const silentId = addFile(w.db, { session_id: "postMute" });
+        const rMute = await ensureTranscript(
+            {
+                db: w.d.db,
+                originals: w.originals,
+                transcriber: w.whisper,
+                now: w.now,
+                probe: async () => {
+                    setAbout(w.db, "postMute", silentId, { probe_state: "done", has_audio: 0, probe_at: w.now() });
+                    return { ok: true, state: "done" };
+                },
+            },
+            "postMute",
+        );
+        expect(rMute.state).toBe("no_sound");
+        expect(w.whisper.calls).toBe(0);
+
+        addFile(w.db, { session_id: "postBusy" });
+        const rBusy = await ensureTranscript(
+            { db: w.d.db, originals: w.originals, transcriber: w.whisper, now: w.now, probe: async () => ({ ok: true, state: "busy" }) },
+            "postBusy",
+        );
+        expect(rBusy.state).toBe("pending");
+        expect(rBusy.note).toMatch(/busy/i);
+
+        w.probed("postMusic");
+        const emptyAi = whisperFrom({ run: async () => ({ text: "" }) })!;
+        const rMusic = await ensureTranscript({ db: w.d.db, originals: w.originals, transcriber: emptyAi, now: w.now }, "postMusic");
+        expect(rMusic).toMatchObject({ state: "no_speech", generated: true, lines: [] });
+
+        addFile(w.db, { session_id: "postOff" });
+        const probeOff = vi.fn(async () => ({ ok: true, state: "done" }));
+        const rOff = await ensureTranscript({ db: w.d.db, originals: w.originals, transcriber: null, now: w.now, probe: probeOff }, "postOff");
+        expect(rOff.state).toBe("off");
+        expect(probeOff).not.toHaveBeenCalled();
+    });
+
+    it("GET /library/transcript?key=...&generate=1 probes via DO and transcribes via Workers AI", async () => {
+        const w = world();
+        const itemId = addFile(w.db, { session_id: "postHttp" });
+        w.db.raw.prepare("INSERT INTO api_keys (id, name, key_hash, prefix, created_at) VALUES ('k', 'me', ?, '0b5f2c3e', 1)").run(await hashKey(CLIENT));
+        const doCalls: string[] = [];
+        const env = {
+            API_URL: `${API}/`,
+            CORS_URL: "https://cobalt.capybaraharmony.com",
+            COBALT_API_KEY: INTERNAL,
+            DB: w.d.db,
+            ORIGINALS: w.originals,
+            MEDIA: w.media,
+            MEDIA_BASE_URL: MEDIA,
+            TRANSCRIBE_MODEL: "whisper",
+            AI: { run: async () => whisperAnswer([[0.5, 2.5, "generated on demand"]]) },
+        } as WorkerEnv;
+        const container = {
+            fetch: async (req: Request) => {
+                const u = new URL(req.url);
+                doCalls.push(`${req.method} ${u.pathname}${u.search}`);
+                if (u.pathname === "/about/probe") {
+                    setAbout(w.db, "postHttp", itemId, { probe_state: "done", has_audio: 1, probe_at: w.now() });
+                    w.originals.objects.set(`about/${itemId}/audio.mp3`, { bytes: Uint8Array.from([0x49, 0x44, 0x33]), contentType: "audio/mpeg", meta: {} });
+                    return Response.json({ status: "success", state: "done", item_id: itemId, has_audio: true, probe_at: w.now() });
+                }
+                return new Response("unexpected", { status: 500 });
+            },
+        };
+        const call = (path: string) =>
+            handleRequest(new Request(`${API}${path}`, { headers: { authorization: `Api-Key ${CLIENT}` } }), env, container, { now: w.now });
+
+        // Without generate=1: fast read-only pending, never hits DO.
+        const before = (await (await call("/library/transcript?key=postHttp")).json()) as any;
+        expect(before.state).toBe("pending");
+        expect(doCalls).toEqual([]);
+
+        // Bad generate flag -> 400.
+        expect((await call("/library/transcript?key=postHttp&generate=maybe")).status).toBe(400);
+
+        // With generate=1: probes via DO, transcribes via AI, returns done + generated: true.
+        const gen = (await (await call("/library/transcript?key=postHttp&generate=1")).json()) as any;
+        expect(doCalls).toEqual(["POST /about/probe?key=postHttp"]);
+        expect(gen).toMatchObject({ status: "success", post_key: "postHttp", state: "done", generated: true, language: "en" });
+        expect(gen.lines.map((l: any) => l.text)).toEqual(["generated on demand"]);
     });
 });

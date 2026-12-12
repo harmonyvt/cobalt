@@ -230,6 +230,40 @@ export async function syncAboutRows(
     return out;
 }
 
+// Ensures one live post has a fresh `media_about` row matching its current lead file (without scanning the whole
+// library). Returns null when the post does not exist or was deleted. Throws before migration 0022.
+export async function syncAboutRow(
+    db: D1Database,
+    postKey: string,
+    now: number,
+    bucket?: { delete(key: string): Promise<unknown> },
+): Promise<AboutRow | null> {
+    const leads = await postLeads(db, postKey);
+    const post = leads.get(postKey);
+    if (!post) return null;
+    const { lead } = post;
+    const state: ProbeState = probeable(lead.content_type) ? "pending" : "none";
+    const had = await db.prepare("SELECT * FROM media_about WHERE post_key = ?1").bind(postKey).first<AboutRow>();
+    if (!had) {
+        await db
+            .prepare("INSERT OR IGNORE INTO media_about (post_key, item_id, probe_state, updated_at) VALUES (?1, ?2, ?3, ?4)")
+            .bind(postKey, lead.id, state, now)
+            .run();
+    } else if (had.item_id !== lead.id) {
+        await db
+            .prepare(
+                `UPDATE media_about SET item_id = ?2, probe_state = ?3, probe_at = NULL, probe_attempts = 0, frames = 0, has_audio = 0,
+                        transcript = NULL, language = NULL, updated_at = ?4 WHERE post_key = ?1`,
+            )
+            .bind(postKey, lead.id, state, now)
+            .run();
+        await deleteAboutObjects(bucket, had.item_id);
+    } else {
+        return had;
+    }
+    return (await db.prepare("SELECT * FROM media_about WHERE post_key = ?1").bind(postKey).first<AboutRow>()) ?? null;
+}
+
 // ---- the words, for the search inputs -------------------------------------------------------------------------------
 
 export type AboutWords = { sentence: string | null; tags: string[]; sound_tags: string[]; transcript: string | null };

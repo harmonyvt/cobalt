@@ -31,7 +31,7 @@ enum Endpoints {
         APIEndpoint(op: "library.about.set", method: "PATCH", path: "/library/about", auth: .key)
     }
 
-    /// `GET /library/transcript` (op `library.transcript`, auth key_or_service): What is said in a video, line by line with times (start/end in seconds, timecode: the start as m:ss to cite; from/to: only that part). state says why there are no lines.
+    /// `GET /library/transcript` (op `library.transcript`, auth key_or_service): What is said in a video, line by line with times (start/end in seconds, timecode: the start as m:ss to cite; from/to: only that part). state says why there are no lines. When state is pending, pass generate: true to extract the audio (if not probed yet) and transcribe on the fly instead of waiting for the 15-minute cron.
     static func libraryTranscript() -> APIEndpoint<LibraryTranscriptResponse> {
         APIEndpoint(op: "library.transcript", method: "GET", path: "/library/transcript", auth: .keyOrService)
     }
@@ -1248,6 +1248,10 @@ struct LibraryTranscriptResponse: Decodable, Sendable {
     var updatedAt: Double?
     /// subtitle lines, in order (the first 10 minutes of the sound)
     var lines: [TranscriptLine]
+    /// true when this call generated the transcript on the fly
+    var generated: Bool?
+    /// why on-the-fly generation did not finish yet (e.g. helper busy; retry shortly)
+    var note: String?
 }
 
 /// over the whole library, not the page

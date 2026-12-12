@@ -346,4 +346,23 @@ describe.skipIf(!hasFfmpeg)("POST /about with the real ffmpeg", { timeout: 90_00
         expect((await res.json()) as any).toMatchObject({ error: { code: "error.safety.failed", detail: "safety upload timed out" } });
         expect(left()).toEqual([]);
     });
+
+    it("fast=1 returns frames and MP3 audio quickly and defers safety clips and loudness", async () => {
+        if (!hasMp3) return;
+        const res = await fetch(`${base}/about?id=${ID}&fast=1`, {
+            method: "POST",
+            body: readFileSync(clips["tone.mp4"]!),
+            headers: { "content-type": "application/octet-stream", "x-internal-key": KEY },
+            duplex: "half",
+        } as RequestInit);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as any;
+        expect(body.frames).toHaveLength(3);
+        expect(typeof body.audio).toBe("string");
+        expect(Buffer.from(body.audio, "base64").length).toBeGreaterThan(100);
+        expect(body.safety).toBeUndefined();
+        expect(body.loudness).toBeUndefined();
+        expect(body.safety_deferred).toBe("deferred for fast probe");
+        expect(left()).toEqual([]);
+    });
 });

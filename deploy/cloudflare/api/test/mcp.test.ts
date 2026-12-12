@@ -493,3 +493,86 @@ describe("media_export and GET /mcp/download/<token>", () => {
         expect((await download(out.url)).status).toBe(401);
     });
 });
+
+describe("POST /mcp: library_transcript on-the-fly generation", () => {
+    it("reads pending without touching DO, and with generate: true probes + transcribes on the fly", async () => {
+        const itemId = "itemTrans0000001";
+        const postKey = "postTrans1";
+        db.raw
+            .prepare(
+                `INSERT INTO media_items (id, kind, source, bucket, r2_key, url, name, content_type, link, poster, session_id, role, item_index, public_id, visibility, bytes, created_at, deleted_at)
+                 VALUES (?, 'private', 'saved', 'originals', ?, NULL, 'clip.mp4', 'video/mp4', NULL, NULL, ?, NULL, NULL, NULL, NULL, 4096, ?, NULL)`,
+            )
+            .run(itemId, `originals/${itemId}.mp4`, postKey, clock);
+
+        const aiCalls: string[] = [];
+        env.AI = {
+            run: async (model: string) => {
+                aiCalls.push(model);
+                return {
+                    text: "quick transcript on the fly",
+                    language_code: "en",
+                    words: [
+                        { text: "quick", start: 1000, end: 1300 },
+                        { text: "transcript", start: 1350, end: 1900 },
+                        { text: "on", start: 1950, end: 2100 },
+                        { text: "the", start: 2150, end: 2300 },
+                        { text: "fly", start: 2350, end: 2700 },
+                    ],
+                };
+            },
+        };
+
+        const probeContainer = {
+            async fetch(req: Request): Promise<Response> {
+                const u = new URL(req.url);
+                doCalls.push({ path: `${req.method} ${u.pathname}${u.search}`, key: req.headers.get("x-cobalt-key-id") });
+                if (u.pathname === "/about/probe" && u.searchParams.get("key") === postKey) {
+                    db.raw
+                        .prepare("INSERT OR REPLACE INTO media_about (post_key, item_id, probe_state, probe_at, frames, has_audio, updated_at) VALUES (?, ?, 'done', ?, 3, 1, ?)")
+                        .run(postKey, itemId, clock, clock);
+                    originals.objects.set(`about/${itemId}/audio.mp3`, { bytes: Uint8Array.from([0x49, 0x44, 0x33]), contentType: "audio/mpeg", meta: {} });
+                    return Response.json({ status: "success", state: "done", item_id: itemId, has_audio: true, probe_at: clock });
+                }
+                return Response.json({ status: "error", error: { code: "error.api.generic" } }, { status: 503 });
+            },
+        };
+        const callWithProbe = async (args: Record<string, unknown>) => {
+            const res = await handleRequest(
+                new Request(`${API}/mcp`, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${CLIENT}` },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name: "library_transcript", arguments: args } }),
+                }),
+                env,
+                probeContainer,
+                { now: () => clock, sleep: async () => {}, fixedLength: fixedLengthPair },
+            );
+            return ((await res.json()) as any).result;
+        };
+
+        // Without generate: stays pending, no DO or AI calls.
+        const r1 = await callWithProbe({ key: postKey });
+        expect(r1.isError).toBeUndefined();
+        expect(textOf(r1)).toMatchObject({ post_key: postKey, state: "pending", lines: [] });
+        expect(doCalls).toEqual([]);
+        expect(aiCalls).toEqual([]);
+
+        // With generate: true: probes via DO, transcribes via AI, returns timed lines with timecode and no words.
+        const r2 = await callWithProbe({ key: postKey, generate: true });
+        expect(r2.isError).toBeUndefined();
+        expect(doCalls.map((c) => c.path)).toEqual([`POST /about/probe?key=${postKey}`]);
+        expect(aiCalls).toEqual(["assemblyai/universal-3.5-pro"]);
+        const out = textOf(r2);
+        expect(out).toMatchObject({ post_key: postKey, state: "done", generated: true, language: "en" });
+        expect(out.lines).toEqual([{ timecode: "0:01", start: 1, end: 2.7, text: "quick transcript on the fly" }]);
+        expect(r2.structuredContent).toEqual(out);
+
+        // Subsequent call returns cached transcript with no extra DO or AI calls.
+        const r3 = await callWithProbe({ key: postKey, generate: true });
+        expect(textOf(r3).state).toBe("done");
+        expect(textOf(r3).generated).toBeUndefined();
+        expect(doCalls).toHaveLength(1);
+        expect(aiCalls).toHaveLength(1);
+    });
+});

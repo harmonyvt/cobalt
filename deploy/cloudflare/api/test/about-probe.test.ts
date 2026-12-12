@@ -427,3 +427,56 @@ describe("the about probe (34.2)", () => {
         expect(await w.studio.kickSafety(25)).toMatchObject({ body: { queued: 0, eligible: 0 } });
     });
 });
+
+describe("on-demand about probe (POST /about/probe)", () => {
+    const callProbe = async (w: World, key: string | null, headerKey: string | null = "chat:t1") => {
+        const q = key !== null ? `?key=${encodeURIComponent(key)}` : "";
+        const res = await handleStudioRoute(
+            w.studio,
+            new Request(`https://do.internal/about/probe${q}`, { method: "POST", headers: headerKey ? { [KEY_ID_HEADER]: headerKey } : {} }),
+        );
+        return { status: res.status, body: res.headers.get("content-type")?.includes("json") ? ((await res.json()) as any) : null };
+    };
+
+    it("syncs the row, calls helper with fast=1, stores frames + audio, defers safety, and is idempotent", async () => {
+        const p = probeWorld([{ status: 200, body: { ...answer(3, true), safety_deferred: "deferred for fast probe" } }]);
+        const a = p.w.seed();
+        // No kick happened yet — media_about does not even have a row!
+        expect(p.row(a.sid)).toBeUndefined();
+        expect((await callProbe(p.w, a.sid, null)).status).toBe(403);
+        expect((await callProbe(p.w, "")).status).toBe(400);
+        expect((await callProbe(p.w, "missing-post")).status).toBe(404);
+
+        const r = await callProbe(p.w, a.sid);
+        expect(r.status).toBe(200);
+        expect(r.body).toMatchObject({ status: "success", state: "done", item_id: a.itemId, has_audio: true });
+        expect(p.calls).toEqual([{ path: `/about?id=${a.itemId}&fast=1`, bytes: 4096 }]);
+        expect(p.objects()).toEqual([`about/${a.itemId}/audio.mp3`, `about/${a.itemId}/frame-1.jpg`, `about/${a.itemId}/frame-2.jpg`, `about/${a.itemId}/frame-3.jpg`]);
+        expect(p.row(a.sid)).toMatchObject({ probe_state: "done", frames: 3, has_audio: 1, probe_attempts: 1 });
+        // Safety clip was queued asynchronously for the background sweep.
+        expect(p.w.kv.m.has(`${SAFETY_JOB_PREFIX}${a.itemId}`)).toBe(true);
+
+        // Second call sees probe_state === 'done' and returns immediately without touching the helper.
+        const second = await callProbe(p.w, a.sid);
+        expect(second.status).toBe(200);
+        expect(second.body).toMatchObject({ status: "success", state: "done", item_id: a.itemId, has_audio: true });
+        expect(p.calls).toHaveLength(1);
+    });
+
+    it("marks stills as none without calling helper, and queues at front on 429 busy", async () => {
+        const p = probeWorld([{ status: 429, body: { status: "error", error: { code: "error.webp.busy" } } }]);
+        const still = p.w.seed({ content_type: "image/png", r2_key: "originals/pic.png" });
+        const video = p.w.seed();
+
+        const rs = await callProbe(p.w, still.sid);
+        expect(rs.status).toBe(200);
+        expect(rs.body).toMatchObject({ status: "success", state: "none", has_audio: false });
+        expect(p.calls).toHaveLength(0);
+
+        const rv = await callProbe(p.w, video.sid);
+        expect(rv.status).toBe(200);
+        expect(rv.body).toMatchObject({ status: "success", state: "busy", has_audio: false });
+        expect(p.row(video.sid)).toMatchObject({ probe_state: "pending", probe_attempts: 0 });
+        expect(p.w.kv.m.get(`${ABOUT_JOB_PREFIX}${video.itemId}`)).toMatchObject({ at: 0, busy: 1 });
+    });
+});

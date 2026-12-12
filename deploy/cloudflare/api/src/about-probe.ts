@@ -18,7 +18,9 @@ import {
     safetyAudioKey,
     safetyClipKey,
     safetyStillKey,
+    syncAboutRow,
     syncAboutRows,
+    type AboutRow,
 } from "./about-store";
 import { raceCeiling } from "./ceiling";
 import { MAX_FETCH_BYTES } from "./stream-resolve";
@@ -166,8 +168,15 @@ export function parseProbeAnswer(body: unknown): ProbeAnswer | null {
     return { frames, audio, duration };
 }
 
+export type ProbeNowResult =
+    | { ok: true; state: "done" | "none" | "failed" | "busy"; item_id: string; has_audio: boolean; probe_at: number | null }
+    | { ok: false; status: number; code: string };
+
+type JobOutcome = "done" | "none" | "failed" | "busy" | "skipped";
+
 export class AboutProbeService {
     private running: Promise<void> | null = null;
+    private runningItemId: string | null = null;
 
     constructor(private d: AboutProbeDeps) {}
 
@@ -265,6 +274,83 @@ export class AboutProbeService {
         return (await this.d.storage.list<AboutJob>({ prefix: ABOUT_JOB_PREFIX })).size;
     }
 
+    // ---- on-demand probe (for on-the-fly transcription) ----------------------------------------------------------
+
+    // Probes one post right now (fast=1: frames + sound, safety clip deferred to the background sweep) so a caller
+    // waiting for a transcript does not have to wait for the 15-minute cron. If the helper is busy with another job,
+    // puts the item at the front of the sweep queue and answers `state: "busy"`.
+    async probeNow(postKey: string): Promise<ProbeNowResult> {
+        const synced = await syncAboutRow(this.d.db, postKey, this.d.now(), this.d.originals);
+        if (!synced) return { ok: false, status: 404, code: "error.library.not_found" };
+        const readRow = async () =>
+            (await this.d.db.prepare("SELECT * FROM media_about WHERE post_key = ?1").bind(postKey).first<AboutRow>()) ?? synced;
+        const fromRow = (r: AboutRow, busy = false): ProbeNowResult => {
+            if (r.probe_state === "done") return { ok: true, state: "done", item_id: r.item_id, has_audio: !!r.has_audio, probe_at: r.probe_at };
+            if (r.probe_state === "none") return { ok: true, state: "none", item_id: r.item_id, has_audio: false, probe_at: r.probe_at };
+            if (busy) return { ok: true, state: "busy", item_id: r.item_id, has_audio: false, probe_at: r.probe_at };
+            return { ok: true, state: "failed", item_id: r.item_id, has_audio: false, probe_at: r.probe_at };
+        };
+        const queueFront = async (itemId: string) => {
+            const key = ABOUT_JOB_PREFIX + itemId;
+            const prev = await this.d.storage.get<AboutJob>(key).catch(() => undefined);
+            await this.d.storage.put(key, { ...(prev?.busy ? { busy: prev.busy } : {}), at: 0 } satisfies AboutJob);
+            await this.scheduleSweep();
+        };
+
+        if (synced.probe_state === "done" || synced.probe_state === "none") return fromRow(synced);
+        if (synced.probe_state === "failed" && synced.probe_attempts >= ABOUT_MAX_ATTEMPTS) return fromRow(synced);
+
+        // Already probing this exact item: wait for the in-flight run instead of starting a second ffmpeg.
+        if (this.running && this.runningItemId === synced.item_id) {
+            await this.idle(ABOUT_CALL_MS);
+            const after = await readRow();
+            if (after.probe_state === "done" || after.probe_state === "none") return fromRow(after);
+            return fromRow(after, after.probe_state === "pending" || this.running !== null);
+        }
+
+        // Another about/safety probe is running: wait briefly for it to finish.
+        if (this.running) await this.idle(20_000);
+        if (this.running) {
+            await queueFront(synced.item_id);
+            return fromRow(synced, true);
+        }
+
+        // Re-check after waiting (a queued sweep may have already finished this post).
+        const current = await readRow();
+        if (current.probe_state === "done" || current.probe_state === "none") return fromRow(current);
+        if (current.probe_state === "failed" && current.probe_attempts >= ABOUT_MAX_ATTEMPTS) return fromRow(current);
+
+        let helperBusy = false;
+        try {
+            helperBusy = await this.d.helperBusy();
+        } catch {
+            helperBusy = true;
+        }
+        if (helperBusy) {
+            await queueFront(current.item_id);
+            return fromRow(current, true);
+        }
+
+        const run = this.runJob(current.item_id, { at: 0 }, { fast: true });
+        const p: Promise<void> = run
+            .then(
+                () => undefined,
+                () => undefined,
+            )
+            .finally(() => {
+                if (this.running === p) {
+                    this.running = null;
+                    this.runningItemId = null;
+                }
+            });
+        this.running = p;
+        this.runningItemId = current.item_id;
+        const outcome = await run;
+        const after = await readRow();
+        if (outcome === "busy") return fromRow(after, true);
+        return fromRow(after);
+    }
+
     // ---- the sweep ----------------------------------------------------------------
 
     // Waits (bounded) for the probe running right now. Never rejects.
@@ -304,11 +390,18 @@ export class AboutProbeService {
         for (const e of records) if (!pick || (e[1]?.at ?? 0) < (pick[1]?.at ?? 0)) pick = e;
         if (!pick) return 0;
         const itemId = pick[0].slice(prefix.length);
-        const run = prefix === ABOUT_JOB_PREFIX ? this.runJob(itemId, pick[1] ?? { at: 0 }) : this.runSafetyJob(itemId, pick[1] ?? { at: 0 });
+        const run: Promise<void> =
+            prefix === ABOUT_JOB_PREFIX
+                ? this.runJob(itemId, pick[1] ?? { at: 0 }).then(() => undefined)
+                : this.runSafetyJob(itemId, pick[1] ?? { at: 0 });
         const p: Promise<void> = run.finally(() => {
-            if (this.running === p) this.running = null;
+            if (this.running === p) {
+                this.running = null;
+                this.runningItemId = null;
+            }
         });
         this.running = p;
+        this.runningItemId = prefix === ABOUT_JOB_PREFIX ? itemId : null;
         await p;
         try {
             const left = await this.d.storage.list<AboutJob>({ prefix: ABOUT_JOB_PREFIX });
@@ -325,7 +418,7 @@ export class AboutProbeService {
         await this.d.storage.delete(ABOUT_JOB_PREFIX + itemId).catch(() => {});
     }
 
-    private async mark(itemId: string, state: "failed" | "none", why: string): Promise<void> {
+    private async mark(itemId: string, state: "failed" | "none", why: string): Promise<JobOutcome> {
         console.error("[about] probe", state, itemId, why);
         try {
             await this.d.db
@@ -336,9 +429,10 @@ export class AboutProbeService {
             console.error("[about] could not record the probe", itemId, String(e));
         }
         await this.drop(itemId);
+        return state;
     }
 
-    private async runJob(itemId: string, rec: AboutJob): Promise<void> {
+    private async runJob(itemId: string, rec: AboutJob, opts: { fast?: boolean } = {}): Promise<JobOutcome> {
         try {
             const row = await this.d.db
                 .prepare(
@@ -348,7 +442,10 @@ export class AboutProbeService {
                 .bind(itemId)
                 .first<JobRow & { bytes?: number | null }>();
             // gone, done meanwhile, or nothing to cut
-            if (!row || row.deleted_at !== null || !row.r2_key || row.probe_state === "done" || row.probe_state === "none") return await this.drop(itemId);
+            if (!row || row.deleted_at !== null || !row.r2_key || row.probe_state === "done" || row.probe_state === "none") {
+                await this.drop(itemId);
+                return row?.probe_state === "done" ? "done" : row?.probe_state === "none" ? "none" : "skipped";
+            }
             if (!probeable(row.content_type)) return await this.mark(itemId, "none", "not a video");
             if ((row.bytes ?? 0) > MAX_FETCH_BYTES) return await this.mark(itemId, "none", "too large");
             // counted now: a job that takes the Durable Object down still ends after ABOUT_MAX_ATTEMPTS
@@ -379,7 +476,7 @@ export class AboutProbeService {
             try {
                 this.d.renew?.();
                 res = await this.d.callHelper(
-                    `/about?id=${itemId}`,
+                    `/about?id=${itemId}${opts.fast ? "&fast=1" : ""}`,
                     { method: "POST", headers: { "content-type": "application/octet-stream", "content-length": String(obj.size) }, body: obj.body },
                     ABOUT_CALL_MS,
                 );
@@ -396,8 +493,9 @@ export class AboutProbeService {
                 await this.d.db.prepare("UPDATE media_about SET probe_attempts = ?2 WHERE item_id = ?1").bind(itemId, row.probe_attempts).run();
                 const busy = (rec.busy ?? 0) + 1;
                 if (busy >= ABOUT_BUSY_LIMIT) return await fail("the helper stayed busy");
-                await this.d.storage.put(ABOUT_JOB_PREFIX + itemId, { busy, at: this.d.now() } satisfies AboutJob);
-                return;
+                await this.d.storage.put(ABOUT_JOB_PREFIX + itemId, { busy, at: opts.fast ? 0 : this.d.now() } satisfies AboutJob);
+                if (opts.fast) await this.scheduleSweep();
+                return "busy";
             }
             if (!res.ok) {
                 await obj.body.cancel().catch(() => {});
@@ -460,9 +558,10 @@ export class AboutProbeService {
             }
             // The clip did not fit in the about budget. Frames and sound are kept. One safety job, not a second about probe.
             if (!safety && safetyDeferredReason(raw)) await this.queueSafetyClip(itemId);
+            return "done";
         } catch (e) {
             console.error("[about] probe failed", itemId, String(e));
-            await this.mark(itemId, "failed", String(e));
+            return await this.mark(itemId, "failed", String(e));
         }
     }
 

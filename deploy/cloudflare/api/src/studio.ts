@@ -3490,6 +3490,27 @@ export class StudioService {
         }
     }
 
+    // POST /about/probe?key=<postKey>: on-demand probe for one post (fast=1: frames + sound; safety clip deferred).
+    // Internal: called by library.transcript when generate=true on an unprobed post.
+    async probeAboutNow(postKey: string): Promise<StudioReply> {
+        if (!postKey) return studioErr(400, "error.library.bad_request");
+        try {
+            await this.posters?.idle(this.d.posterIdleMs);
+            if (this.audio?.isBusy()) await this.audio.idle(this.d.posterIdleMs);
+            this.aboutRuns++;
+            try {
+                const r = await this.about.probeNow(postKey);
+                if (!r.ok) return studioErr(r.status, r.code);
+                return { status: 200, body: { status: "success", state: r.state, item_id: r.item_id, has_audio: r.has_audio, probe_at: r.probe_at } };
+            } finally {
+                this.aboutRuns--;
+            }
+        } catch (e) {
+            console.error("[studio] about probe failed", postKey, String(e));
+            return studioErr(503, "error.api.generic");
+        }
+    }
+
     // POST /safety/kick (section 51.2): queues safety clips for files the about probe does not cover. Records only.
     async kickSafety(limit?: number, opts: { backfill?: boolean; newSince?: number } = {}): Promise<StudioReply> {
         try {
@@ -5117,6 +5138,7 @@ export const isStudioRoute = (pathname: string) =>
     pathname === "/posters/kick" ||
     pathname === "/loops/kick" ||
     pathname === "/about/kick" ||
+    pathname === "/about/probe" ||
     pathname === "/safety/kick" ||
     pathname === "/audio/kick" ||
     pathname.startsWith("/audio/level/") ||
@@ -5229,6 +5251,12 @@ export async function handleStudioRoute(
         const raw = url.searchParams.get("limit");
         const limit = raw !== null && /^\d{1,4}$/.test(raw) ? Number(raw) : undefined;
         return toResponse(await service.kickAbout(limit));
+    }
+
+    // POST /about/probe?key=<postKey>: on-demand probe for one post (for on-the-fly transcription). Internal.
+    if (request.method === "POST" && p === "/about/probe") {
+        if (!request.headers.get(KEY_ID_HEADER)) return new Response(null, { status: 403 });
+        return toResponse(await service.probeAboutNow(url.searchParams.get("key") ?? ""));
     }
 
     // POST /safety/kick?limit=N&backfill=1&hours=N: the 15-minute cron (section 51.2). Internal like /about/kick.

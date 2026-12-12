@@ -1367,6 +1367,7 @@ export function createHelper(opts = {}) {
             let audio = null;
             /** @type {{ integrated_lufs: number, true_peak_dbtp: number, lra_lu: number, threshold_lufs: number, offset_db: number } | null} */
             let loudness = null;
+            const fast = url.searchParams.get("fast") === "1";
             if (info.hasAudio) {
                 const output = path.join(dir, "audio.mp3");
                 const r = await runFfmpegCapture(buildAboutAudioArgs({ input, output }), deadline - Date.now());
@@ -1375,8 +1376,9 @@ export function createHelper(opts = {}) {
                 // silent (or no measurement): no sound worth transcribing
                 if (r.code === 0 && size > 0 && mean !== null && mean >= ABOUT_SILENCE_DB) audio = (await readFile(output)).toString("base64");
                 // Piggyback EBU R128 Pass 1 loudness measurement while `input` is already on disk (zero extra R2 read).
+                // Skipped on fast on-demand probes (the background audio kick still measures it).
                 const leftForLoudness = deadline - Date.now();
-                if (leftForLoudness >= 2000) {
+                if (!fast && leftForLoudness >= 2000) {
                     const lr = await runFfmpegCapture(buildLoudnormMeasureArgs({ input }), Math.min(leftForLoudness, AUDIO_MEASURE_TIMEOUT_MS));
                     const stats = lr.code === 0 ? parseLoudnormStats(lr.stderr) : null;
                     if (stats) {
@@ -1393,13 +1395,16 @@ export function createHelper(opts = {}) {
                 loudness = { integrated_lufs: -99, true_peak_dbtp: -99, lra_lu: 0, threshold_lufs: -99, offset_db: 0 };
             }
             // Safety uses only the time the about probe has left. It does not extend this request. When the cut
-            // does not fit, the frames and sound still succeed and the worker queues a safety job of its own.
+            // does not fit (or `fast=1` asks for quick frames + sound), the frames and sound still succeed and the
+            // worker queues a safety job of its own.
             const safetyLeft = Math.min(deadline - Date.now(), SAFETY_TIMEOUT_MS);
             /** @type {string | null} */
             let safetyDeferred = null;
             /** @type {{ clips: string[], audio: string | null } | null} */
             let safety = null;
-            if (safetyLeft < 1000) {
+            if (fast) {
+                safetyDeferred = "deferred for fast probe";
+            } else if (safetyLeft < 1000) {
                 safetyDeferred = "safety prep timed out";
             } else {
                 const safetyDeadline = Date.now() + safetyLeft;

@@ -163,7 +163,9 @@ export const showPost: AppTool<z.infer<typeof Input>> = {
             shareUrl ? `Share link: ${shareUrl}` : privateUrl ? `Private link: ${privateUrl}` : "No share link yet.",
             transcriptLines.length > 0
                 ? `Says (library_transcript has every line with its time):\n${transcriptLines.map((l) => `[${l.timecode}] ${cut(l.text, EXCERPT_CHARS)}`).join("\n")}`
-                : null,
+                : t.state === "pending"
+                  ? "Transcript: pending (call library_transcript with generate: true to transcribe on the fly)."
+                  : null,
             fileList.length > 0 ? `Files:\n${fileList.map(fileLine).join("\n")}` : null,
         ]
             .filter(Boolean)

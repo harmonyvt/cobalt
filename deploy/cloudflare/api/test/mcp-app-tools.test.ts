@@ -422,6 +422,15 @@ describe("show_post", () => {
         expect(r.out.post.transcript_lines).toEqual([]);
         expect(r.text).not.toContain("Says");
     });
+
+    it("a pending transcript hints at library_transcript with generate: true", async () => {
+        const v = file();
+        offered = new Set(["library.post", "library.transcript"]);
+        answers["library.transcript"] = { post_key: v.id, state: "pending", language: null, model: null, updated_at: null, lines: [] };
+        const r = await run("show_post", { id: v.id });
+        expect(r.out.post.transcript_excerpt).toBeNull();
+        expect(r.text).toContain("library_transcript with generate: true");
+    });
 });
 
 // ---- show_edit ------------------------------------------------------------------------------------------------------------------

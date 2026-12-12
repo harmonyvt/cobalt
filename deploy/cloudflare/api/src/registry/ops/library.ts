@@ -6,8 +6,9 @@ import { libraryList } from "../../app-routes";
 import { LIBRARY_MAX_LIMIT, loadPosts, RANK_MAX, SEARCH_MAX } from "../../chat-tools";
 import { libraryAbout, libraryAboutSet } from "../../about";
 import { USER_TAGS_MAX } from "../../about-store";
+import { transcriberFrom } from "../../about-writer";
 import { libraryMap, librarySearch } from "../../embed";
-import { timecode, transcriptOf, TranscriptNotFound } from "../../transcripts";
+import { ensureTranscript, timecode, transcriptOf, TranscriptNotFound } from "../../transcripts";
 import { WITHIN_POSTS_MAX } from "../../within";
 import { queueSnapshot } from "../../queue";
 import { defineOp, ok, OpError, type OpContext } from "../op";
@@ -456,6 +457,8 @@ const TranscriptBody = z.object({
     model: z.string().nullable(),
     updated_at: z.number().nullable(),
     lines: z.array(TranscriptLine).describe("subtitle lines, in order (the first 10 minutes of the sound)"),
+    generated: z.boolean().optional().describe("true when this call generated the transcript on the fly"),
+    note: z.string().optional().describe("why on-the-fly generation did not finish yet (e.g. helper busy; retry shortly)"),
 });
 
 const seconds = (v: string | null): number | undefined => {
@@ -464,8 +467,15 @@ const seconds = (v: string | null): number | undefined => {
     return Number.isFinite(n) ? n : NaN;
 };
 
-// GET /library/transcript?key=<post key>[&from=<s>&to=<s>] (47.3): keyed or the library service, no CORS; the chat's
-// cobalt.library.transcript(id, { from, to }) ("what does she say at 0:12?").
+const boolQuery = (v: string | null): boolean | undefined => {
+    if (v === null || v === "") return undefined;
+    if (v === "1" || v === "true") return true;
+    if (v === "0" || v === "false") return false;
+    return v as unknown as boolean;
+};
+
+// GET /library/transcript?key=<post key>[&from=<s>&to=<s>&generate=1] (47.3): keyed or the library service, no CORS;
+// the chat's cobalt.library.transcript(id, { from, to, generate }) ("what does she say at 0:12?").
 export const libraryTranscriptOp = defineOp({
     name: "library.transcript",
     route: { method: "GET", path: "/library/transcript" },
@@ -478,14 +488,23 @@ export const libraryTranscriptOp = defineOp({
         key: z.string().min(1).max(2048).describe("the post id"),
         from: z.number().min(0).optional().describe("seconds: only the lines that end at or after this"),
         to: z.number().min(0).optional().describe("seconds: only the lines that start at or before this"),
+        generate: z
+            .boolean()
+            .optional()
+            .describe("when true and state is pending (waiting in the queue or not probed yet), extract the audio if needed and transcribe on the fly instead of waiting for the 15-minute cron"),
     }),
     output: TranscriptBody,
-    http: (ctx) => ({ key: ctx.query.get("key") ?? "", from: seconds(ctx.query.get("from")), to: seconds(ctx.query.get("to")) }),
+    http: (ctx) => ({
+        key: ctx.query.get("key") ?? "",
+        from: seconds(ctx.query.get("from")),
+        to: seconds(ctx.query.get("to")),
+        generate: boolQuery(ctx.query.get("generate")),
+    }),
     ai: {
         refs: { key: "post" },
         tier: "free",
         summary:
-            "What is said in a video, line by line with times (start/end in seconds, timecode: the start as m:ss to cite; from/to: only that part). state says why there are no lines.",
+            "What is said in a video, line by line with times (start/end in seconds, timecode: the start as m:ss to cite; from/to: only that part). state says why there are no lines. When state is pending, pass generate: true to extract the audio (if not probed yet) and transcribe on the fly instead of waiting for the 15-minute cron.",
         params: ["key"],
         options: true,
         // every line also carries `timecode`, its start as a timecode ("1:23"), so an answer can cite the moment as is
@@ -503,12 +522,29 @@ export const libraryTranscriptOp = defineOp({
         },
     },
     handler: async (ctx, input) => {
+        const opts = { words: ctx.caller !== "chat", from: input.from, to: input.to };
         try {
-            const t = await transcriptOf({ db: ctx.db, soundOn: !!(ctx.env as { AI?: unknown }).AI }, input.key, {
-                words: ctx.caller !== "chat",
-                from: input.from,
-                to: input.to,
-            });
+            if (input.generate) {
+                const transcriber = transcriberFrom(ctx.env.AI, ctx.env.TRANSCRIBE_MODEL);
+                const t = await ensureTranscript(
+                    {
+                        db: ctx.db,
+                        originals: ctx.env.ORIGINALS,
+                        transcriber,
+                        now: ctx.now,
+                        probe: async (postKey) => {
+                            const res = await ctx.durableObject(`/about/probe?key=${encodeURIComponent(postKey)}`, { method: "POST" });
+                            if (!res.ok) return { ok: false };
+                            const body = (await res.json().catch(() => null)) as { state?: unknown } | null;
+                            return { ok: true, state: typeof body?.state === "string" ? body.state : undefined };
+                        },
+                    },
+                    input.key,
+                    opts,
+                );
+                return ok({ status: "success", ...t });
+            }
+            const t = await transcriptOf({ db: ctx.db, soundOn: !!(ctx.env as { AI?: unknown }).AI }, input.key, opts);
             return ok({ status: "success", ...t });
         } catch (e) {
             if (e instanceof TranscriptNotFound) throw new OpError(404, "error.library.not_found", `no post ${JSON.stringify(input.key)} in the library`);
