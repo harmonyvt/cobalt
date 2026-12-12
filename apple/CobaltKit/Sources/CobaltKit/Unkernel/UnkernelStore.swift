@@ -402,15 +402,6 @@ public final class UnkernelStore {
         _ = await llmServer.currentStatus()
     }
 
-    /// Clears the sticky last error on `UnkernelLLMServer` and resets any `.failed` MLX phase.
-    public func clearLLMError() async {
-        await llmServer.clearLastError()
-        let next = await llmServer.currentStatus()
-        if next != llmStatus {
-            llmStatus = next
-        }
-    }
-
     public func exec(
         _ command: String,
         cwd: String? = nil,
@@ -589,15 +580,6 @@ public final class UnkernelStore {
             mlxStatus: status.mlxStatus,
             lanModelName: status.lanModelName
         )
-    }
-
-    /// Clears the last recorded local LLM error and updates `llmStatus`.
-    public func clearLLMError() async {
-        await llmServer.clearLastError()
-        let next = await llmServer.currentStatus()
-        if next != llmStatus {
-            llmStatus = next
-        }
     }
 
     /// Refreshes `llmStatus` from `UnkernelLLMServer` (for example after unloading MLX weights).
