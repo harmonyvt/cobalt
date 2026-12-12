@@ -30,6 +30,30 @@ public struct LocalModelInferenceOptions: Sendable, Equatable, Codable {
     }
 }
 
+/// Live inference execution phase of the on-device MLX backend.
+public enum LocalModelInferencePhase: String, Sendable, Equatable, Codable {
+    case idle
+    case loadingWeights = "loading_weights"
+    case preparingPrompt = "preparing_prompt"
+    case generating
+    case failed
+
+    public var displayLabel: String {
+        switch self {
+        case .idle:
+            return "ready"
+        case .loadingWeights:
+            return "loading weights…"
+        case .preparingPrompt:
+            return "preparing prompt…"
+        case .generating:
+            return "generating…"
+        case .failed:
+            return "failed"
+        }
+    }
+}
+
 /// Live status snapshot of the on-device downloaded MLX backend exposed by `UnkernelLLMServer`.
 public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
     public let runtimeAvailable: Bool
@@ -41,6 +65,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
     public let supportsToolCalling: Bool
     public let supportsVision: Bool
     public let loadedInMemory: Bool
+    public let phase: LocalModelInferencePhase
     public let reason: String?
 
     public init(
@@ -53,6 +78,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
         supportsToolCalling: Bool = true,
         supportsVision: Bool = false,
         loadedInMemory: Bool = false,
+        phase: LocalModelInferencePhase = .idle,
         reason: String? = nil
     ) {
         self.runtimeAvailable = runtimeAvailable
@@ -64,6 +90,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
         self.supportsToolCalling = supportsToolCalling
         self.supportsVision = supportsVision
         self.loadedInMemory = loadedInMemory
+        self.phase = phase
         self.reason = reason
     }
 

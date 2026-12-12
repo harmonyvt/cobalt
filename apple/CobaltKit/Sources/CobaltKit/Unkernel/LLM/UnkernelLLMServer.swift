@@ -52,6 +52,7 @@ public actor UnkernelLLMServer {
     private var mlxDescriptor: LocalModelDescriptor?
     private var mlxDirectory: URL?
     private var mlxOptions: LocalModelInferenceOptions = LocalModelInferenceOptions()
+    private var mlxPhase: LocalModelInferencePhase = .idle
     private var cachedMLXStatus: UnkernelLocalMLXStatus = .unconfigured
 
     private var cachedAppleStatus: UnkernelAppleModelStatus
@@ -206,6 +207,10 @@ public actor UnkernelLLMServer {
         options: LocalModelInferenceOptions
     ) async {
         MainThreadGuard.assertOffMain()
+        if self.mlxDescriptor?.id != descriptor?.id || self.mlxDirectory?.path != directory?.path {
+            self.mlxPhase = .idle
+            self.lastError = nil
+        }
         self.mlxDescriptor = descriptor
         self.mlxDirectory = directory
         self.mlxOptions = options
@@ -222,6 +227,7 @@ public actor UnkernelLLMServer {
                 ready: false,
                 contextWindow: mlxOptions.contextCap,
                 loadedInMemory: loadedID != nil,
+                phase: mlxPhase,
                 reason: supported
                     ? "Download and select an on-device MLX model in Settings."
                     : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
@@ -248,6 +254,7 @@ public actor UnkernelLLMServer {
             supportsToolCalling: desc.supportsTools,
             supportsVision: desc.supportsVision,
             loadedInMemory: loadedID == desc.id,
+            phase: mlxPhase,
             reason: reason
         )
     }
@@ -310,6 +317,66 @@ public actor UnkernelLLMServer {
 
     private func recordError(_ message: String) {
         lastError = message
+        publishStatusIfChanged()
+    }
+
+    /// Returns the most recent server-side LLM error, if any (used by `UnkernelACPClient` on timeout/failure).
+    public func currentLastError() -> String? {
+        lastError
+    }
+
+    /// Clears the sticky last error and resets a `.failed` MLX phase back to `.idle`.
+    public func clearLastError() async {
+        var changed = false
+        if lastError != nil {
+            lastError = nil
+            changed = true
+        }
+        if mlxPhase == .failed {
+            mlxPhase = .idle
+            await refreshCachedMLXStatus()
+            changed = true
+        }
+        if changed {
+            publishStatusIfChanged()
+        }
+    }
+
+    private func clearErrorOnRequestStart(isMLX: Bool) async {
+        lastError = nil
+        if isMLX, mlxPhase == .failed {
+            mlxPhase = .idle
+            await refreshCachedMLXStatus()
+        }
+        publishStatusIfChanged()
+    }
+
+    private func updateMLXPhase(_ phase: LocalModelInferencePhase, refreshLoaded: Bool = false) async {
+        mlxPhase = phase
+        if refreshLoaded {
+            await refreshCachedMLXStatus()
+        } else {
+            cachedMLXStatus = UnkernelLocalMLXStatus(
+                runtimeAvailable: cachedMLXStatus.runtimeAvailable,
+                ready: cachedMLXStatus.ready,
+                modelID: cachedMLXStatus.modelID,
+                displayName: cachedMLXStatus.displayName,
+                repoID: cachedMLXStatus.repoID,
+                contextWindow: cachedMLXStatus.contextWindow,
+                supportsToolCalling: cachedMLXStatus.supportsToolCalling,
+                supportsVision: cachedMLXStatus.supportsVision,
+                loadedInMemory: cachedMLXStatus.loadedInMemory,
+                phase: phase,
+                reason: cachedMLXStatus.reason
+            )
+        }
+        publishStatusIfChanged()
+    }
+
+    private func recordMLXFailure(_ message: String) async {
+        lastError = message
+        mlxPhase = .failed
+        await refreshCachedMLXStatus()
         publishStatusIfChanged()
     }
 
@@ -734,8 +801,8 @@ public actor UnkernelLLMServer {
               let directory = context.mlxDirectory
         else {
             let reason = context.mlxStatus.reason ?? "No downloaded on-device MLX model is configured."
-            let err = UnkernelLLMError.modelUnavailable(reason)
-            await recordError(reason)
+            let err = UnkernelLLMError.localModelError(reason)
+            await recordMLXFailure(reason)
             await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
             return
         }
@@ -745,10 +812,19 @@ public actor UnkernelLLMServer {
             completionRequest = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: request.body)
         } catch {
             let err = UnkernelLLMError.invalidRequest("Invalid JSON request body: \(error.localizedDescription)")
-            await recordError(err.openAIErrorEnvelope.error.message)
+            await recordMLXFailure(err.openAIErrorEnvelope.error.message)
             await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
             return
         }
+
+        guard !completionRequest.messages.isEmpty else {
+            let err = UnkernelLLMError.invalidRequest("Request messages must not be empty.")
+            await recordMLXFailure(err.openAIErrorEnvelope.error.message)
+            await writer.sendError(status: err.httpStatus, envelope: err.openAIErrorEnvelope)
+            return
+        }
+
+        await clearErrorOnRequestStart(isMLX: true)
 
         let meta = AppleTelemetryMetadata(
             startedAt: startedAt,
@@ -839,6 +915,8 @@ public actor UnkernelLLMServer {
             return
         }
 
+        await clearErrorOnRequestStart(isMLX: false)
+
         let meta = AppleTelemetryMetadata(
             startedAt: startedAt,
             messagesCount: completionRequest.messages.count,
@@ -879,8 +957,9 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let isMLX = meta.backendLabel == "on_device_mlx"
         let stallTimer = Self.startStallWarningTimer(
-            backend: "apple_foundation_models",
+            backend: meta.backendLabel,
             messagesCount: meta.messagesCount,
             toolsCount: meta.toolsCount
         )
@@ -897,7 +976,8 @@ public actor UnkernelLLMServer {
         var toolCallIndices: Set<Int> = []
 
         // Pull the first real event BEFORE committing HTTP 200 headers so pre-stream errors
-        // (such as `context_length_exceeded` 400 or `model_unavailable` 503) return proper HTTP status codes.
+        // (such as `context_length_exceeded` 400, `chat_template_error`/`insufficient_memory` 422,
+        // or `model_unavailable` 503) return proper HTTP status codes.
         var firstEvent: OpenAIStreamEvent?
         do {
             while let next = try await iterator.next() {
@@ -917,6 +997,11 @@ public actor UnkernelLLMServer {
                     )
                     cachedPromptTokens = cached
                     continue
+                case let .statusPhase(phase):
+                    if isMLX {
+                        await updateMLXPhase(phase, refreshLoaded: phase == .preparingPrompt || phase == .generating)
+                    }
+                    continue
                 default:
                     firstEvent = next
                 }
@@ -925,6 +1010,9 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                if isMLX {
+                    await updateMLXPhase(.idle, refreshLoaded: true)
+                }
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: true,
@@ -940,8 +1028,12 @@ public actor UnkernelLLMServer {
                 )
                 return
             }
-            let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            let llmErr = Self.asLLMError(error, isMLXBackend: isMLX)
+            if isMLX {
+                await recordMLXFailure(llmErr.openAIErrorEnvelope.error.message)
+            } else {
+                await recordError(llmErr.openAIErrorEnvelope.error.message)
+            }
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
             emitAppleRequestTelemetry(
                 meta: meta,
@@ -1076,6 +1168,11 @@ public actor UnkernelLLMServer {
                     prepMs = ms
                     toolsDropped = dropped
 
+                case let .statusPhase(phase):
+                    if isMLX {
+                        await updateMLXPhase(phase, refreshLoaded: phase == .preparingPrompt || phase == .generating)
+                    }
+
                 case let .finish(reason):
                     sentFinish = true
                     finishReason = reason
@@ -1133,6 +1230,9 @@ public actor UnkernelLLMServer {
 
             try await writer.sendChunk(Data("data: [DONE]\n\n".utf8))
             try await writer.finishChunkedResponse()
+            if isMLX {
+                await updateMLXPhase(.idle, refreshLoaded: true)
+            }
             emitAppleRequestTelemetry(
                 meta: meta,
                 stream: true,
@@ -1150,6 +1250,9 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                if isMLX {
+                    await updateMLXPhase(.idle, refreshLoaded: true)
+                }
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: true,
@@ -1167,8 +1270,12 @@ public actor UnkernelLLMServer {
                 )
                 return
             }
-            let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            let llmErr = Self.asLLMError(error, isMLXBackend: isMLX)
+            if isMLX {
+                await recordMLXFailure(llmErr.openAIErrorEnvelope.error.message)
+            } else {
+                await recordError(llmErr.openAIErrorEnvelope.error.message)
+            }
             if let errData = try? encoder.encode(llmErr.openAIErrorEnvelope) {
                 var line = Data("data: ".utf8)
                 line.append(errData)
@@ -1202,8 +1309,9 @@ public actor UnkernelLLMServer {
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
+        let isMLX = meta.backendLabel == "on_device_mlx"
         let stallTimer = Self.startStallWarningTimer(
-            backend: "apple_foundation_models",
+            backend: meta.backendLabel,
             messagesCount: meta.messagesCount,
             toolsCount: meta.toolsCount
         )
@@ -1273,6 +1381,10 @@ public actor UnkernelLLMServer {
                 case let .prepMetrics(ms, dropped):
                     prepMs = ms
                     toolsDropped = dropped
+                case let .statusPhase(phase):
+                    if isMLX {
+                        await updateMLXPhase(phase, refreshLoaded: phase == .preparingPrompt || phase == .generating)
+                    }
                 case let .finish(reason):
                     finishReason = reason
                     explicitFinishReason = reason
@@ -1281,6 +1393,9 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                if isMLX {
+                    await updateMLXPhase(.idle, refreshLoaded: true)
+                }
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: false,
@@ -1298,8 +1413,12 @@ public actor UnkernelLLMServer {
                 )
                 return
             }
-            let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            let llmErr = Self.asLLMError(error, isMLXBackend: isMLX)
+            if isMLX {
+                await recordMLXFailure(llmErr.openAIErrorEnvelope.error.message)
+            } else {
+                await recordError(llmErr.openAIErrorEnvelope.error.message)
+            }
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
             emitAppleRequestTelemetry(
                 meta: meta,
@@ -1350,6 +1469,9 @@ public actor UnkernelLLMServer {
         )
 
         stallTimer.cancel()
+        if isMLX {
+            await updateMLXPhase(.idle, refreshLoaded: true)
+        }
         await writer.sendEncodableJSON(status: 200, value: response)
         emitAppleRequestTelemetry(
             meta: meta,
@@ -1620,11 +1742,8 @@ public actor UnkernelLLMServer {
         return false
     }
 
-    private static func asLLMError(_ error: Error) -> UnkernelLLMError {
-        if let llm = error as? UnkernelLLMError {
-            return llm
-        }
-        return .internalError(error.localizedDescription)
+    private static func asLLMError(_ error: Error, isMLXBackend: Bool = false) -> UnkernelLLMError {
+        LocalModelPromptFormatter.classifyError(error, defaultToNonRetryableLocalError: isMLXBackend)
     }
 }
 
@@ -1766,6 +1885,7 @@ private final class LLMHTTPResponseWriter: @unchecked Sendable {
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 413: "Payload Too Large"
+        case 422: "Unprocessable Entity"
         case 429: "Too Many Requests"
         case 500: "Internal Server Error"
         case 502: "Bad Gateway"

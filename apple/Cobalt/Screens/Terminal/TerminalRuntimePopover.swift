@@ -175,6 +175,24 @@ struct TerminalRuntimePopover: View {
         let llm = store.llmStatus
         let ready = TerminalLLMStatusFormatter.isReady(preset: preset, status: llm)
         let detail = TerminalLLMStatusFormatter.detailedLabel(preset: preset, status: llm)
+        let mlxPhase = preset == .onDeviceMLX ? llm.mlxStatus.phase : .idle
+        let badgeText: String = {
+            if preset == .onDeviceMLX, mlxPhase != .idle {
+                return mlxPhase.displayLabel
+            }
+            return ready ? "ready" : "standby"
+        }()
+        let badgeColor: Color = {
+            if preset == .onDeviceMLX {
+                switch mlxPhase {
+                case .failed: return CobaltColor.errorText
+                case .loadingWeights, .preparingPrompt: return CobaltColor.collection
+                case .generating: return CobaltColor.success
+                case .idle: break
+                }
+            }
+            return ready ? CobaltColor.success : CobaltColor.collection
+        }()
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -182,9 +200,9 @@ struct TerminalRuntimePopover: View {
                     .font(CobaltType.caption)
                     .foregroundStyle(CobaltColor.caption)
                 Spacer()
-                Text(ready ? "ready" : "standby")
+                Text(badgeText)
                     .font(CobaltType.badge)
-                    .foregroundStyle(ready ? CobaltColor.success : CobaltColor.collection)
+                    .foregroundStyle(badgeColor)
             }
 
             Text(detail)
@@ -212,7 +230,8 @@ struct TerminalRuntimePopover: View {
                 Text(err.lowercased())
                     .font(CobaltType.badge)
                     .foregroundStyle(CobaltColor.errorText)
-                    .lineLimit(2)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

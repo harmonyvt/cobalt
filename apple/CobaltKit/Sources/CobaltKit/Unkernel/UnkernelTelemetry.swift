@@ -179,6 +179,12 @@ public enum UnkernelTelemetry {
                 return "llm_context_length_exceeded"
             case .invalidRequest:
                 return "llm_invalid_request"
+            case .templateError:
+                return "llm_template_error"
+            case .insufficientMemory:
+                return "llm_insufficient_memory"
+            case .localModelError:
+                return "llm_local_model_error"
             case .guardrailViolation:
                 return "llm_guardrail_violation"
             case .rateLimited:

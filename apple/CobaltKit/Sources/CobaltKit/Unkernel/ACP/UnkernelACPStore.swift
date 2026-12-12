@@ -23,10 +23,11 @@ public final class UnkernelACPStore {
 
     public convenience init(
         engine: UnkernelEngine,
+        llmServer: UnkernelLLMServer? = nil,
         initialSnapshot: UnkernelACPSnapshot = .initial
     ) {
         self.init(
-            client: UnkernelACPClient(engine: engine),
+            client: UnkernelACPClient(engine: engine, llmServer: llmServer),
             initialSnapshot: initialSnapshot
         )
     }
