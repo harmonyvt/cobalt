@@ -424,6 +424,9 @@ struct TVAccountScreen: View {
         qrImage = nil
         pairingState = .starting
         let apiBase = appModel.settings.serverURL
+        let startedAt = ContinuousClock.now
+        TVAnalytics.event("tv_pairing_started", values: ["method": .string("qr")])
+        Telemetry.log(.info, .app, "tv pairing started", data: ["method": .string("qr")])
 
         pairingTask = Task {
             let client = DevicePairingClient(apiBase: apiBase)
@@ -442,6 +445,11 @@ struct TVAccountScreen: View {
                     guard !Task.isCancelled else { return }
                     if Date() >= start.expiresAt {
                         pairingState = .expired
+                        TVAnalytics.event("tv_pairing_failed", values: [
+                            "method": .string("qr"),
+                            "reason": .string("expired"),
+                        ])
+                        Telemetry.log(.warn, .app, "tv pairing expired")
                         return
                     }
                     let poll = try await client.poll(start)
@@ -451,9 +459,24 @@ struct TVAccountScreen: View {
                         continue
                     case .expired:
                         pairingState = .expired
+                        TVAnalytics.event("tv_pairing_failed", values: [
+                            "method": .string("qr"),
+                            "reason": .string("expired"),
+                        ])
+                        Telemetry.log(.warn, .app, "tv pairing expired")
                         return
                     case .approved(let key, _):
                         try await appModel.setAPIKey(pasted: key)
+                        TVAnalytics.sync(model: appModel)
+                        let elapsedMs = Self.elapsedMilliseconds(since: startedAt)
+                        TVAnalytics.event("tv_pairing_completed", values: [
+                            "method": .string("qr"),
+                            "duration_ms": .int(elapsedMs),
+                        ])
+                        Telemetry.log(.info, .app, "tv pairing completed", data: [
+                            "method": .string("qr"),
+                            "duration_ms": .int(elapsedMs),
+                        ])
                         await appModel.twitch.load(force: true)
                         pairingState = .idle
                         onSignedIn()
@@ -462,6 +485,15 @@ struct TVAccountScreen: View {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                let reason = Self.pairingErrorReason(error)
+                TVAnalytics.event("tv_pairing_failed", values: [
+                    "method": .string("qr"),
+                    "reason": .string(reason),
+                ])
+                Telemetry.log(.warn, .app, "tv pairing failed", data: [
+                    "method": .string("qr"),
+                    "reason": .string(reason),
+                ])
                 pairingState = .failed("Could not start pairing. Check your network and try again.")
             }
         }
@@ -470,14 +502,40 @@ struct TVAccountScreen: View {
     private func submitAPIKey() async {
         do {
             try await appModel.setAPIKey(pasted: keyInput)
+            TVAnalytics.sync(model: appModel)
+            TVAnalytics.event("tv_pairing_completed", values: ["method": .string("api_key")])
+            Telemetry.log(.info, .app, "tv pairing completed", data: ["method": .string("api_key")])
             showKeySheet = false
             keyInput = ""
             keyError = nil
             await appModel.twitch.load(force: true)
             onSignedIn()
         } catch {
+            let reason = Self.pairingErrorReason(error)
+            TVAnalytics.event("tv_pairing_failed", values: [
+                "method": .string("api_key"),
+                "reason": .string(reason),
+            ])
+            Telemetry.log(.warn, .app, "tv api key rejected", data: ["reason": .string(reason)])
             keyError = "That does not look like a valid Capystore API key."
         }
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = start.duration(to: .now)
+        let (seconds, attoseconds) = elapsed.components
+        return max(0, Int(seconds * 1000) + Int(attoseconds / 1_000_000_000_000_000))
+    }
+
+    private static func pairingErrorReason(_ error: any Error) -> String {
+        if let keyErr = error as? KeyInputError {
+            switch keyErr {
+            case .notAKey: return "invalid_key"
+            case .couldNotSave: return "keychain_save_failed"
+            }
+        }
+        let ns = error as NSError
+        return TVAnalytics.sanitizedReason("\(ns.domain):\(ns.code)")
     }
 
     private func submitServer() async {

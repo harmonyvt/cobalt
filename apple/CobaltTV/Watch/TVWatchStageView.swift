@@ -483,7 +483,7 @@ struct TVWatchStageView: View {
                         title: host.layoutMode.label(streamCount: streamCount),
                         symbol: host.layoutMode.symbol
                     ) {
-                        host.layoutMode = host.layoutMode.toggled
+                        host.toggleLayoutMode()
                         bumpHUDTimer()
                     }
                 }

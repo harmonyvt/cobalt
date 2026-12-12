@@ -205,6 +205,8 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     @ObservationIgnored private var audioApplyTask: Task<Void, Never>?
     @ObservationIgnored private var activeAuthToken: String?
     @ObservationIgnored private weak var twitchStore: TwitchStore?
+    @ObservationIgnored private var slotStartTimes: [TwitchStreamSlot: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var slotReportedPlaying: Set<TwitchStreamSlot> = []
 
     var activeSlots: [TwitchStreamSlot] {
         TwitchStreamSlot.slots(forCount: activeChannels.count)
@@ -507,6 +509,18 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
                 store.combinedChat.setFilter(chatFilter.asChatFilter)
             }
         }
+
+        let platforms = Array(Set(normalized.map { StreamAddress.platform(for: $0).rawValue })).sorted().joined(separator: ",")
+        TVAnalytics.event("tv_stream_started", values: [
+            "streamCount": .int(normalized.count),
+            "layoutMode": .string(layoutMode.rawValue),
+            "platforms": .string(platforms),
+        ])
+        Telemetry.log(.info, .live, "tv stream started", data: [
+            "streamCount": .int(normalized.count),
+            "layoutMode": .string(layoutMode.rawValue),
+            "platforms": .string(platforms),
+        ])
     }
 
     /// Applies an incoming multi-stream handoff payload from iPhone or Mac.
@@ -565,6 +579,14 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         focus(next)
     }
 
+    func toggleLayoutMode() {
+        layoutMode = layoutMode.toggled
+        TVAnalytics.event("tv_layout_changed", values: [
+            "layoutMode": .string(layoutMode.rawValue),
+            "streamCount": .int(activeChannels.count),
+        ])
+    }
+
     /// Routes 100% audio to whichever stream currently has spotlight focus (and unmutes).
     func setAudioFollowFocus() {
         let wasMuted = isMuted
@@ -574,6 +596,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         } else if wasMuted || audioMixer.audibleSlots.isEmpty {
             audioMixer.syncToTarget(animated: true)
         }
+        reportAudioModeChanged()
     }
 
     /// Mixes all active streams simultaneously with equal-power normalization (`sum(g_i^2) == 1`) and unmutes.
@@ -584,6 +607,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         } else {
             audioMixer.syncToTarget(animated: true)
         }
+        reportAudioModeChanged()
     }
 
     /// Toggles one stream in or out of the multi-stream audio mix without disrupting other audible streams.
@@ -596,12 +620,14 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if isMuted {
             isMuted = false
             audioMixer.pinAudio(to: slot, animated: true)
+            reportAudioModeChanged()
             return
         }
         audioMixer.toggleInMix(slot, animated: true)
         if audioMixer.audibleSlots.isEmpty {
             isMuted = true
         }
+        reportAudioModeChanged()
     }
 
     /// Pins exclusive audio to `slot` regardless of visual spotlight. Calling again on the already-solo'd slot
@@ -613,6 +639,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         } else {
             isMuted = false
             audioMixer.pinAudio(to: slot, animated: true)
+            reportAudioModeChanged()
         }
     }
 
@@ -664,6 +691,26 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
                 updateMuteOnEndpoints: true
             )
         }
+        reportAudioModeChanged()
+    }
+
+    private func reportAudioModeChanged() {
+        let mode: String
+        if isMuted {
+            mode = "muted"
+        } else {
+            switch audioMixer.mode {
+            case .followSpotlight: mode = "follow_spotlight"
+            case .multi: mode = "multi"
+            case .pinned: mode = "pinned"
+            }
+        }
+        TVAnalytics.event("tv_audio_mode_changed", values: [
+            "mode": .string(mode),
+            "muted": .bool(isMuted),
+            "streamCount": .int(activeChannels.count),
+            "spotlightSlot": .string(audioMixer.spotlightSlot.label),
+        ])
     }
 
     func togglePlayPause() {
@@ -729,6 +776,8 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         stopSlot(slot)
         let engine = TwitchNativeEngine()
         engines[slot] = engine
+        slotStartTimes[slot] = .now
+        slotReportedPlaying.remove(slot)
 
         var initial = TVStreamSlotState()
         initial.channel = channel
@@ -770,6 +819,8 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if let eng = engines.removeValue(forKey: slot) {
             Task { await eng.stop() }
         }
+        slotStartTimes.removeValue(forKey: slot)
+        slotReportedPlaying.remove(slot)
         slotStates[slot] = nil
     }
 
@@ -803,6 +854,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         guard self.channel(for: slot) == channel else { return }
         var st = slotStates[slot] ?? TVStreamSlotState(channel: channel)
         var becamePlaying = false
+        let platform = StreamAddress.platform(for: channel).rawValue
         switch event {
         case .loading:
             st.isLoading = true
@@ -821,15 +873,36 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             st.isBuffering = false
             st.isOffline = false
             st.hasError = false
+            if slotReportedPlaying.insert(slot).inserted {
+                let startupMs = slotStartTimes[slot].map(Self.elapsedMilliseconds(since:)) ?? 0
+                var values: [String: TelemetryValue] = [
+                    "slot": .string(slot.label),
+                    "startupMs": .int(startupMs),
+                    "streamCount": .int(activeChannels.count),
+                    "platform": .string(platform),
+                ]
+                if let delay = st.delay, delay.isFinite {
+                    values["delay"] = .double((delay * 100).rounded() / 100)
+                }
+                TVAnalytics.event("tv_stream_playing", values: values)
+            }
         case .paused:
             st.isPlaying = false
         case .userPausedChanged:
             break
         case .offline:
+            let wasOffline = st.isOffline
             st.isLoading = false
             st.isPlaying = false
             st.isBuffering = false
             st.isOffline = true
+            if !wasOffline {
+                TVAnalytics.event("tv_stream_offline", values: [
+                    "slot": .string(slot.label),
+                    "streamCount": .int(activeChannels.count),
+                    "platform": .string(platform),
+                ])
+            }
         case .stats(let stats):
             st.delay = stats.delay
             st.isBuffering = stats.isBuffering
@@ -839,6 +912,15 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             st.isBuffering = false
             st.hasError = true
             st.errorMessage = reason
+            let cleanReason = TVAnalytics.sanitizedReason(reason)
+            let values: [String: TelemetryValue] = [
+                "slot": .string(slot.label),
+                "reason": .string(cleanReason),
+                "streamCount": .int(activeChannels.count),
+                "platform": .string(platform),
+            ]
+            TVAnalytics.event("tv_stream_failed", values: values)
+            Telemetry.log(.warn, .live, "tv stream failed", data: values)
         }
         if st != slotStates[slot] {
             slotStates[slot] = st
@@ -846,6 +928,12 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         if becamePlaying {
             syncSingleSlotAudio(slot)
         }
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = start.duration(to: .now)
+        let (seconds, attoseconds) = elapsed.components
+        return max(0, Int(seconds * 1000) + Int(attoseconds / 1_000_000_000_000_000))
     }
 
     // MARK: - TwitchMultiAudioTarget

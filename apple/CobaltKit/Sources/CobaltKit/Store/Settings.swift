@@ -116,8 +116,13 @@ enum AppGroup {
         }
     }
 
-    private static func applicationSupportURL() -> URL? {
+    nonisolated private static func applicationSupportURL() -> URL? {
+        #if os(tvOS)
+        // tvOS sandboxes disallow writing to Application Support on hardware; Caches is persistent across launches.
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        #else
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        #endif
     }
 
     /// The Mac has no extension and never opens the group container (that triggers the "access data

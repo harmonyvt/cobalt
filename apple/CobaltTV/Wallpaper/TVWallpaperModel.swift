@@ -61,6 +61,11 @@ final class TVWallpaperModel: LifecycleAware {
     @ObservationIgnored private var userPaused = false
     @ObservationIgnored private var hasLoadedPool = false
     @ObservationIgnored private weak var appModel: AppModel?
+    @ObservationIgnored private var lastConnectionState: StageAmbientConnectionState = .idle
+    @ObservationIgnored private var lastReportedPoolCount: Int?
+    @ObservationIgnored private var lastReportedDensity: Int?
+
+    private static let hardwareVideoCap = 5
 
     private var isVisible: Bool { !activeTokens.isEmpty || legacyVisible }
 
@@ -101,11 +106,12 @@ final class TVWallpaperModel: LifecycleAware {
         self.source = Self.loadSavedSource(from: defaults)
 
         // Apple TV 4K handles up to 5 scatter videos + 1 spotlight video smoothly in hardware without dropping frames.
-        self.engine = StageAmbientEngine(hardwareVideoCap: 5, enableWebSocket: false)
+        self.engine = StageAmbientEngine(hardwareVideoCap: Self.hardwareVideoCap, enableWebSocket: false)
         AppLifecycle.shared.register(self, order: .media)
         self.listenTask = Task { [weak self, engine] in
             for await snap in engine.snapshots {
                 guard let self else { return }
+                self.observeSnapshotTransition(snap)
                 if snap != self.snapshot {
                     self.snapshot = snap
                 }
@@ -152,6 +158,9 @@ final class TVWallpaperModel: LifecycleAware {
         loadTask?.cancel()
         loadTask = nil
         hasLoadedPool = false
+        lastConnectionState = .idle
+        lastReportedPoolCount = nil
+        lastReportedDensity = nil
         phase = .idle
         let eng = engine
         Task { await eng.stop() }
@@ -183,7 +192,20 @@ final class TVWallpaperModel: LifecycleAware {
 
         let wasRunning = hasLoadedPool && phase == .running
         hasLoadedPool = true
+        lastReportedPoolCount = nil
+        lastReportedDensity = nil
         phase = .running
+        TVAnalytics.event("tv_wallpaper_started", values: [
+            "hardware_video_cap": .int(Self.hardwareVideoCap),
+            "is_reload": .bool(wasRunning),
+            "source_kind": .string(Self.sourceAnalyticsKind(nextSource)),
+            "item_count": .int(stageItems.count),
+        ])
+        Telemetry.log(.info, .ui, "tv wallpaper started", data: [
+            "is_reload": .bool(wasRunning),
+            "source_kind": .string(Self.sourceAnalyticsKind(nextSource)),
+            "item_count": .int(stageItems.count),
+        ])
         let cfg = ambientConfig
         let eng = engine
         Task {
@@ -373,7 +395,20 @@ final class TVWallpaperModel: LifecycleAware {
     private func applyLoadedPool(_ items: [StageItem], replaceExisting: Bool) {
         let wasRunning = hasLoadedPool && phase == .running
         hasLoadedPool = true
+        lastReportedPoolCount = nil
+        lastReportedDensity = nil
         phase = .running
+        TVAnalytics.event("tv_wallpaper_started", values: [
+            "hardware_video_cap": .int(Self.hardwareVideoCap),
+            "is_reload": .bool(wasRunning),
+            "source_kind": .string(Self.sourceAnalyticsKind(source)),
+            "item_count": .int(items.count),
+        ])
+        Telemetry.log(.info, .ui, "tv wallpaper started", data: [
+            "is_reload": .bool(wasRunning),
+            "source_kind": .string(Self.sourceAnalyticsKind(source)),
+            "item_count": .int(items.count),
+        ])
         let cfg = ambientConfig
         let eng = engine
         Task {
@@ -469,6 +504,18 @@ final class TVWallpaperModel: LifecycleAware {
     }
 
     func reportTileFailed(_ id: UUID) {
+        let tile = snapshot.tiles.first { $0.id == id }
+        let mediaKind = tile.map { $0.item.kind == .video ? "video" : "image" } ?? "unknown"
+        let playsVideo = tile?.playsVideo ?? false
+        var values: [String: TelemetryValue] = [
+            "media_kind": .string(mediaKind),
+            "plays_video": .bool(playsVideo),
+        ]
+        if let slotIndex = tile?.slotIndex {
+            values["slot_index"] = .int(slotIndex)
+        }
+        TVAnalytics.event("tv_wallpaper_tile_failed", values: values)
+        Telemetry.log(.warn, .ui, "tv wallpaper tile failed", data: values)
         let eng = engine
         Task { await eng.reportTileFailed(id) }
     }
@@ -476,6 +523,17 @@ final class TVWallpaperModel: LifecycleAware {
     func reportSpotlightReady(_ id: UUID) {
         let eng = engine
         Task { await eng.reportSpotlightReady(id) }
+    }
+
+    func reportVideoError(role: String, source: String, domain: String, code: Int) {
+        let values: [String: TelemetryValue] = [
+            "role": .string(role),
+            "source": .string(source),
+            "error_domain": .string(TVAnalytics.sanitizedReason(domain, maxChars: 64)),
+            "error_code": .int(code),
+        ]
+        TVAnalytics.event("tv_wallpaper_video_error", values: values)
+        Telemetry.log(.warn, .ui, "tv wallpaper video error", data: values)
     }
 
     func reportSpotlightEnded(_ id: UUID) {
@@ -495,6 +553,57 @@ final class TVWallpaperModel: LifecycleAware {
 
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
         syncPausedState(foreground: snapshot.isForeground)
+    }
+
+    private func observeSnapshotTransition(_ next: StageAmbientSnapshot) {
+        let prev = lastConnectionState
+        let curr = next.connectionState
+        if prev != curr {
+            lastConnectionState = curr
+            if prev == .live, curr != .live, curr != .idle {
+                let values: [String: TelemetryValue] = [
+                    "previous_state": .string(Self.connectionLabel(prev)),
+                    "new_state": .string(Self.connectionLabel(curr)),
+                    "poolCount": .int(next.poolCount),
+                ]
+                TVAnalytics.event("tv_wallpaper_ws_disconnected", values: values)
+                Telemetry.log(.warn, .net, "tv wallpaper ws disconnected", data: values)
+            }
+        }
+
+        if curr == .live, next.poolCount > 0 {
+            let changed = lastReportedPoolCount != next.poolCount || lastReportedDensity != next.effectiveDensity
+            if changed {
+                lastReportedPoolCount = next.poolCount
+                lastReportedDensity = next.effectiveDensity
+                TVAnalytics.event("tv_wallpaper_state_loaded", values: [
+                    "poolCount": .int(next.poolCount),
+                    "density": .int(next.effectiveDensity),
+                    "tileCount": .int(next.tiles.count),
+                    "hasSpotlight": .bool(next.spotlight != nil),
+                ])
+            }
+        }
+    }
+
+    private static func connectionLabel(_ state: StageAmbientConnectionState) -> String {
+        switch state {
+        case .idle: "idle"
+        case .connecting: "connecting"
+        case .live: "live"
+        case .reconnecting: "reconnecting"
+        case .rotated: "rotated"
+        case .failed: "failed"
+        }
+    }
+
+    private static func sourceAnalyticsKind(_ source: TVGallerySource) -> String {
+        switch source {
+        case .all: "all"
+        case .search: "search"
+        case .collection: "collection"
+        case .group: "group"
+        }
     }
 
     private func syncPausedState(foreground: Bool? = nil) {
