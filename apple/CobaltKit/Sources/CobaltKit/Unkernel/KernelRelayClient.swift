@@ -702,6 +702,8 @@ public actor KernelRelayClient {
 
     private var lifecycleRegistered = false
     private var lifecycleAdapter: UnkernelLifecycleAdapter?
+    private var pausedForBackground = false
+    private let backgroundedFlag = Mutex<Bool>(false)
 
     public init(
         engine: UnkernelEngine,
@@ -746,7 +748,8 @@ public actor KernelRelayClient {
 
     // MARK: - Lifecycle Registration (Rule 9)
 
-    /// Registers once with `AppLifecycle` (`.work` order) to disconnect cleanly on app termination.
+    /// Registers once with `AppLifecycle` (`.work` order) to pause cleanly on iOS backgrounding,
+    /// reconnect smoothly on `.becameActive`, and disconnect cleanly on app termination.
     public func registerLifecycle(with lifecycle: AppLifecycle? = nil) async {
         guard !lifecycleRegistered else { return }
         lifecycleRegistered = true
@@ -755,8 +758,21 @@ public actor KernelRelayClient {
             let target = lifecycle ?? AppLifecycle.shared
             let bridge = UnkernelLifecycleAdapter(
                 onLifecycle: { [weak self] event, _ in
-                    if case .willTerminate = event {
-                        Task { await self?.disconnect() }
+                    guard let self else { return }
+                    switch event {
+                    case .didEnterBackground:
+                        // Flip synchronously before iOS tears down background sockets so any concurrent
+                        // receive error is recognized as an expected lifecycle pause rather than transport failure.
+                        self.markBackgrounded(true)
+                        Task { await self.pauseForBackground() }
+                    case .becameActive:
+                        self.markBackgrounded(false)
+                        Task { await self.resumeFromBackground() }
+                    case .willTerminate:
+                        self.markBackgrounded(false)
+                        Task { await self.disconnect() }
+                    default:
+                        break
                     }
                 },
                 onPurge: { _ in }
@@ -765,6 +781,14 @@ public actor KernelRelayClient {
             return bridge
         }
         self.lifecycleAdapter = adapter
+    }
+
+    nonisolated private func markBackgrounded(_ backgrounded: Bool) {
+        backgroundedFlag.withLock { $0 = backgrounded }
+    }
+
+    nonisolated private var isBackgrounded: Bool {
+        backgroundedFlag.withLock { $0 }
     }
 
     // MARK: - Snapshots (Rule 2)
@@ -797,6 +821,8 @@ public actor KernelRelayClient {
     ) async {
         MainThreadGuard.assertOffMain()
 
+        pausedForBackground = false
+        markBackgrounded(false)
         await teardownCurrentSession(resetTo: .connecting, clearConfig: false)
 
         let config = ConnectionConfig(
@@ -824,7 +850,49 @@ public actor KernelRelayClient {
     /// Explicitly disconnects the relay and stops all reconnect attempts.
     public func disconnect() async {
         MainThreadGuard.assertOffMain()
+        pausedForBackground = false
+        markBackgrounded(false)
         await teardownCurrentSession(resetTo: .disconnected, clearConfig: true)
+    }
+
+    /// Cleanly pauses the relay when the app enters the background on iOS, closing the WebSocket
+    /// gracefully without logging a `relay_transport_failed` disconnect and preserving `connectionConfig`
+    /// so `resumeFromBackground()` reconnects smoothly on `.becameActive`.
+    public func pauseForBackground() async {
+        MainThreadGuard.assertOffMain()
+        markBackgrounded(true)
+        guard connectionConfig != nil else { return }
+        guard !pausedForBackground else { return }
+        pausedForBackground = true
+        await teardownCurrentSession(
+            resetTo: .paused,
+            clearConfig: false,
+            closeCode: 1001,
+            closeReason: "app_background",
+            isBackgroundPause: true
+        )
+    }
+
+    /// Reconnects smoothly after `pauseForBackground()` when the app returns to `.becameActive`.
+    public func resumeFromBackground() async {
+        MainThreadGuard.assertOffMain()
+        markBackgrounded(false)
+        guard pausedForBackground else { return }
+        pausedForBackground = false
+        guard let config = connectionConfig, connectionLoopTask == nil else { return }
+
+        generation &+= 1
+        snapshot.state = .connecting
+        snapshot.connectedSince = nil
+        snapshot.lastError = nil
+        snapshot.inFlightCount = 0
+        publishSnapshot()
+
+        let currentGen = generation
+        startEngineObserver(generation: currentGen)
+        connectionLoopTask = Task { [weak self] in
+            await self?.runConnectionLoop(config: config, generation: currentGen)
+        }
     }
 
     /// Updates whether remote `box.*` calls are allowed to route to this device, pushing a live `status` frame if connected.
@@ -881,7 +949,7 @@ public actor KernelRelayClient {
                 await markPermanentFailure(error.localizedDescription, generation: expectedGen)
                 return
             } catch {
-                guard !Task.isCancelled && generation == expectedGen else { return }
+                guard !Task.isCancelled && generation == expectedGen && !isBackgrounded && !pausedForBackground else { return }
                 UnkernelTelemetry.capture("unkernel_relay", [
                     "event": .string("disconnected"),
                     "reconnect_attempt": .int(attempt),
@@ -900,7 +968,7 @@ public actor KernelRelayClient {
                 continue
             }
 
-            guard !Task.isCancelled && generation == expectedGen else {
+            guard !Task.isCancelled && generation == expectedGen && !isBackgrounded && !pausedForBackground else {
                 await socket.close(code: 1000, reason: "cancelled")
                 return
             }
@@ -923,7 +991,7 @@ public actor KernelRelayClient {
                 return
             } catch {
                 await clearActiveSocket(socket, code: 1011, reason: "hello failed")
-                guard !Task.isCancelled && generation == expectedGen else { return }
+                guard !Task.isCancelled && generation == expectedGen && !isBackgrounded && !pausedForBackground else { return }
                 UnkernelTelemetry.capture("unkernel_relay", [
                     "event": .string("disconnected"),
                     "reconnect_attempt": .int(attempt),
@@ -998,7 +1066,7 @@ public actor KernelRelayClient {
                 return
             }
 
-            guard !Task.isCancelled && generation == expectedGen else { return }
+            guard !Task.isCancelled && generation == expectedGen && !isBackgrounded && !pausedForBackground else { return }
 
             UnkernelTelemetry.capture("unkernel_relay", [
                 "event": .string("disconnected"),
@@ -1021,12 +1089,19 @@ public actor KernelRelayClient {
         }
     }
 
-    private func teardownCurrentSession(resetTo targetState: KernelRelayState, clearConfig: Bool) async {
+    private func teardownCurrentSession(
+        resetTo targetState: KernelRelayState,
+        clearConfig: Bool,
+        closeCode: Int = 1000,
+        closeReason: String = "client disconnect",
+        isBackgroundPause: Bool = false
+    ) async {
         generation &+= 1
         if clearConfig {
             connectionConfig = nil
         }
 
+        let hadActiveLoop = connectionLoopTask != nil
         connectionLoopTask?.cancel()
         connectionLoopTask = nil
 
@@ -1042,14 +1117,24 @@ public actor KernelRelayClient {
 
         if let socket = activeSocket {
             activeSocket = nil
-            await socket.close(code: 1000, reason: "client disconnect")
-            if targetState == .disconnected {
+            await socket.close(code: closeCode, reason: closeReason)
+            if isBackgroundPause {
+                UnkernelTelemetry.capture("unkernel_relay", [
+                    "event": .string("paused"),
+                    "reason": .string("app_background"),
+                ])
+            } else if targetState == .disconnected {
                 UnkernelTelemetry.capture("unkernel_relay", [
                     "event": .string("disconnected"),
                     "reconnect_attempt": .int(0),
                     "error_code": .string("client_disconnect"),
                 ])
             }
+        } else if isBackgroundPause && hadActiveLoop {
+            UnkernelTelemetry.capture("unkernel_relay", [
+                "event": .string("paused"),
+                "reason": .string("app_background"),
+            ])
         }
         lastSentStatusPayload = nil
 
@@ -1058,7 +1143,7 @@ public actor KernelRelayClient {
         snapshot.state = targetState
         snapshot.connectedSince = nil
         snapshot.inFlightCount = 0
-        if targetState == .disconnected {
+        if targetState == .disconnected || isBackgroundPause {
             snapshot.lastError = nil
         }
         publishSnapshot()

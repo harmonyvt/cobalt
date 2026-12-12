@@ -179,6 +179,11 @@ public protocol LocalModelRuntimeBackend: Sendable {
     ) async throws
     /// Releases loaded model weights from memory immediately (weights remain on disk).
     func unloadModel() async
+    /// Synchronously updates whether GPU execution is permitted (false while backgrounded on iOS).
+    /// When transitioning to `false`, immediately cancels any active load/prefill/generation tasks.
+    func setExecutionAllowed(_ allowed: Bool)
+    /// Cancels any in-flight load/prefill/generation work and waits for GPU work to drain cleanly.
+    func cancelActiveWorkAndDrain() async
     /// Streams OpenAI-compatible completion deltas + parsed tool calls for a request.
     func streamCompletion(
         _ request: OpenAIChatCompletionRequest,
@@ -196,6 +201,8 @@ public extension LocalModelRuntimeBackend {
 
     func setMetalCacheLimit(bytes: Int) async {}
     func clearMetalCache() async {}
+    func setExecutionAllowed(_ allowed: Bool) {}
+    func cancelActiveWorkAndDrain() async {}
 }
 
 /// Safe fallback backend used in unit tests and iOS Simulator where Metal MLX shaders are unavailable.

@@ -1,5 +1,6 @@
 import CobaltKit
 import Foundation
+import Synchronization
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -113,9 +114,30 @@ private struct SwiftTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader {
 /// Qwen 3.5, LFM 3 text, LFM 2.5 VL, Ministral 3, Gemma 4) over Metal.
 ///
 /// Enforces single-model residency, low `MLX.Memory.cacheLimit` (32 MB), iOS `os_proc_available_memory()`
-/// pre-load guards, and clamped `maxKVSize` to keep Cobalt safe under iOS Jetsam alongside Unkernel.
+/// pre-load guards, strict pre-prefill prompt token budget trimming (`<= maxKVSize`), and synchronous
+/// cancellation + Metal GPU stream draining before backgrounding or weight eviction.
 actor MLXLocalModelBackend: LocalModelRuntimeBackend {
     private static let defaultMetalCacheLimitBytes = 32 * 1024 * 1024 // 32 MB Jetsam-safe cache cap
+    private static let defaultPrefillStepSize = 256 // Responsive cancellation granularity between prefill chunks
+
+    private enum RequestContext {
+        @TaskLocal static var taskID: UUID?
+    }
+
+    private struct ActiveWorkState {
+        var executionAllowed: Bool = true
+        var tasks: [UUID: Task<Void, Never>] = [:]
+    }
+
+    private struct PreparedGeneration: Sendable {
+        let stream: AsyncStream<Generation>
+        let task: Task<Void, Never>
+        let trimmedEntries: Int
+        let toolsDropped: Int
+        let prepMs: Int
+    }
+
+    private let workState = Mutex<ActiveWorkState>(ActiveWorkState())
 
     private var activeModelID: String?
     private var activeDirectoryPath: String?
@@ -127,6 +149,58 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
     private var lastCompletionTokens: Int = 0
 
     nonisolated var isRuntimeSupported: Bool { true }
+
+    nonisolated var isExecutionAllowed: Bool {
+        workState.withLock { $0.executionAllowed }
+    }
+
+    nonisolated func setExecutionAllowed(_ allowed: Bool) {
+        let toCancel: [Task<Void, Never>] = workState.withLock { state in
+            state.executionAllowed = allowed
+            guard !allowed else { return [] }
+            return Array(state.tasks.values)
+        }
+        for task in toCancel {
+            task.cancel()
+        }
+    }
+
+    nonisolated private func registerTrackedTask(_ id: UUID, task: Task<Void, Never>) -> Bool {
+        let allowed: Bool = workState.withLock { state in
+            state.tasks[id] = task
+            return state.executionAllowed
+        }
+        if !allowed {
+            task.cancel()
+        }
+        return allowed
+    }
+
+    nonisolated private func unregisterTrackedTask(_ id: UUID) {
+        _ = workState.withLock { state in
+            state.tasks.removeValue(forKey: id)
+        }
+    }
+
+    func cancelActiveWorkAndDrain() async {
+        MainThreadGuard.assertOffMain()
+        let currentRequestID = RequestContext.taskID
+        while true {
+            let pending: [Task<Void, Never>] = workState.withLock { state in
+                state.tasks.compactMap { id, task in
+                    id == currentRequestID ? nil : task
+                }
+            }
+            guard !pending.isEmpty else { break }
+            for task in pending {
+                task.cancel()
+            }
+            for task in pending {
+                await task.value
+            }
+        }
+        MLX.Stream.gpu.synchronize()
+    }
 
     func loadedModelID() async -> String? {
         activeModelID
@@ -165,6 +239,12 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         options: LocalModelInferenceOptions
     ) async throws {
         MainThreadGuard.assertOffMain()
+        guard isExecutionAllowed else {
+            throw UnkernelLLMError.localModelError(
+                "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+            )
+        }
+        try Task.checkCancellation()
 
         let requestedCacheLimit = max(16, min(128, options.metalCacheLimitMB)) * 1024 * 1024
         metalCacheLimitBytes = requestedCacheLimit
@@ -179,10 +259,17 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             return
         }
 
-        // Release any previously loaded model BEFORE allocating a new one.
+        // Release any previously loaded model (draining active GPU work first) BEFORE allocating a new one.
         if activeContainer != nil {
             await unloadModel()
         }
+
+        guard isExecutionAllowed else {
+            throw UnkernelLLMError.localModelError(
+                "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+            )
+        }
+        try Task.checkCancellation()
 
         // iOS Jetsam pre-flight guard: refuse a load that exceeds live `os_proc_available_memory()`.
         #if os(iOS)
@@ -209,9 +296,20 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
                         using: tokenizerLoader
                     )
                 } catch is CancellationError {
+                    MLX.Stream.gpu.synchronize()
+                    MLX.Memory.clearCache()
                     phase = activeContainer != nil ? .resident : .unloaded
                     throw CancellationError()
                 } catch {
+                    try Task.checkCancellation()
+                    guard isExecutionAllowed else {
+                        MLX.Stream.gpu.synchronize()
+                        MLX.Memory.clearCache()
+                        phase = activeContainer != nil ? .resident : .unloaded
+                        throw UnkernelLLMError.localModelError(
+                            "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                        )
+                    }
                     // Fallback to LLM factory if a custom/text-only checkpoint lacks vision config.
                     container = try await LLMModelFactory.shared.loadContainer(
                         from: directory,
@@ -225,11 +323,26 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
                 )
             }
         } catch is CancellationError {
+            MLX.Stream.gpu.synchronize()
+            MLX.Memory.clearCache()
             phase = activeContainer != nil ? .resident : .unloaded
             throw CancellationError()
         } catch {
             phase = .error
             throw LocalModelPromptFormatter.classifyError(error, defaultToNonRetryableLocalError: true)
+        }
+
+        // If the app backgrounded or the task was cancelled while weights were loading, drain and discard cleanly.
+        if Task.isCancelled || !isExecutionAllowed {
+            MLX.Stream.gpu.synchronize()
+            MLX.Memory.clearCache()
+            phase = activeContainer != nil ? .resident : .unloaded
+            if !isExecutionAllowed {
+                throw UnkernelLLMError.localModelError(
+                    "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                )
+            }
+            throw CancellationError()
         }
 
         activeModelID = descriptor.id
@@ -239,6 +352,9 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
     }
 
     func unloadModel() async {
+        MainThreadGuard.assertOffMain()
+        // Never release `activeContainer` or clear Metal buffers while prefill/decode kernels are still in flight.
+        await cancelActiveWorkAndDrain()
         activeContainer = nil
         activeModelID = nil
         activeDirectoryPath = nil
@@ -255,21 +371,36 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         directory: URL,
         options: LocalModelInferenceOptions
     ) -> AsyncThrowingStream<OpenAIStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    try await self.runStreamingCompletion(
-                        request,
-                        descriptor: descriptor,
-                        directory: directory,
-                        options: options,
-                        continuation: continuation
+        guard isExecutionAllowed else {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(
+                    throwing: UnkernelLLMError.localModelError(
+                        "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
                     )
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                )
+            }
+        }
+
+        return AsyncThrowingStream { continuation in
+            let requestID = UUID()
+            let task = Task {
+                defer { self.unregisterTrackedTask(requestID) }
+                await RequestContext.$taskID.withValue(requestID) {
+                    do {
+                        try await self.runStreamingCompletion(
+                            request,
+                            descriptor: descriptor,
+                            directory: directory,
+                            options: options,
+                            continuation: continuation
+                        )
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
                 }
             }
+            _ = self.registerTrackedTask(requestID, task: task)
             continuation.onTermination = { _ in
                 task.cancel()
             }
@@ -283,6 +414,13 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         options: LocalModelInferenceOptions,
         continuation: AsyncThrowingStream<OpenAIStreamEvent, Error>.Continuation
     ) async throws {
+        guard isExecutionAllowed else {
+            throw UnkernelLLMError.localModelError(
+                "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+            )
+        }
+        try Task.checkCancellation()
+
         let needsLoad = activeModelID != descriptor.id
             || activeDirectoryPath != directory.path
             || activeContainer == nil
@@ -294,28 +432,26 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         guard let container = activeContainer else {
             throw UnkernelLLMError.localModelError("Failed to initialize MLX container for \(descriptor.displayName).")
         }
-        continuation.yield(.prefilling)
+        try Task.checkCancellation()
+        guard isExecutionAllowed else {
+            throw UnkernelLLMError.localModelError(
+                "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+            )
+        }
 
+        continuation.yield(.prefilling)
         continuation.yield(.statusPhase(.preparingPrompt))
 
-        let rawMessages = LocalModelPromptFormatter.templateMessages(from: request.messages)
-        let toolSpecs = LocalModelPromptFormatter.sanitizeTools(request.tools)
-
-        let hasTools = !(toolSpecs ?? []).isEmpty
-        let disableThinking = options.disableThinkingForFx && (hasTools || descriptor.supportsThinking)
+        let effectiveContextCap = min(descriptor.maxContextWindow, options.contextCap)
+        let hasRequestedTools = !(request.tools ?? []).isEmpty && (request.toolChoice ?? .auto) != .none
+        let disableThinking = options.disableThinkingForFx && (hasRequestedTools || descriptor.supportsThinking)
         var additionalContext: [String: any Sendable] = [:]
         if descriptor.supportsThinking {
             additionalContext["enable_thinking"] = !disableThinking
         }
         let immutableContext = additionalContext.isEmpty ? nil : additionalContext
-
         let effectiveTemp = Float(request.temperature ?? (disableThinking ? options.temperature : 1.0))
-        let maxTokens = request.maxTokens ?? request.maxCompletionTokens ?? 2048
-        let params = GenerateParameters(
-            maxTokens: maxTokens,
-            maxKVSize: options.contextCap,
-            temperature: effectiveTemp
-        )
+        let requestedMaxTokens = request.effectiveMaxTokens
 
         phase = .generating
         defer {
@@ -326,34 +462,176 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             }
         }
 
-        let stream: AsyncStream<Generation>
+        let prepared: PreparedGeneration
         do {
-            stream = try await container.perform { context in
+            prepared = try await container.perform { context in
+                try Task.checkCancellation()
+                guard self.isExecutionAllowed else {
+                    throw UnkernelLLMError.localModelError(
+                        "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                    )
+                }
+
+                let prepStart = ContinuousClock.now
+                let trimmed = try LocalModelPromptFormatter.trimToBudget(
+                    messages: request.messages,
+                    tools: request.tools,
+                    toolChoice: request.toolChoice,
+                    contextCap: effectiveContextCap,
+                    requestedMaxTokens: requestedMaxTokens,
+                    tokenCounter: { templateMsgs, toolDicts in
+                        if let tokens = try? context.tokenizer.applyChatTemplate(
+                            messages: templateMsgs,
+                            tools: toolDicts,
+                            additionalContext: immutableContext
+                        ) {
+                            return tokens.count
+                        }
+                        let approxMsgs = templateMsgs.map { dict in
+                            LocalModelNormalizedMessage(
+                                role: (dict["role"] as? String) ?? "user",
+                                content: (dict["content"] as? String) ?? ""
+                            )
+                        }
+                        return LocalModelPromptFormatter.estimateTokens(messages: approxMsgs, tools: toolDicts)
+                    }
+                )
+
+                try Task.checkCancellation()
+                guard self.isExecutionAllowed else {
+                    throw UnkernelLLMError.localModelError(
+                        "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                    )
+                }
+
                 let userInput = UserInput(
-                    messages: rawMessages,
-                    tools: toolSpecs,
+                    messages: trimmed.templateMessages,
+                    tools: trimmed.tools,
                     additionalContext: immutableContext
                 )
                 let lmInput = try await context.processor.prepare(input: userInput)
-                return try MLXLMCommon.generate(
+                let actualPromptTokens = lmInput.text.tokens.size
+                if actualPromptTokens > effectiveContextCap {
+                    throw UnkernelLLMError.contextLengthExceeded(
+                        tokenCount: actualPromptTokens,
+                        contextSize: effectiveContextCap,
+                        message: "Prepared MLX prompt has \(actualPromptTokens) tokens, exceeding the context cap of \(effectiveContextCap)."
+                    )
+                }
+
+                try Task.checkCancellation()
+                guard self.isExecutionAllowed else {
+                    throw UnkernelLLMError.localModelError(
+                        "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                    )
+                }
+
+                let effectiveMaxTokens = LocalModelPromptFormatter.computeGenerationMaxTokens(
+                    requestedMaxTokens: requestedMaxTokens,
+                    promptTokens: actualPromptTokens,
+                    contextCap: effectiveContextCap
+                )
+                let params = GenerateParameters(
+                    maxTokens: effectiveMaxTokens,
+                    maxKVSize: effectiveContextCap,
+                    temperature: effectiveTemp,
+                    prefill: PrefillParameters(stepSize: Self.defaultPrefillStepSize)
+                )
+
+                let reasoningPrimedInside = Self.promptPrimesReasoning(
                     input: lmInput,
-                    parameters: params,
-                    context: context
+                    configuration: context.configuration,
+                    tokenizer: context.tokenizer
+                )
+
+                let elapsed = prepStart.duration(to: ContinuousClock.now)
+                let prepMs = max(
+                    0,
+                    Int((Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15).rounded())
+                )
+
+                let stream: AsyncStream<Generation>
+                let genTask: Task<Void, Never>
+                if let diffusionModel = context.model as? any BlockDiffusionLanguageModel {
+                    let iterator = try BlockDiffusionTokenIterator(
+                        input: lmInput,
+                        model: diffusionModel,
+                        parameters: params
+                    )
+                    (stream, genTask) = MLXLMCommon.generateTask(
+                        promptTokenCount: actualPromptTokens,
+                        modelConfiguration: context.configuration,
+                        tokenizer: context.tokenizer,
+                        iterator: iterator,
+                        tools: trimmed.tools,
+                        toolCallPolicy: params.toolCallPolicy,
+                        reasoningPrimedInside: reasoningPrimedInside
+                    )
+                } else {
+                    let iterator = try TokenIterator(
+                        input: lmInput,
+                        model: context.model,
+                        parameters: params
+                    )
+                    (stream, genTask) = MLXLMCommon.generateTask(
+                        promptTokenCount: actualPromptTokens,
+                        modelConfiguration: context.configuration,
+                        tokenizer: context.tokenizer,
+                        iterator: iterator,
+                        tools: trimmed.tools,
+                        toolCallPolicy: params.toolCallPolicy,
+                        reasoningPrimedInside: reasoningPrimedInside
+                    )
+                }
+
+                return PreparedGeneration(
+                    stream: stream,
+                    task: genTask,
+                    trimmedEntries: trimmed.trimmedEntries,
+                    toolsDropped: trimmed.toolsDropped,
+                    prepMs: prepMs
                 )
             }
         } catch is CancellationError {
+            MLX.Stream.gpu.synchronize()
             throw CancellationError()
         } catch {
-            phase = .error
+            MLX.Stream.gpu.synchronize()
+            phase = activeContainer != nil ? .error : .unloaded
             throw LocalModelPromptFormatter.classifyError(error, defaultToNonRetryableLocalError: true)
         }
 
+        let genTaskID = UUID()
+        let allowed = registerTrackedTask(genTaskID, task: prepared.task)
+        if !allowed || Task.isCancelled {
+            prepared.task.cancel()
+            await prepared.task.value
+            unregisterTrackedTask(genTaskID)
+            MLX.Stream.gpu.synchronize()
+            if !isExecutionAllowed {
+                throw UnkernelLLMError.localModelError(
+                    "On-device MLX inference is paused while Cobalt is in the background. Return to Cobalt to continue."
+                )
+            }
+            throw CancellationError()
+        }
+
+        if prepared.trimmedEntries > 0 {
+            continuation.yield(.contextTrimmed(prepared.trimmedEntries))
+        }
+        continuation.yield(.prepMetrics(prepMs: prepared.prepMs, toolsDropped: prepared.toolsDropped))
         continuation.yield(.statusPhase(.generating))
 
         var toolIndex = 0
         var sawToolCall = false
-        for await event in stream {
-            if Task.isCancelled { throw CancellationError() }
+        var wasCancelledOrBackgrounded = false
+
+        for await event in prepared.stream {
+            if Task.isCancelled || !isExecutionAllowed {
+                wasCancelledOrBackgrounded = true
+                prepared.task.cancel()
+                break
+            }
             switch event {
             case let .chunk(text):
                 if !text.isEmpty {
@@ -398,7 +676,41 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             }
         }
 
+        // Always wait for the MLX generation worker (and its trailing `executionStream.synchronize()`)
+        // to settle before returning or allowing container eviction.
+        if wasCancelledOrBackgrounded || Task.isCancelled || !isExecutionAllowed {
+            prepared.task.cancel()
+        }
+        await prepared.task.value
+        unregisterTrackedTask(genTaskID)
+
+        if wasCancelledOrBackgrounded || Task.isCancelled {
+            throw CancellationError()
+        }
+        if !isExecutionAllowed {
+            throw UnkernelLLMError.localModelError(
+                "On-device MLX inference paused when Cobalt entered the background."
+            )
+        }
+
         continuation.yield(.finish(reason: sawToolCall ? "tool_calls" : "stop"))
+    }
+
+    private static func promptPrimesReasoning(
+        input: LMInput,
+        configuration: ModelConfiguration,
+        tokenizer: any MLXLMCommon.Tokenizer
+    ) -> Bool {
+        guard let config = configuration.reasoningConfig else { return false }
+        let tokens = input.text.tokens.flattened()
+        guard tokens.size > 0 else { return false }
+        let tailCount = min(64, tokens.size)
+        let tailTokens = tokens[(tokens.size - tailCount)...].asArray(Int.self)
+        return ReasoningEventEmitter.promptEndsInsideReasoning(
+            promptTokens: tailTokens,
+            config: config,
+            tokenizer: tokenizer
+        )
     }
 
     private static func encodeToolArguments(_ args: [String: MLXLMCommon.JSONValue]) -> String {

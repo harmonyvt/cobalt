@@ -922,6 +922,9 @@ public actor UnkernelLLMServer {
 
         await clearErrorOnRequestStart(isMLX: true)
 
+        var effectiveOptions = context.mlxOptions
+        effectiveOptions.contextCap = min(descriptor.maxContextWindow, context.mlxOptions.contextCap)
+
         let meta = AppleTelemetryMetadata(
             startedAt: startedAt,
             messagesCount: completionRequest.messages.count,
@@ -929,13 +932,13 @@ public actor UnkernelLLMServer {
             appleStatus: context.appleStatus,
             backendLabel: "on_device_mlx",
             modelLabel: descriptor.id,
-            contextSizeOverride: context.mlxStatus.contextWindow
+            contextSizeOverride: effectiveOptions.contextCap
         )
         let stream = context.mlxBackend.streamCompletion(
             completionRequest,
             descriptor: descriptor,
             directory: directory,
-            options: context.mlxOptions
+            options: effectiveOptions
         )
         let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
         let created = Int(Date().timeIntervalSince1970)

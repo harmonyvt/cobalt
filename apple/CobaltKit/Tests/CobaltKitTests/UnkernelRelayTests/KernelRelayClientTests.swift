@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import CobaltKit
 
@@ -923,6 +924,73 @@ private actor MockRelayTransferClient: KernelRelayTransferClient {
 
         await client.disconnect()
         #expect(await engine.currentSnapshot().mcpAttachedCount == 0)
+    }
+
+    @Test func pausesCleanlyOnBackgroundAndReconnectsSmoothlyOnBecameActiveWithoutTransportError() async throws {
+        let sock1 = MockRelaySocket()
+        let sock2 = MockRelaySocket()
+        let factory = MockRelaySocketFactory(script: [.socket(sock1), .socket(sock2)])
+        let (client, _, _, _, _, base) = try makeHarness(factory: factory)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let telemetryBox = Mutex<[(String, [String: TelemetryValue])]>([])
+        let observerID = UnkernelTelemetry.addTestObserver { name, values in
+            telemetryBox.withLock { $0.append((name, values)) }
+        }
+        defer { UnkernelTelemetry.removeTestObserver(observerID) }
+
+        let lifecycle = await MainActor.run { AppLifecycle() }
+        await client.registerLifecycle(with: lifecycle)
+
+        await client.connect(
+            apiBaseURL: URL(string: "https://api.capybaraharmony.com")!,
+            bearerToken: "2a4c6e80-1111-4222-8333-444455556666",
+            deviceId: "iphone-16",
+            deviceName: "Harmony's iPhone"
+        )
+        await sock1.waitForSentCount(1)
+        for _ in 0..<50 {
+            if await client.currentSnapshot().state == .connected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await client.currentSnapshot().state == .connected)
+
+        // App enters background -> clean pause (code 1001, no relay_transport_failed telemetry, no lastError).
+        await MainActor.run { lifecycle.feed(.didEnterBackground) }
+        for _ in 0..<50 {
+            if await client.currentSnapshot().state == .paused { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pausedSnap = await client.currentSnapshot()
+        #expect(pausedSnap.state == .paused)
+        #expect(pausedSnap.lastError == nil)
+        let closeCalls = await sock1.closeCalls
+        #expect(closeCalls.contains { $0.code == 1001 && $0.reason == "app_background" })
+
+        let bgEvents = telemetryBox.withLock { $0.filter { $0.0 == "unkernel_relay" } }
+        #expect(bgEvents.contains { $0.1["event"] == .string("paused") && $0.1["reason"] == .string("app_background") })
+        #expect(!bgEvents.contains { $0.1["event"] == .string("disconnected") && $0.1["error_code"] == .string("relay_transport_failed") })
+
+        // App returns to foreground -> immediate smooth reconnect on fresh socket.
+        await MainActor.run { lifecycle.feed(.becameActive) }
+        await sock2.waitForSentCount(1)
+        for _ in 0..<50 {
+            if await client.currentSnapshot().state == .connected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await client.currentSnapshot().state == .connected)
+        #expect(await factory.connectCount == 2)
+
+        // Explicit disconnect stays disconnected even across background/foreground transitions.
+        await client.disconnect()
+        #expect(await client.currentSnapshot().state == .disconnected)
+        await MainActor.run {
+            lifecycle.feed(.didEnterBackground)
+            lifecycle.feed(.becameActive)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await client.currentSnapshot().state == .disconnected)
+        #expect(await factory.connectCount == 2)
     }
 }
 
