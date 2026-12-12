@@ -32,6 +32,7 @@ import { SEVENTV_OPS } from "./ops/seventv";
 import { STAGE_OPS } from "./ops/stage";
 import { SWARM_OPS } from "./ops/swarm";
 import { SYSTEM_OPS } from "./ops/system";
+import { TV_OPS } from "./ops/tv";
 import { Registry } from "./registry";
 import { toolTypesFor } from "./typescript";
 import type { AiFlags } from "./op";
@@ -65,6 +66,7 @@ export const REGISTRY = new Registry([
     ...COMPARE_OPS,
     ...EXPORT_OPS,
     ...LIVE_OPS,
+    ...TV_OPS,
     ...SYSTEM_OPS,
     ...MCP_OPS,
     ...AUTH_OPS,

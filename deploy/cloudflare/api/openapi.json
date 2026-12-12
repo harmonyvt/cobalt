@@ -13103,6 +13103,80 @@
         }
       }
     },
+    "/tv/handoff": {
+      "put": {
+        "operationId": "tv.handoff.put",
+        "summary": "Queue a multi-stream handoff payload for Apple TV (10-minute TTL).",
+        "tags": [
+          "tv"
+        ],
+        "responses": {
+          "default": {
+            "description": "JSON, as the contract describes"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "durable_object",
+          "cors": true,
+          "no_store": true,
+          "ai": "hidden"
+        }
+      },
+      "get": {
+        "operationId": "tv.handoff.get",
+        "summary": "Read (and optionally consume) a pending Apple TV multi-stream handoff.",
+        "tags": [
+          "tv"
+        ],
+        "responses": {
+          "default": {
+            "description": "JSON, as the contract describes"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "durable_object",
+          "cors": true,
+          "no_store": true,
+          "ai": "hidden"
+        }
+      },
+      "delete": {
+        "operationId": "tv.handoff.delete",
+        "summary": "Clear any pending Apple TV multi-stream handoff.",
+        "tags": [
+          "tv"
+        ],
+        "responses": {
+          "default": {
+            "description": "JSON, as the contract describes"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "durable_object",
+          "cors": true,
+          "no_store": true,
+          "ai": "hidden"
+        }
+      }
+    },
     "/unkernel/assets/{name}": {
       "get": {
         "operationId": "unkernel.asset",
