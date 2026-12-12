@@ -205,6 +205,7 @@ struct LocalFxChatScreen: View {
     @State private var showModelSwitcher = false
     @State private var showModelPicker = false
     @State private var showRuntimePopover = false
+    @State private var showFxThreads = false
 
     private var store: UnkernelStore { model.unkernel }
     private var llmStatus: UnkernelLLMServerStatus { store.llmStatus }
@@ -219,6 +220,7 @@ struct LocalFxChatScreen: View {
     var body: some View {
         TerminalFxChatView(
             model: model,
+            showThreadsSheet: $showFxThreads,
             onOpenInShell: { openTerminal(section: "shell") },
             onOpenInFiles: { openTerminal(section: "files") },
             onOpenRuntime: { showRuntimePopover = true },
@@ -236,7 +238,7 @@ struct LocalFxChatScreen: View {
             .frame(maxWidth: .infinity)
             .background(CobaltColor.bg)
         }
-        .navigationTitle("local fx")
+        .navigationTitle(store.acp.activeThread?.displayTitle ?? "local fx")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(tier == .compact ? .hidden : .automatic, for: .tabBar)
@@ -244,16 +246,34 @@ struct LocalFxChatScreen: View {
         .duoToolbarCompression(.prefersToolbarItems)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                DuoToolbarButton(title: "threads", systemImage: "bubble.left.and.bubble.right") {
+                    showFxThreads = true
+                }
+                .help("local fx threads")
+                .accessibilityIdentifier("chat.localFx.threads")
+            }
+            .duoVisibilityPriority(.high)
+
+            ToolbarItem(placement: .primaryAction) {
                 DuoToolbarButton(title: "shell", systemImage: Symbol.PhoneNav.terminal) {
                     openTerminal(section: "shell")
                 }
                 .help("open linux shell in terminal")
                 .accessibilityIdentifier("chat.localFx.openShell")
             }
-            .duoVisibilityPriority(.high)
+            .duoVisibilityPriority(.automatic)
 
             DuoOverflowToolbarMenu("more") {
-                Button("new fx chat", systemImage: Symbol.reset) {
+                Button("new fx thread", systemImage: Symbol.chatNew) {
+                    Task { await store.acp.createNewThread() }
+                }
+                .disabled(acpSnap.isActive)
+
+                Button("fx threads", systemImage: "bubble.left.and.bubble.right") {
+                    showFxThreads = true
+                }
+
+                Button("reset current thread", systemImage: Symbol.reset) {
                     Task { _ = try? await store.acp.resetSession() }
                 }
                 .disabled(acpSnap.isActive || (acpSnap.messages.isEmpty && acpSnap.state == .idle))
