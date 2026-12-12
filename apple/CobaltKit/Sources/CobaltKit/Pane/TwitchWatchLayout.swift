@@ -24,6 +24,10 @@ public enum TwitchWatchLayout: Equatable, Sendable {
     public static let chatFraction: CGFloat = 0.42
     /// Maximum share of height the stacked 16:9 player may take, keeping live chat and the composer visible.
     public static let stackedVideoMaxHeightFraction: CGFloat = 0.38
+    /// Maximum share of height the stacked 16:9 player may take in wide-portrait unfolded containers
+    /// (`width >= sideBySideMinWidth && height > width`, e.g. Duo unfolded `669x951` or iPad portrait),
+    /// allowing full-width 16:9 video without pillarboxing while keeping >= 52% of height for chat.
+    public static let widePortraitVideoMaxHeightFraction: CGFloat = 0.48
     /// Floor for the stacked video cap so playback stays watchable even with the software keyboard up.
     public static let stackedVideoMinCap: CGFloat = 140
     /// Target chat share of width in single-focus Unfolded Wide watch (~62% video / 38% chat).
@@ -36,15 +40,24 @@ public enum TwitchWatchLayout: Equatable, Sendable {
     /// Resolves how a single-container watch pane (`.tall` or `.wide`) arranges video, stream bar, and chat.
     ///
     /// - Parameters:
-    ///   - isWideShape: `true` when `PaneShape == .wide` (Duo tall `screen`, iPad/Mac spanned, or single-focus wide).
+    ///   - isWideShape: `true` when `PaneShape == .wide` (Duo landscape/wide, iPad/Mac spanned).
     ///   - size: The measured container size (`CGSize.zero` before the first layout pass).
-    public static func resolve(isWideShape: Bool, size: CGSize) -> TwitchWatchLayout {
+    ///   - keyboardOpen: `true` when the software keyboard or inline emote picker is open.
+    ///     Wide portrait unfolded containers (such as iPhone Duo `669x951`) default to `.stacked`
+    ///     for full-width 16:9 video over chat, and smoothly transition to `.sideBySide` while typing
+    ///     so video glides beside chat instead of getting crushed vertically.
+    public static func resolve(
+        isWideShape: Bool,
+        size: CGSize,
+        keyboardOpen: Bool = false
+    ) -> TwitchWatchLayout {
         let measured = size.width > 0 && size.height > 0
         let landscapeCompact = measured && size.width >= sideBySideMinWidth && size.width > size.height * sideBySideAspect
-        if isWideShape || landscapeCompact {
+        let widePortraitWithKeyboard = measured && keyboardOpen && size.width >= sideBySideMinWidth
+        if isWideShape || landscapeCompact || widePortraitWithKeyboard {
             return .sideBySide(chatWidth: chatWidth(for: size.width))
         }
-        return .stacked(videoMaxHeight: stackedVideoMaxHeight(for: size))
+        return .stacked(videoMaxHeight: stackedVideoMaxHeight(for: size, keyboardOpen: keyboardOpen))
     }
 
     /// Adaptive chat column width for side-by-side layouts: compact on Duo tall (~281 pt), desktop-proportioned on Mac/iPad (400 pt).
@@ -63,11 +76,15 @@ public enum TwitchWatchLayout: Equatable, Sendable {
         return min(max(proposed, chatMinWidth), upperBound)
     }
 
-    /// Maximum height for the 16:9 player in stacked mode: full 16:9 width on tall panes, capped on shorter/keyboard panes.
+    /// Maximum height for the 16:9 player in stacked mode: full 16:9 width on tall panes and wide-portrait
+    /// unfolded panes, capped on shorter/keyboard panes.
     public static func stackedVideoMaxHeight(for size: CGSize) -> CGFloat? {
         guard size.width > 0, size.height > 0 else { return nil }
         let natural = size.width * 9 / 16
-        let cap = max(stackedVideoMinCap, (size.height * stackedVideoMaxHeightFraction).rounded())
+        let fraction = (size.width >= sideBySideMinWidth && size.height > size.width)
+            ? widePortraitVideoMaxHeightFraction
+            : stackedVideoMaxHeightFraction
+        let cap = max(stackedVideoMinCap, (size.height * fraction).rounded())
         return min(natural, cap)
     }
 

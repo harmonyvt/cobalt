@@ -78,43 +78,78 @@ private struct TwitchChannelList: View {
 
     private var store: TwitchStore { model.twitch }
 
-    private func isWatching(_ login: String) -> Bool {
-        activeLogins.contains(StreamAddress.canonicalKey(for: login))
+    private var favoriteKeys: Set<String> {
+        store.offlineEmotes.favoriteChannels
+    }
+
+    private var alongsideActionLabel: String {
+        if let existing = currentStreamItem, existing.streamChannels.count >= 2,
+           existing.streamChannels.count < PaneItem.maxSimultaneousStreams {
+            return Copy.Twitch.addStreamTitle(current: existing.streamChannels.count, max: PaneItem.maxSimultaneousStreams)
+        }
+        return Copy.Twitch.watchAlongside
+    }
+
+    private func canonicalKey(for login: String) -> String {
+        StreamAddress.canonicalKey(for: login)
     }
 
     var body: some View {
+        let watchedKeys = activeLogins
+        let favKeys = favoriteKeys
+        let alongsideLabel = alongsideActionLabel
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 search
                 banner
                 if let me = store.session?.credentials?.login {
+                    let meKey = canonicalKey(for: me)
+                    let meWatching = watchedKeys.contains(meKey)
+                    let meFav = favKeys.contains(meKey)
                     section(Copy.Twitch.yourChannel) {
                         TwitchRecentChip(
                             login: me,
                             icon: Symbol.Twitch.pin,
-                            active: isWatching(me),
-                            favourite: store.isFavorite(me)
+                            active: meWatching,
+                            favourite: meFav
                         ) { watch(me) }
-                            .contextMenu { alongsideMenuItems(for: me) }
+                            .contextMenu {
+                                alongsideMenuItems(
+                                    for: me,
+                                    isWatching: meWatching,
+                                    isFavorite: meFav,
+                                    alongsideLabel: alongsideLabel
+                                )
+                            }
                     }
                 }
                 if !store.favorites.isEmpty {
-                    favourites
+                    favourites(watchedKeys: watchedKeys, alongsideLabel: alongsideLabel)
                 } else if store.offlineEmotes.globalEmoteCount > 0 || store.offlineEmotes.isSyncingGlobal {
                     globalEmotesStrip
                 }
-                live
+                live(watchedKeys: watchedKeys, favKeys: favKeys, alongsideLabel: alongsideLabel)
                 if !store.recents.isEmpty {
                     section(Copy.Twitch.recent) {
                         TwitchFlow(spacing: 8, lineSpacing: 8) {
                             ForEach(store.recents, id: \.self) { login in
+                                let key = canonicalKey(for: login)
+                                let watching = watchedKeys.contains(key)
+                                let fav = favKeys.contains(key)
                                 TwitchRecentChip(
                                     login: login,
                                     icon: Symbol.Twitch.recent,
-                                    active: isWatching(login),
-                                    favourite: store.isFavorite(login)
+                                    active: watching,
+                                    favourite: fav
                                 ) { watch(login) }
-                                    .contextMenu { alongsideMenuItems(for: login) }
+                                    .contextMenu {
+                                        alongsideMenuItems(
+                                            for: login,
+                                            isWatching: watching,
+                                            isFavorite: fav,
+                                            alongsideLabel: alongsideLabel
+                                        )
+                                    }
                             }
                         }
                     }
@@ -202,37 +237,34 @@ private struct TwitchChannelList: View {
     }
 
     @ViewBuilder
-    private func alongsideMenuItems(for login: String) -> some View {
+    private func alongsideMenuItems(
+        for login: String,
+        isWatching: Bool,
+        isFavorite: Bool,
+        alongsideLabel: String
+    ) -> some View {
         Button {
             watch(login)
         } label: {
             Label(Copy.Twitch.open, systemImage: Symbol.Twitch.tab)
         }
-        if !isWatching(login) {
-            let labelText: String = {
-                if let existing = currentStreamItem, existing.streamChannels.count >= 2,
-                   existing.streamChannels.count < PaneItem.maxSimultaneousStreams {
-                    return Copy.Twitch.addStreamTitle(current: existing.streamChannels.count, max: PaneItem.maxSimultaneousStreams)
-                }
-                return Copy.Twitch.watchAlongside
-            }()
+        if !isWatching {
             Button {
                 watchAlongside(login)
             } label: {
-                Label(labelText, systemImage: Symbol.Twitch.watchAlongside)
+                Label(alongsideLabel, systemImage: Symbol.Twitch.watchAlongside)
             }
         }
         Divider()
-        let fav = store.isFavorite(login)
         Button {
             store.toggleFavorite(login)
         } label: {
             Label(
-                fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
-                systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                isFavorite ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                systemImage: isFavorite ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
             )
         }
-        if fav {
+        if isFavorite {
             Button {
                 store.syncFavoriteEmotes(channel: login, force: true)
             } label: {
@@ -295,7 +327,7 @@ private struct TwitchChannelList: View {
         }
     }
 
-    @ViewBuilder private var favourites: some View {
+    @ViewBuilder private func favourites(watchedKeys: Set<String>, alongsideLabel: String) -> some View {
         let offline = store.offlineEmotes
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -349,16 +381,24 @@ private struct TwitchChannelList: View {
             DuoAdaptiveGrid(minItemWidth: 220, spacing: 10, rowSpacing: 10, alignment: .leading) {
                 ForEach(store.favorites) { fav in
                     let liveInfo = store.streamInfo(for: fav.channel)
+                    let watching = watchedKeys.contains(fav.channel)
                     TwitchFavoriteCard(
                         favorite: fav,
                         live: liveInfo,
-                        watching: isWatching(fav.channel),
-                        syncing: offline.isSyncing(fav.channel),
-                        progress: offline.progress(for: fav.channel),
+                        watching: watching,
+                        syncing: offline.syncingChannels.contains(fav.channel),
+                        progress: offline.progressByChannel[fav.channel],
                         onWatch: { watch(fav.channel) },
                         onSync: { store.syncFavoriteEmotes(channel: fav.channel, force: true) }
                     )
-                    .contextMenu { alongsideMenuItems(for: fav.channel) }
+                    .contextMenu {
+                        alongsideMenuItems(
+                            for: fav.channel,
+                            isWatching: watching,
+                            isFavorite: true,
+                            alongsideLabel: alongsideLabel
+                        )
+                    }
                 }
             }
         }
@@ -374,7 +414,11 @@ private struct TwitchChannelList: View {
         }
     }
 
-    @ViewBuilder private var live: some View {
+    @ViewBuilder private func live(
+        watchedKeys: Set<String>,
+        favKeys: Set<String>,
+        alongsideLabel: String
+    ) -> some View {
         if store.session?.credentials != nil {
             section(Copy.Twitch.liveNow) {
                 if !store.followingLoaded {
@@ -382,21 +426,31 @@ private struct TwitchChannelList: View {
                 } else if store.following.isEmpty {
                     Text(Copy.Twitch.noneLive).foregroundStyle(CobaltColor.caption)
                 } else {
+                    let hasCurrentStream = currentStreamItem != nil
                     DuoAdaptiveGrid(minItemWidth: 250, spacing: 14, rowSpacing: 18, alignment: .leading) {
                         ForEach(store.following) { s in
-                            let watching = isWatching(s.login)
-                            let canAddDual = currentStreamItem != nil && !watching
+                            let key = canonicalKey(for: s.login)
+                            let watching = watchedKeys.contains(key)
+                            let fav = favKeys.contains(key)
+                            let canAddDual = hasCurrentStream && !watching
                             TwitchStreamCard(
                                 stream: s,
                                 watching: watching,
-                                isFavorite: store.isFavorite(s.login),
+                                isFavorite: fav,
                                 onWatch: { watch(s.login) },
                                 onToggleFavorite: {
                                     store.toggleFavorite(s.login, displayName: s.displayName, platformUserID: s.userID)
                                 },
                                 onAddDual: canAddDual ? { watchAlongside(s.login) } : nil
                             )
-                            .contextMenu { alongsideMenuItems(for: s.login) }
+                            .contextMenu {
+                                alongsideMenuItems(
+                                    for: s.login,
+                                    isWatching: watching,
+                                    isFavorite: fav,
+                                    alongsideLabel: alongsideLabel
+                                )
+                            }
                         }
                     }
                 }
@@ -478,15 +532,10 @@ private struct TwitchRecentChip: View {
     var favourite = false
     let action: () -> Void
 
-    private var platform: StreamPlatform {
-        StreamAddress.platform(for: login)
-    }
-
-    private var label: String {
-        StreamAddress.displayLabel(for: login)
-    }
-
     var body: some View {
+        let parsed = StreamAddress.parse(login)
+        let platform = parsed?.platform ?? .twitch
+        let label = parsed?.displayLabel ?? login.trimmingCharacters(in: .whitespacesAndNewlines)
         Button(action: action) {
             HStack(spacing: 6) {
                 if platform != .twitch {

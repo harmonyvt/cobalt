@@ -161,6 +161,11 @@ struct TwitchStreamPage: View {
         #endif
     }
 
+    /// True whenever the software keyboard or inline emote picker is open, reducing vertical room for chat.
+    private var typingTrayOpen: Bool {
+        keyboardOpen || emotePickerOpen
+    }
+
     private var activeFoldAxis: Axis? {
         if let div = reservedRegions.activeDivision {
             return div.width > div.height ? .vertical : .horizontal
@@ -1042,14 +1047,16 @@ struct TwitchStreamPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: keyboardOpen)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: typingTrayOpen)
         .task(id: store.clipState) { await clearClipStateSoon() }
     }
 
     @ViewBuilder
     private var flatWatchLayout: some View {
         let baseLayout = TwitchWatchLayout.resolve(
-            isWideShape: shape == .wide || (!pane.sitsBesideTab && containerSize.width >= TwitchWatchLayout.sideBySideMinWidth),
-            size: containerSize
+            isWideShape: shape == .wide,
+            size: containerSize,
+            keyboardOpen: typingTrayOpen
         )
         let isSideBySide: Bool = {
             if case .sideBySide = baseLayout { return true }
@@ -1059,11 +1066,11 @@ struct TwitchStreamPage: View {
             ? TwitchWatchLayout.singleFocusChatWidth(for: containerSize.width)
             : TwitchWatchLayout.chatWidth(for: containerSize.width)
         let condensed = isSideBySide
-            ? (isDualStream || toolbarOwnsWatchControls || (keyboardOpen && containerSize.height < 360))
+            ? (isDualStream || toolbarOwnsWatchControls || (typingTrayOpen && containerSize.height < 360))
             : (isDualStream || toolbarOwnsWatchControls || TwitchWatchLayout.compactOverlayStreamBar(
                 isStacked: true,
                 isTabletop: false,
-                keyboardOpen: keyboardOpen
+                keyboardOpen: typingTrayOpen
             ))
         let maxH = isSideBySide ? nil : stackedStageMaxHeight
         let layout = isSideBySide
@@ -1071,7 +1078,8 @@ struct TwitchStreamPage: View {
             : AnyLayout(VStackLayout(spacing: 0))
 
         // Keeping a single structural tree under `AnyLayout` preserves `TwitchDualStage`, `TwitchPlayer`,
-        // and `chatPanel` identity across portrait/landscape rotations with zero black flash or chat teardown.
+        // and `chatPanel` identity across portrait/landscape rotations and wide-portrait keyboard open/close
+        // transitions with zero black flash or chat teardown.
         layout {
             VStack(spacing: 0) {
                 videoStage(compactControls: condensed, maxHeight: maxH)
@@ -1094,18 +1102,19 @@ struct TwitchStreamPage: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isSideBySide)
     }
 
     /// Stage height cap in stacked portrait: gives 50/50 dual-stream and 3–4 stream Spotlight/Grid enough room when
     /// keyboard is closed, while preserving the Keyboard-Open Guarantee (chat + composer always visible).
     private var stackedStageMaxHeight: CGFloat? {
-        if isMultiStream && !keyboardOpen && containerSize.height > 0 {
+        if isMultiStream && !typingTrayOpen && containerSize.height > 0 {
             return max(260, min(containerSize.height * 0.50, 460))
         }
-        if isDualStream && !keyboardOpen && host.dualStageMode == .split5050 && containerSize.height > 0 {
+        if isDualStream && !typingTrayOpen && host.dualStageMode == .split5050 && containerSize.height > 0 {
             return max(260, min(containerSize.height * 0.52, 460))
         }
-        return TwitchWatchLayout.stackedVideoMaxHeight(for: containerSize, keyboardOpen: keyboardOpen)
+        return TwitchWatchLayout.stackedVideoMaxHeight(for: containerSize, keyboardOpen: typingTrayOpen)
     }
 
     /// Media half for wide side-by-side and book-crease layouts: full-area video stage with optional docked stream bar.
@@ -1167,7 +1176,7 @@ struct TwitchStreamPage: View {
     @ViewBuilder
     private func videoStage(compactControls: Bool, maxHeight: CGFloat?) -> some View {
         if isDualStream {
-            let namesMap = Dictionary(uniqueKeysWithValues: channels.map { (StreamAddress.canonicalKey(for: $0), store.displayName(for: $0)) })
+            let namesMap = Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
             let stageHasVerticalCrease = activeFoldAxis == nil
                 && (reservedRegions.activeDivision.map { $0.height > $0.width } ?? false)
             TwitchDualStage(
@@ -1947,36 +1956,32 @@ struct TwitchAddSecondStreamSheet: View {
 
     private var store: TwitchStore { model.twitch }
 
-    private var filteredLive: [TwitchStreamInfo] {
+    private func filteredLists() -> (live: [TwitchStreamInfo], favorites: [FavoriteStream], recents: [String]) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.following.filter { s in
+        var liveSet = Set<String>()
+        liveSet.reserveCapacity(store.following.count)
+        var live: [TwitchStreamInfo] = []
+        for s in store.following {
             let key = StreamAddress.canonicalKey(for: s.login)
-            guard !excluding.contains(key) else { return false }
-            if q.isEmpty { return true }
-            return key.lowercased().contains(q) || s.displayName.lowercased().contains(q) || s.game.lowercased().contains(q)
+            liveSet.insert(key)
+            guard !excluding.contains(key) else { continue }
+            if q.isEmpty || key.lowercased().contains(q) || s.displayName.lowercased().contains(q) || s.game.lowercased().contains(q) {
+                live.append(s)
+            }
         }
-    }
-
-    private var filteredFavorites: [FavoriteStream] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let liveSet = Set(store.following.map { StreamAddress.canonicalKey(for: $0.login) })
-        return store.favorites.filter { fav in
+        let favSet = store.offlineEmotes.favoriteChannels
+        let favorites = store.favorites.filter { fav in
             guard !excluding.contains(fav.channel), !liveSet.contains(fav.channel) else { return false }
             if q.isEmpty { return true }
             return fav.channel.lowercased().contains(q) || fav.displayName.lowercased().contains(q)
         }
-    }
-
-    private var filteredRecents: [String] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let liveSet = Set(store.following.map { StreamAddress.canonicalKey(for: $0.login) })
-        let favSet = Set(store.favorites.map(\.channel))
-        return store.recents.filter { login in
+        let recents = store.recents.filter { login in
             let key = StreamAddress.canonicalKey(for: login)
             guard !excluding.contains(key), !liveSet.contains(key), !favSet.contains(key) else { return false }
             if q.isEmpty { return true }
             return key.lowercased().contains(q) || StreamAddress.displayLabel(for: login).lowercased().contains(q)
         }
+        return (live, favorites, recents)
     }
 
     private var parsedQueryAddress: StreamAddress? {
@@ -1991,6 +1996,10 @@ struct TwitchAddSecondStreamSheet: View {
     }
 
     var body: some View {
+        let lists = filteredLists()
+        let filteredLive = lists.live
+        let filteredFavorites = lists.favorites
+        let filteredRecents = lists.recents
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {

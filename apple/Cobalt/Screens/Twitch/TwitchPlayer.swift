@@ -448,6 +448,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     @ObservationIgnored private var manualQualityOverrides: Set<TwitchStreamSlot> = []
     @ObservationIgnored private var activeSurfaceIDBySlot: [TwitchStreamSlot: UUID] = [:]
     @ObservationIgnored private var surfaceHealthTask: Task<Void, Never>?
+    @ObservationIgnored private var lastReparentInstantBySlot: [TwitchStreamSlot: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var reparentRecoveryTaskBySlot: [TwitchStreamSlot: Task<Void, Never>] = [:]
     @ObservationIgnored private var preThrottleVariantID: String?
     @ObservationIgnored private var preBudgetVariantIDs: [TwitchStreamSlot: String] = [:]
     @ObservationIgnored private var preBackgroundVariantIDs: [TwitchStreamSlot: String] = [:]
@@ -1696,9 +1698,40 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     /// Called when a live `TwitchNativeVideoView` for any slot (`.a`...`.d`) is reparented across containers.
+    /// Coalesces rapid fold/unfold reparent bursts per slot so animations never spam breadcrumbs or renderer recovery
+    /// tasks while the `AVSampleBufferDisplayLayer` is healthy, while still recovering immediately if failed/flushed.
     func notifyNativeViewReparented(for slot: TwitchStreamSlot) {
         guard activeMode == .lowLatency, !isAirPlayingVideo else { return }
         guard let engine = engine(for: slot) else { return }
+
+        let renderer = nativeView(for: slot).displayLayer.sampleBufferRenderer
+        let needsImmediateRecovery = renderer.status == .failed || renderer.requiresFlushToResumeDecoding
+        let now = ContinuousClock.now
+        let recentlyReparented: Bool = {
+            guard let last = lastReparentInstantBySlot[slot] else { return false }
+            return (now - last) < .milliseconds(150)
+        }()
+
+        if !needsImmediateRecovery && recentlyReparented {
+            // Coalesce burst reparents during a fold/unfold transition into one lightweight post-settle check.
+            reparentRecoveryTaskBySlot[slot]?.cancel()
+            reparentRecoveryTaskBySlot[slot] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { return }
+                self.reparentRecoveryTaskBySlot.removeValue(forKey: slot)
+                guard self.activeMode == .lowLatency, !self.isAirPlayingVideo,
+                      let settledEngine = self.engine(for: slot) else { return }
+                let settledRenderer = self.nativeView(for: slot).displayLayer.sampleBufferRenderer
+                guard settledRenderer.status == .failed || settledRenderer.requiresFlushToResumeDecoding else { return }
+                self.lastReparentInstantBySlot[slot] = .now
+                await settledEngine.recoverVideoRenderer()
+            }
+            return
+        }
+
+        reparentRecoveryTaskBySlot[slot]?.cancel()
+        reparentRecoveryTaskBySlot.removeValue(forKey: slot)
+        lastReparentInstantBySlot[slot] = now
         Breadcrumbs.add("twitch.surface.reparent", [
             "slot": .string(slot.letter),
             "streams": .int(activeChannels.count),
@@ -3585,6 +3618,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         backgroundVideoOffTask = nil
         surfaceHealthTask?.cancel()
         surfaceHealthTask = nil
+        for task in reparentRecoveryTaskBySlot.values {
+            task.cancel()
+        }
+        reparentRecoveryTaskBySlot.removeAll()
+        lastReparentInstantBySlot.removeAll()
         activeSurfaceIDBySlot.removeAll()
         clearThermalThrottling(restoreVariant: false)
         extremeDecoderSuspendedSlots.removeAll()
@@ -5410,29 +5448,29 @@ struct TwitchDelayBadge: View {
 /// Holding is decided by `TwitchPlayer` (appear and disappear); the slot only moves the active view in and removes the inactive one.
 #if os(iOS)
 private final class TwitchPlayerSlotView: UIView {
+    var holds = false
+    var mode: TwitchPlayerMode = .lowLatency
+    var airPlayActive = false
+    var airPlayProbing = false
+    var pipActive = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, holds else { return }
+        attachTargetIfEligible()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         for sub in subviews where sub.frame != bounds {
             sub.frame = bounds
         }
-    }
-}
-
-private struct TwitchPlayerSlot: UIViewRepresentable {
-    let holds: Bool
-    let mode: TwitchPlayerMode
-    let airPlayActive: Bool
-    let airPlayProbing: Bool
-    let pipActive: Bool
-
-    func makeUIView(context: Context) -> TwitchPlayerSlotView {
-        let slot = TwitchPlayerSlotView()
-        slot.backgroundColor = .black
-        slot.clipsToBounds = true
-        return slot
+        if window != nil, holds, subviews.isEmpty {
+            attachTargetIfEligible()
+        }
     }
 
-    func updateUIView(_ slot: TwitchPlayerSlotView, context: Context) {
+    func attachTargetIfEligible() {
         // only a holder asks for the active view, so a slot left on screen never rebuilds one that was let go
         guard holds else { return }
         let host = TwitchPlayerHost.shared
@@ -5454,42 +5492,116 @@ private struct TwitchPlayerSlot: UIViewRepresentable {
         // Never yank `nativeView` out of Picture-in-Picture while PiP is starting or hosting its `AVSampleBufferDisplayLayer`.
         let holdNativeForPiP = (pipActive || host.isPiPOwningViews) && primary === host.nativeView
 
-        for sub in slot.subviews where sub !== primary && sub !== backing {
+        for sub in subviews where sub !== primary && sub !== backing {
             sub.removeFromSuperview()
         }
         if let backing {
-            if backing.superview !== slot {
-                backing.removeFromSuperview()
-                backing.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                slot.insertSubview(backing, at: 0)
+            if backing.superview !== self {
+                if window != nil || backing.superview?.window == nil {
+                    backing.removeFromSuperview()
+                    backing.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                    insertSubview(backing, at: 0)
+                }
             }
-            if backing.frame != slot.bounds {
-                backing.frame = slot.bounds
+            if backing.superview === self && backing.frame != bounds {
+                backing.frame = bounds
             }
         }
         if !holdNativeForPiP {
-            if primary.superview !== slot {
+            // Never steal a live surface out of an on-screen superview while this container is still off-window;
+            // `didMoveToWindow()` will adopt it once this container enters the hierarchy.
+            if primary.superview !== self {
+                if window == nil && primary.superview?.window != nil {
+                    return
+                }
                 primary.removeFromSuperview()
                 primary.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                slot.addSubview(primary)
+                addSubview(primary)
                 if primary === host.nativeView {
                     host.notifyNativeViewReparented(for: .primary)
                 }
             } else if backing != nil {
-                slot.bringSubviewToFront(primary)
+                bringSubviewToFront(primary)
             }
-            if primary.frame != slot.bounds {
-                primary.frame = slot.bounds
+            if primary.frame != bounds {
+                primary.frame = bounds
             }
         }
     }
 }
+
+private struct TwitchPlayerSlot: UIViewRepresentable {
+    let holds: Bool
+    let mode: TwitchPlayerMode
+    let airPlayActive: Bool
+    let airPlayProbing: Bool
+    let pipActive: Bool
+
+    func makeUIView(context: Context) -> TwitchPlayerSlotView {
+        let slot = TwitchPlayerSlotView()
+        slot.backgroundColor = .black
+        slot.clipsToBounds = true
+        return slot
+    }
+
+    func updateUIView(_ slot: TwitchPlayerSlotView, context: Context) {
+        slot.holds = holds
+        slot.mode = mode
+        slot.airPlayActive = airPlayActive
+        slot.airPlayProbing = airPlayProbing
+        slot.pipActive = pipActive
+        slot.attachTargetIfEligible()
+    }
+}
 #else
 private final class TwitchPlayerSlotView: NSView {
+    var holds = false
+    var mode: TwitchPlayerMode = .lowLatency
+    var pipActive = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, holds else { return }
+        attachTargetIfEligible()
+    }
+
     override func layout() {
         super.layout()
         for sub in subviews where sub.frame != bounds {
             sub.frame = bounds
+        }
+        if window != nil, holds, subviews.isEmpty {
+            attachTargetIfEligible()
+        }
+    }
+
+    func attachTargetIfEligible() {
+        // only a holder asks for the active view, so a slot left on screen never rebuilds one that was let go
+        guard holds else { return }
+        let host = TwitchPlayerHost.shared
+        let target: NSView = mode == .lowLatency
+            ? host.nativeView
+            : host.webView
+        let holdNativeForPiP = (pipActive || host.isPiPOwningViews) && target === host.nativeView
+
+        for sub in subviews where sub !== target {
+            sub.removeFromSuperview()
+        }
+        if !holdNativeForPiP {
+            if target.superview !== self {
+                if window == nil && target.superview?.window != nil {
+                    return
+                }
+                target.removeFromSuperview()
+                target.autoresizingMask = [.width, .height]
+                addSubview(target)
+                if target === host.nativeView {
+                    host.notifyNativeViewReparented(for: .primary)
+                }
+            }
+            if target.frame != bounds {
+                target.frame = bounds
+            }
         }
     }
 }
@@ -5509,30 +5621,10 @@ private struct TwitchPlayerSlot: NSViewRepresentable {
     }
 
     func updateNSView(_ slot: TwitchPlayerSlotView, context: Context) {
-        // only a holder asks for the active view, so a slot left on screen never rebuilds one that was let go
-        guard holds else { return }
-        let host = TwitchPlayerHost.shared
-        let target: NSView = mode == .lowLatency
-            ? host.nativeView
-            : host.webView
-        let holdNativeForPiP = (pipActive || host.isPiPOwningViews) && target === host.nativeView
-
-        for sub in slot.subviews where sub !== target {
-            sub.removeFromSuperview()
-        }
-        if !holdNativeForPiP {
-            if target.superview !== slot {
-                target.removeFromSuperview()
-                target.autoresizingMask = [.width, .height]
-                slot.addSubview(target)
-                if target === host.nativeView {
-                    host.notifyNativeViewReparented(for: .primary)
-                }
-            }
-            if target.frame != slot.bounds {
-                target.frame = slot.bounds
-            }
-        }
+        slot.holds = holds
+        slot.mode = mode
+        slot.pipActive = pipActive
+        slot.attachTargetIfEligible()
     }
 }
 #endif

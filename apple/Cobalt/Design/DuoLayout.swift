@@ -275,32 +275,39 @@ struct DuoAdaptiveGrid<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var measuredWidth: CGFloat = 0
+    @State private var columnCount: Int?
 
-    private var columns: [GridItem] {
-        if measuredWidth > 0 {
-            return DuoGrid.gridItems(
-                forWidth: measuredWidth,
-                minItemWidth: minItemWidth,
-                spacing: spacing,
-                sizeClass: sizeClass,
-                minColumns: minColumns,
-                maxColumns: maxColumns)
-        }
-        return DuoGrid.fixedGridItems(
-            compact: minColumns,
-            regular: max(minColumns, 2),
-            spacing: spacing,
-            sizeClass: sizeClass)
+    private var isRegular: Bool { sizeClass == .regular || Platform.isMac }
+
+    private var resolvedColumnCount: Int {
+        if let columnCount { return columnCount }
+        return isRegular ? DuoGrid.snapEven(max(minColumns, 2), min: 2) : max(1, minColumns)
     }
 
     var body: some View {
+        let minWidth = Double(minItemWidth)
+        let colSpacing = Double(spacing)
+        let regular = isRegular
+        let minCols = minColumns
+        let maxCols = maxColumns
+        let columns = Array(repeating: GridItem(.flexible(), spacing: spacing), count: resolvedColumnCount)
         LazyVGrid(columns: columns, alignment: alignment, spacing: rowSpacing ?? spacing) {
             content()
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            if abs(width - measuredWidth) > 1 {
-                measuredWidth = width
+        .onGeometryChange(for: Int?.self) { proxy in
+            let width = Double(proxy.size.width)
+            guard width > 0 else { return nil }
+            return DuoGrid.columnCount(
+                forWidth: width,
+                minItemWidth: minWidth,
+                spacing: colSpacing,
+                margin: 0,
+                isRegular: regular,
+                minColumns: minCols,
+                maxColumns: maxCols)
+        } action: { next in
+            if columnCount != next {
+                columnCount = next
             }
         }
     }
