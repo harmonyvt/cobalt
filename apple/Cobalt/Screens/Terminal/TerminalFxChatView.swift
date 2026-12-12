@@ -1,23 +1,25 @@
 import CobaltKit
 import SwiftUI
 
-/// Rich native `fx acp` Chat UI inside `TerminalScreen`, styled after Capystore's OLED monochrome + Liquid Glass Chat.
-///
-/// Driven by `model.unkernel.acp` (`UnkernelACPStore`). Automatically boots/connects on send, renders streaming
-/// thoughts, plans, tool chips with expandable command/output cards, inline `/mnt/io/*` media previews with
-/// `.mediaMask()`, native ACP permission cards, and 1-tap `save to library` / `open in shell →` / `open in files`.
+/// Rich native `fx acp` Chat UI inside `TerminalScreen`, unified with Capystore's `ChatThreadScreen`
+/// visual language (folded `ChatActivityView`-style stepper, floating Liquid Glass composer over a
+/// scroll-fade gradient, and actionable inline turn error recovery).
 struct TerminalFxChatView: View {
     let model: AppModel
+    var isTabletopFold: Bool = false
     let onOpenInShell: () -> Void
     let onOpenInFiles: () -> Void
+    var onOpenRuntime: () -> Void = {}
+    var onSwitchModel: () -> Void = {}
 
     @Environment(\.shell) private var shell
     @FocusState private var composerFocused: Bool
     @State private var draft = ""
     @State private var sending = false
-    @State private var localError: String?
-    @State private var showModelSwitcher = false
-    @State private var showModelPicker = false
+    @State private var bootStage: FxBootStage = .idle
+    @State private var lastSentPrompt: String?
+    @State private var turnStartErrorSeq: Int = 0
+    @State private var localError: FxTurnErrorInfo?
     @State private var lastStreamScroll: ContinuousClock.Instant?
 
     private static let starterPrompts: [String] = [
@@ -28,6 +30,7 @@ struct TerminalFxChatView: View {
 
     private var store: UnkernelStore { model.unkernel }
     private var vmSnap: UnkernelSnapshot { store.snapshot }
+    private var llmStatus: UnkernelLLMServerStatus { store.llmStatus }
     private var acp: UnkernelACPStore { store.acp }
     private var acpSnap: UnkernelACPSnapshot { acp.snapshot }
 
@@ -43,18 +46,27 @@ struct TerminalFxChatView: View {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Resolves the best actionable error to surface inline, preferring a real LLM failure over a generic ACP timeout.
+    private var activeTurnError: FxTurnErrorInfo? {
+        if let localError {
+            return localError
+        }
+        if let acpErr = acpSnap.lastError, !acpErr.isEmpty {
+            return buildTurnError(from: acpErr)
+        }
+        return nil
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            contextPillBar
-
-            Divider().overlay(CobaltColor.hairline)
-
+        Group {
             if !vmSnap.isSupported {
                 unsupportedView
             } else if needsRootfsSetup {
                 setupGateView
+            } else if isTabletopFold {
+                tabletopChatLayout
             } else {
-                chatContent
+                standardChatLayout
             }
         }
         .background(CobaltColor.bg)
@@ -63,93 +75,9 @@ struct TerminalFxChatView: View {
             model.localModels.startObserving()
             await store.refreshInstalledImages()
         }
-        .sheet(isPresented: $showModelPicker) {
-            LocalModelPickerView(model: model)
+        .onChange(of: llmStatus.turnTelemetry.errorSequence) { _, nextSeq in
+            handleFreshLLMErrorIfNeeded(sequence: nextSeq)
         }
-    }
-
-    // MARK: - Top Context Pill Bar
-
-    private var contextPillBar: some View {
-        let preset = model.settings.unkernelLLMPreset
-        let llmStatus = store.llmStatus
-        let llmBadge = TerminalLLMStatusFormatter.shortBadge(preset: preset, status: llmStatus)
-        let llmReady = TerminalLLMStatusFormatter.isReady(preset: preset, status: llmStatus)
-
-        return MediaGlassGroup(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    showModelSwitcher = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(llmReady ? CobaltColor.success : CobaltColor.collection)
-                            .frame(width: 6, height: 6)
-                        Text(llmBadge)
-                            .font(CobaltType.badge)
-                            .foregroundStyle(CobaltColor.text)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(CobaltColor.caption)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 28)
-                    .mediaGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showModelSwitcher) {
-                    LocalModelQuickSwitcherPopover(
-                        model: model,
-                        onManageModels: { showModelPicker = true },
-                        onDismiss: { showModelSwitcher = false }
-                    )
-                    .presentationCompactAdaptation(.popover)
-                }
-                .accessibilityIdentifier("terminal.fx.llmBadge")
-
-                if let agentName = acpSnap.agentName, !agentName.isEmpty {
-                    Text(agentName.lowercased())
-                        .font(CobaltType.badge)
-                        .foregroundStyle(CobaltColor.caption)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    Task { await resetConversation() }
-                } label: {
-                    Label("reset", systemImage: Symbol.reset)
-                        .font(CobaltType.badge)
-                        .foregroundStyle(CobaltColor.text)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .mediaGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(isStreaming || (acpSnap.messages.isEmpty && acpSnap.state == .idle))
-                .accessibilityIdentifier("terminal.fx.reset")
-
-                Button(action: onOpenInShell) {
-                    HStack(spacing: 4) {
-                        Text("open in shell")
-                            .font(CobaltType.badge)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(CobaltColor.text)
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 28)
-                    .mediaGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("terminal.fx.openInShell")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-        }
-        .background(CobaltColor.bg)
     }
 
     // MARK: - Setup & Unsupported Gates
@@ -184,19 +112,102 @@ struct TerminalFxChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Chat Content + Composer
+    // MARK: - Layouts (Standard vs Duo Tabletop)
 
-    private var chatContent: some View {
+    private var standardChatLayout: some View {
+        transcriptScrollView
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                composerDock
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        LinearGradient(
+                            colors: [CobaltColor.bg.opacity(0), CobaltColor.bg],
+                            startPoint: .top,
+                            endPoint: UnitPoint(x: 0.5, y: 0.45)
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    }
+            }
+    }
+
+    private var tabletopChatLayout: some View {
+        DuoSplit(ratio: 0.56, axes: .vertical, spacing: 0) {
+            transcriptScrollView
+        } secondary: {
+            VStack(spacing: 8) {
+                tabletopQuickControls
+                Spacer(minLength: 0)
+                composerDock
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CobaltColor.surface)
+        }
+    }
+
+    private var tabletopQuickControls: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button(action: onSwitchModel) {
+                    Label(
+                        TerminalLLMStatusFormatter.toolbarBadge(
+                            preset: model.settings.unkernelLLMPreset,
+                            status: llmStatus
+                        ),
+                        systemImage: "sparkles"
+                    )
+                    .font(CobaltType.badge)
+                    .foregroundStyle(CobaltColor.text)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onOpenInShell) {
+                    Label("shell", systemImage: "terminal")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onOpenRuntime) {
+                    Label(vmSnap.ramMB > 0 ? "vm · \(vmSnap.ramMB)m" : "runtime", systemImage: "cpu")
+                        .font(CobaltType.badge)
+                        .monospacedDigit()
+                        .foregroundStyle(CobaltColor.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private var transcriptScrollView: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if acpSnap.messages.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if acpSnap.messages.isEmpty && !isStreaming && activeTurnError == nil {
                         emptyWelcome
                     } else {
                         ForEach(acpSnap.messages) { message in
                             FxMessageRow(
                                 message: message,
                                 store: store,
+                                llmStatus: llmStatus,
+                                preset: model.settings.unkernelLLMPreset,
+                                bootStage: bootStage,
+                                isLatest: message.id == acpSnap.messages.last?.id,
                                 onOpenInShell: onOpenInShell,
                                 onOpenInFiles: onOpenInFiles,
                                 onSaveToLibrary: { hostURL, mediaKind, bytes in
@@ -204,6 +215,19 @@ struct TerminalFxChatView: View {
                                 }
                             )
                             .id(message.id)
+                        }
+
+                        if isStreaming, acpSnap.messages.last?.role != .assistant {
+                            FxLiveTurnStepperCard(
+                                vmState: vmSnap.state,
+                                bootStage: bootStage,
+                                llmStatus: llmStatus,
+                                preset: model.settings.unkernelLLMPreset,
+                                activeToolTitle: nil,
+                                completedToolCount: 0,
+                                isStreamingText: false
+                            )
+                            .id("fx-live-boot-stepper")
                         }
                     }
 
@@ -220,17 +244,32 @@ struct TerminalFxChatView: View {
                         .id("permission-\(permission.id)")
                     }
 
-                    if let err = localError ?? acpSnap.lastError, !err.isEmpty {
-                        errorBanner(err)
+                    if let err = activeTurnError {
+                        FxTurnErrorCard(
+                            info: err,
+                            canUnloadWeights: llmStatus.mlxStatus.loadedInMemory,
+                            canRetry: !isStreaming,
+                            onSwitchModel: onSwitchModel,
+                            onUnloadAndReload: {
+                                Task { await unloadAndRetry() }
+                            },
+                            onOpenRuntime: onOpenRuntime,
+                            onRetry: {
+                                Task { await retryLastOrReconnect() }
+                            }
+                        )
+                        .id("fx-turn-error")
                     }
 
                     Color.clear
                         .frame(height: 4)
                         .id("fx-chat-bottom")
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 16)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: discreteScrollKey) { _, _ in
@@ -248,25 +287,16 @@ struct TerminalFxChatView: View {
                 proxy.scrollTo("fx-chat-bottom", anchor: .bottom)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 6) {
-                if acpSnap.messages.isEmpty && !isStreaming {
-                    starterChipsStrip
-                }
-                composerBar
-            }
-            .background(CobaltColor.bg.opacity(0.92))
-        }
     }
 
     private var discreteScrollKey: String {
         let last = acpSnap.messages.last
-        return "\(acpSnap.messages.count)|\(last?.id ?? "")|\(last?.toolCalls.count ?? 0)|\(last?.plan.count ?? 0)|\(last?.artifactPaths.count ?? 0)|\(acpSnap.pendingPermission?.id ?? "")"
+        return "\(acpSnap.messages.count)|\(last?.id ?? "")|\(last?.toolCalls.count ?? 0)|\(last?.plan.count ?? 0)|\(last?.artifactPaths.count ?? 0)|\(acpSnap.pendingPermission?.id ?? "")|\(activeTurnError?.message ?? "")|\(bootStage.rawValue)"
     }
 
     private var streamScrollKey: String {
         let last = acpSnap.messages.last
-        return "\(last?.text.count ?? 0)|\(last?.thought.count ?? 0)"
+        return "\(last?.text.count ?? 0)|\(last?.thought.count ?? 0)|\(llmStatus.turnTelemetry.phase)"
     }
 
     private var emptyWelcome: some View {
@@ -288,6 +318,15 @@ struct TerminalFxChatView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var composerDock: some View {
+        VStack(spacing: 6) {
+            if acpSnap.messages.isEmpty && !isStreaming {
+                starterChipsStrip
+            }
+            composerBar
+        }
+    }
+
     private var starterChipsStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -300,7 +339,7 @@ struct TerminalFxChatView: View {
                             .foregroundStyle(CobaltColor.text)
                             .padding(.horizontal, 11)
                             .frame(minHeight: 32)
-                            .mediaGlassCapsule(interactive: true, tint: Color.white.opacity(0.06))
+                            .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
                 }
@@ -310,15 +349,21 @@ struct TerminalFxChatView: View {
         }
     }
 
+    /// Floating Liquid Glass composer pill matching `ChatComposer` geometry and interaction rules.
     private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            TextField("ask fx in local linux...", text: $draft, axis: .vertical)
+        HStack(alignment: .bottom, spacing: 4) {
+            Button(action: onOpenInShell) {
+                Label("open in shell", systemImage: "terminal")
+            }
+            .buttonStyle(.cobaltIcon(.small))
+            .accessibilityIdentifier("terminal.fx.openInShell")
+
+            TextField("ask fx in local linux…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
                 .font(CobaltType.body)
                 .foregroundStyle(CobaltColor.text)
                 .focused($composerFocused)
                 .textFieldStyle(.plain)
-                .padding(.leading, 12)
                 .padding(.vertical, 6)
                 .frame(minHeight: Metrics.hit)
                 #if os(macOS)
@@ -363,62 +408,114 @@ struct TerminalFxChatView: View {
         .padding(.vertical, 4)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .padding(.top, 6)
         .padding(.bottom, 8)
     }
 
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: Symbol.error)
-                .foregroundStyle(CobaltColor.errorText)
-                .accessibilityHidden(true)
-            Text(message.lowercased())
-                .font(CobaltType.captionSmall)
-                .foregroundStyle(CobaltColor.errorText)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            Button {
-                localError = nil
-                Task { await reconnect() }
-            } label: {
-                Label("retry", systemImage: Symbol.retry)
-                    .labelStyle(.iconOnly)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(CobaltColor.errorText)
-                    .frame(minWidth: 32, minHeight: 32)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(CobaltColor.errorText.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    // MARK: - Intents
+    // MARK: - Intents & Fast-Fail Error Resolution
 
     private func send(_ prompt: String) async {
         guard !prompt.isEmpty, !sending else { return }
         sending = true
+        lastSentPrompt = prompt
         localError = nil
-        defer { sending = false }
+        turnStartErrorSeq = llmStatus.turnTelemetry.errorSequence
+        defer {
+            sending = false
+            bootStage = .idle
+        }
 
         do {
             if !store.snapshot.state.isReady {
+                bootStage = .bootingVM
                 _ = try await store.boot(
                     profile: model.settings.unkernelProfile,
                     allowLanEgress: model.settings.unkernelAllowLanEgress
                 )
             }
             if acp.snapshot.state != .ready && acp.snapshot.state != .streaming && acp.snapshot.state != .waitingPermission {
+                bootStage = .startingFx
                 _ = try await acp.connect(cwd: "/mnt/io")
             }
+            bootStage = .sending
             _ = try await acp.sendPrompt(prompt)
         } catch is CancellationError {
-            // Cancelled cleanly.
+            // Cancelled cleanly (either by user or fast-fail LLM error handler).
         } catch UnkernelACPError.cancelled {
             // Cancelled cleanly.
         } catch {
-            localError = error.localizedDescription.lowercased()
+            if localError == nil {
+                localError = buildTurnError(from: error.localizedDescription)
+            }
+        }
+    }
+
+    /// Detects an immediate HTTP 4xx/5xx failure from `UnkernelLLMServer` during an active turn
+    /// so the user sees the real root cause (e.g. `jinja.templateexception`) within milliseconds
+    /// instead of waiting for ACP's first-activity timeout.
+    private func handleFreshLLMErrorIfNeeded(sequence: Int) {
+        guard isStreaming, sequence > turnStartErrorSeq else { return }
+        guard case let .failed(modelName, message, statusCode) = llmStatus.turnTelemetry.phase else { return }
+        let preset = model.settings.unkernelLLMPreset
+        let resolvedModel = modelName ?? TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        localError = FxTurnErrorInfo(
+            headline: FxTurnErrorInfo.classifyHeadline(message: message, statusCode: statusCode),
+            modelName: resolvedModel,
+            port: llmStatus.port > 0 ? llmStatus.port : nil,
+            message: message,
+            failedStage: FxTurnErrorInfo.classifyStage(message: message),
+            isTimeout: false
+        )
+        Task { await acp.cancelPrompt() }
+    }
+
+    private func buildTurnError(from rawError: String) -> FxTurnErrorInfo {
+        let lower = rawError.lowercased()
+        let isTimeout = lower.contains("timed out")
+        let preset = model.settings.unkernelLLMPreset
+        let modelName = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+
+        // If ACP timed out, check whether the local LLM server recorded the real root cause.
+        if isTimeout, let llmErr = llmStatus.lastError, !llmErr.isEmpty {
+            return FxTurnErrorInfo(
+                headline: FxTurnErrorInfo.classifyHeadline(message: llmErr, statusCode: llmStatus.turnTelemetry.lastErrorStatusCode),
+                modelName: modelName,
+                port: llmStatus.port > 0 ? llmStatus.port : nil,
+                message: llmErr,
+                failedStage: FxTurnErrorInfo.classifyStage(message: llmErr),
+                isTimeout: true
+            )
+        }
+
+        return FxTurnErrorInfo(
+            headline: FxTurnErrorInfo.classifyHeadline(message: rawError, statusCode: llmStatus.turnTelemetry.lastErrorStatusCode),
+            modelName: modelName,
+            port: llmStatus.port > 0 ? llmStatus.port : nil,
+            message: rawError,
+            failedStage: FxTurnErrorInfo.classifyStage(message: rawError),
+            isTimeout: isTimeout
+        )
+    }
+
+    private func retryLastOrReconnect() async {
+        localError = nil
+        await store.clearLLMError()
+        if let prompt = lastSentPrompt ?? acpSnap.messages.last(where: { $0.role == .user })?.text, !prompt.isEmpty {
+            await send(prompt)
+            return
+        }
+        await reconnect()
+    }
+
+    private func unloadAndRetry() async {
+        localError = nil
+        await model.localModels.evictLoadedWeights()
+        await store.clearLLMError()
+        await store.refreshLLMStatus()
+        if let prompt = lastSentPrompt ?? acpSnap.messages.last(where: { $0.role == .user })?.text, !prompt.isEmpty {
+            await send(prompt)
+        } else {
+            shell.showStatus("weights unloaded")
         }
     }
 
@@ -426,27 +523,18 @@ struct TerminalFxChatView: View {
         localError = nil
         do {
             if !store.snapshot.state.isReady {
+                bootStage = .bootingVM
                 _ = try await store.boot(
                     profile: model.settings.unkernelProfile,
                     allowLanEgress: model.settings.unkernelAllowLanEgress
                 )
             }
+            bootStage = .startingFx
             _ = try await acp.connect(cwd: "/mnt/io")
+            bootStage = .idle
         } catch {
-            localError = error.localizedDescription.lowercased()
-        }
-    }
-
-    private func resetConversation() async {
-        localError = nil
-        do {
-            if acp.snapshot.state == .idle || acp.snapshot.state == .closed || acp.snapshot.state == .errored {
-                await acp.disconnect()
-            } else {
-                _ = try await acp.resetSession()
-            }
-        } catch {
-            localError = error.localizedDescription.lowercased()
+            bootStage = .idle
+            localError = buildTurnError(from: error.localizedDescription)
         }
     }
 
@@ -470,20 +558,388 @@ struct TerminalFxChatView: View {
     }
 }
 
+// MARK: - Turn Transparency Types
+
+private enum FxBootStage: String, Equatable {
+    case idle
+    case bootingVM
+    case startingFx
+    case sending
+}
+
+private struct FxTurnErrorInfo: Equatable {
+    enum Stage: String, Equatable {
+        case vm
+        case weights
+        case promptTemplate
+        case inference
+        case connection
+    }
+
+    let headline: String
+    let modelName: String
+    let port: UInt16?
+    let message: String
+    let failedStage: Stage
+    let isTimeout: Bool
+
+    static func classifyStage(message: String) -> Stage {
+        let lower = message.lowercased()
+        if lower.contains("jinja") || lower.contains("template") {
+            return .promptTemplate
+        }
+        if lower.contains("memory") || lower.contains("jetsam") || lower.contains("weights") || lower.contains("load") {
+            return .weights
+        }
+        if lower.contains("vm") || lower.contains("unkernel") || lower.contains("rootfs") {
+            return .vm
+        }
+        if lower.contains("timed out") || lower.contains("not connected") || lower.contains("exited") {
+            return .connection
+        }
+        return .inference
+    }
+
+    static func classifyHeadline(message: String, statusCode: Int?) -> String {
+        let lower = message.lowercased()
+        if lower.contains("jinja") || lower.contains("template") {
+            return "local llm failed · prompt template error"
+        }
+        if lower.contains("not enough free process memory") || lower.contains("jetsam") {
+            return "local llm failed · low memory"
+        }
+        if lower.contains("context") && lower.contains("length") {
+            return "local llm failed · context window full"
+        }
+        if lower.contains("timed out") {
+            return "fx turn timed out · no model response"
+        }
+        if let statusCode, statusCode >= 400 {
+            return "local llm error (http \(statusCode))"
+        }
+        return "local llm request failed"
+    }
+}
+
+// MARK: - Live Turn Stepper Card (Unified with ChatActivityView)
+
+private struct FxLiveTurnStepperCard: View, Equatable {
+    let vmState: UnkernelVMState
+    let bootStage: FxBootStage
+    let llmStatus: UnkernelLLMServerStatus
+    let preset: UnkernelLLMProviderPreset
+    let activeToolTitle: String?
+    let completedToolCount: Int
+    let isStreamingText: Bool
+
+    private var phase: UnkernelLLMTurnPhase { llmStatus.turnTelemetry.phase }
+
+    private var title: String {
+        if let tool = activeToolTitle, !tool.isEmpty {
+            return "running \(tool.lowercased())…"
+        }
+        if bootStage == .bootingVM || vmState == .booting {
+            return "booting local linux vm…"
+        }
+        if bootStage == .startingFx {
+            return "connecting fx agent…"
+        }
+        switch phase {
+        case let .loadingWeights(_, progress):
+            if let progress {
+                return "loading model weights (\(Int((progress * 100).rounded()))%)…"
+            }
+            return "loading model weights…"
+        case .prefilling:
+            return "thinking…"
+        case let .streaming(_, tps):
+            if let tps, tps > 0 {
+                return String(format: "streaming · %.1f tok/s", tps)
+            }
+            return "streaming reply…"
+        case .idle, .failed:
+            return isStreamingText ? "streaming reply…" : "waiting on fx…"
+        }
+    }
+
+    private var subtitle: String {
+        let model = TerminalLLMStatusFormatter.toolbarBadge(preset: preset, status: llmStatus)
+        if completedToolCount > 0 {
+            let noun = completedToolCount == 1 ? "tool call" : "tool calls"
+            return "\(model) · \(completedToolCount) \(noun)"
+        }
+        if case .loadingWeights = phase {
+            return "\(model) · preparing unified memory"
+        }
+        return model
+    }
+
+    private var vmDone: Bool {
+        vmState.isReady && bootStage != .bootingVM
+    }
+
+    private var weightsDone: Bool {
+        if preset != .onDeviceMLX { return vmDone }
+        switch phase {
+        case .prefilling, .streaming: return true
+        case .loadingWeights: return false
+        case .idle, .failed: return llmStatus.mlxStatus.loadedInMemory
+        }
+    }
+
+    private var weightsActive: Bool {
+        if case .loadingWeights = phase { return true }
+        return false
+    }
+
+    private var thinkingActive: Bool {
+        if activeToolTitle != nil { return false }
+        if case .prefilling = phase { return true }
+        return bootStage == .sending && !isStreamingText && !weightsActive
+    }
+
+    private var streamingActive: Bool {
+        if case .streaming = phase { return true }
+        return isStreamingText
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 26, height: 26)
+                    .background(CobaltColor.collection.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(Font.cobalt(13, .medium))
+                        .foregroundStyle(CobaltColor.text)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .contentTransition(.opacity)
+                    Text(subtitle)
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.caption)
+                        .lineLimit(1)
+                        .contentTransition(.opacity)
+                }
+                Spacer(minLength: 4)
+            }
+
+            AboutFlow(spacing: 5) {
+                stepChip("vm", state: vmDone ? .done : .active)
+                if preset == .onDeviceMLX {
+                    stepChip("weights", state: weightsActive ? .active : (weightsDone ? .done : .pending))
+                }
+                if let tool = activeToolTitle {
+                    stepChip(tool.lowercased(), state: .active)
+                } else {
+                    stepChip("thinking", state: streamingActive ? .done : (thinkingActive ? .active : .pending))
+                }
+                if streamingActive {
+                    stepChip("streaming", state: .active)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(CobaltColor.hairline, lineWidth: 1)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("terminal.fx.liveStepper")
+    }
+
+    private enum ChipState { case pending, active, done }
+
+    private func stepChip(_ label: String, state: ChipState) -> some View {
+        let fg: Color = switch state {
+        case .done: CobaltColor.success
+        case .active: CobaltColor.collection
+        case .pending: CobaltColor.caption
+        }
+        let icon: String = switch state {
+        case .done: "checkmark"
+        case .active: "circle.fill"
+        case .pending: "circle"
+        }
+        return HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: state == .done ? 8 : 6, weight: .bold))
+            Text(label)
+                .font(CobaltType.badge)
+                .lineLimit(1)
+        }
+        .foregroundStyle(fg)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(fg.opacity(state == .pending ? 0.14 : 0.30), lineWidth: 1)
+        }
+    }
+}
+
+// MARK: - Actionable Inline Error Recovery Card
+
+private struct FxTurnErrorCard: View, Equatable {
+    let info: FxTurnErrorInfo
+    let canUnloadWeights: Bool
+    let canRetry: Bool
+    let onSwitchModel: () -> Void
+    let onUnloadAndReload: () -> Void
+    let onOpenRuntime: () -> Void
+    let onRetry: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.info == rhs.info
+            && lhs.canUnloadWeights == rhs.canUnloadWeights
+            && lhs.canRetry == rhs.canRetry
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Image(systemName: Symbol.chatActivityFailed)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(CobaltColor.errorText)
+                    .frame(width: 26, height: 26)
+                    .background(CobaltColor.errorText.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(info.headline)
+                        .font(Font.cobalt(13, .medium))
+                        .foregroundStyle(CobaltColor.errorText)
+                        .lineLimit(2)
+                    Text(info.modelName)
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.caption)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+
+            AboutFlow(spacing: 5) {
+                errorStageChip("vm", failed: info.failedStage == .vm, done: info.failedStage != .vm)
+                errorStageChip("weights", failed: info.failedStage == .weights, done: info.failedStage != .vm && info.failedStage != .weights)
+                errorStageChip(
+                    info.failedStage == .promptTemplate ? "prompt template" : (info.failedStage == .connection ? "fx session" : "inference"),
+                    failed: info.failedStage == .promptTemplate || info.failedStage == .inference || info.failedStage == .connection,
+                    done: false
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let port = info.port {
+                    Text("mlx :\(port)")
+                        .font(CobaltType.badge)
+                        .foregroundStyle(CobaltColor.errorText)
+                        .monospacedDigit()
+                }
+                Text(info.message.lowercased())
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(CobaltColor.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(CobaltColor.errorText.opacity(0.24), lineWidth: 1)
+            }
+
+            AboutFlow(spacing: 6) {
+                Button(action: onSwitchModel) {
+                    Label("switch model", systemImage: "sparkles")
+                }
+                .buttonStyle(.cobaltPrimary(fullWidth: false, compact: true))
+                .accessibilityIdentifier("terminal.fx.error.switchModel")
+
+                if canUnloadWeights {
+                    Button(action: onUnloadAndReload) {
+                        Label("reload weights", systemImage: "eject.fill")
+                    }
+                    .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                    .disabled(!canRetry)
+                    .accessibilityIdentifier("terminal.fx.error.reloadWeights")
+                }
+
+                Button(action: onRetry) {
+                    Label("retry", systemImage: Symbol.retry)
+                }
+                .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                .disabled(!canRetry)
+                .accessibilityIdentifier("terminal.fx.error.retry")
+
+                Button(action: onOpenRuntime) {
+                    Label("runtime", systemImage: "cpu")
+                }
+                .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                .accessibilityIdentifier("terminal.fx.error.runtime")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CobaltColor.errorText.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(CobaltColor.errorText.opacity(0.26), lineWidth: 1)
+        }
+        .accessibilityIdentifier("terminal.fx.errorCard")
+    }
+
+    private func errorStageChip(_ label: String, failed: Bool, done: Bool) -> some View {
+        let fg: Color = failed ? CobaltColor.errorText : (done ? CobaltColor.success : CobaltColor.caption)
+        let icon = failed ? "xmark" : (done ? "checkmark" : "circle")
+        return HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 8, weight: .bold))
+            Text(label)
+                .font(CobaltType.badge)
+                .lineLimit(1)
+        }
+        .foregroundStyle(fg)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(fg.opacity(0.32), lineWidth: 1)
+        }
+    }
+}
+
 // MARK: - Message Row
 
 private struct FxMessageRow: View, Equatable {
     let message: UnkernelACPMessage
     let store: UnkernelStore
+    let llmStatus: UnkernelLLMServerStatus
+    let preset: UnkernelLLMProviderPreset
+    let bootStage: FxBootStage
+    let isLatest: Bool
     let onOpenInShell: () -> Void
     let onOpenInFiles: () -> Void
     let onSaveToLibrary: (URL, TerminalMediaKind, Int64?) -> Void
 
     @Environment(\.shell) private var shell
-    @State private var showThought = false
+    @State private var showActivity = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message
+            && lhs.isLatest == rhs.isLatest
+            && lhs.preset == rhs.preset
+            && lhs.bootStage == rhs.bootStage
+            && (!lhs.isLatest || lhs.llmStatus.turnTelemetry == rhs.llmStatus.turnTelemetry)
     }
 
     private var allArtifactPaths: [String] {
@@ -492,6 +948,14 @@ private struct FxMessageRow: View, Equatable {
             paths = UnkernelACPArtifactExtractor.merge(paths, adding: call.artifactPaths)
         }
         return paths
+    }
+
+    private var hasActivityTrail: Bool {
+        !message.thought.isEmpty || !message.plan.isEmpty || !message.toolCalls.isEmpty
+    }
+
+    private var activeToolTitle: String? {
+        message.toolCalls.last(where: { $0.status == .inProgress })?.title
     }
 
     var body: some View {
@@ -537,19 +1001,20 @@ private struct FxMessageRow: View, Equatable {
 
     private var assistantTurn: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !message.thought.isEmpty {
-                thoughtDisclosure
-            }
-
-            if !message.plan.isEmpty {
-                FxPlanStrip(steps: message.plan)
-            }
-
-            if !message.toolCalls.isEmpty {
-                FxToolCallTrail(
-                    toolCalls: message.toolCalls,
-                    onOpenInShell: onOpenInShell
+            if message.isStreaming && isLatest {
+                FxLiveTurnStepperCard(
+                    vmState: store.snapshot.state,
+                    bootStage: bootStage,
+                    llmStatus: llmStatus,
+                    preset: preset,
+                    activeToolTitle: activeToolTitle,
+                    completedToolCount: message.toolCalls.filter { $0.status == .completed }.count,
+                    isStreamingText: !message.text.isEmpty
                 )
+            }
+
+            if hasActivityTrail {
+                foldedActivityCard
             }
 
             if !message.text.isEmpty {
@@ -562,8 +1027,6 @@ private struct FxMessageRow: View, Equatable {
                             shell.showStatus(Copy.Media.copied)
                         }
                     }
-            } else if message.isStreaming && !message.toolCalls.contains(where: { $0.status == .inProgress }) {
-                ChatWorkingDots()
             }
 
             if !allArtifactPaths.isEmpty {
@@ -582,41 +1045,113 @@ private struct FxMessageRow: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var thoughtDisclosure: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    /// Folded activity card visually unified with Cloud Chat's `ChatActivityView`.
+    private var foldedActivityCard: some View {
+        let running = message.toolCalls.contains(where: { $0.status == .inProgress })
+        let failed = message.toolCalls.contains(where: { $0.status == .failed })
+        let tint: Color = running ? CobaltColor.collection : (failed ? CobaltColor.errorText : CobaltColor.success)
+
+        let title: String = {
+            if let live = activeToolTitle {
+                return "running \(live.lowercased())…"
+            }
+            let toolCount = message.toolCalls.count
+            if toolCount > 0 {
+                let noun = toolCount == 1 ? "tool call" : "tool calls"
+                return "\(toolCount) \(noun)"
+            }
+            if !message.plan.isEmpty {
+                return "\(message.plan.count) plan steps"
+            }
+            return "thought"
+        }()
+
+        let subParts: [String] = {
+            var parts: [String] = []
+            if !message.plan.isEmpty && !message.toolCalls.isEmpty {
+                parts.append("\(message.plan.count) steps")
+            }
+            if !message.thought.isEmpty {
+                parts.append("thought")
+            }
+            let totalMs = message.toolCalls.compactMap(\.elapsedMs).reduce(0, +)
+            if totalMs > 0 {
+                parts.append(totalMs >= 1000 ? String(format: "%.1fs", Double(totalMs) / 1000.0) : "\(totalMs)ms")
+            }
+            return parts
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(Motion.card) { showThought.toggle() }
+                withAnimation(Motion.card) { showActivity.toggle() }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "brain")
+                HStack(spacing: 10) {
+                    Group {
+                        if running {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: failed ? Symbol.chatActivityFailed : Symbol.chatActivityDone)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(Font.cobalt(13, .medium))
+                            .foregroundStyle(failed && !running ? CobaltColor.errorText : CobaltColor.text)
+                            .lineLimit(1)
+                        if !subParts.isEmpty {
+                            Text(subParts.joined(separator: " · "))
+                                .font(CobaltType.badge)
+                                .foregroundStyle(CobaltColor.caption)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: Symbol.chatDisclosure)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(CobaltColor.caption)
-                    Text(showThought ? "hide thought" : "thought")
-                        .font(CobaltType.badge)
-                        .foregroundStyle(CobaltColor.caption)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(CobaltColor.caption)
-                        .rotationEffect(.degrees(showThought ? 90 : 0))
+                        .rotationEffect(.degrees(showActivity ? 90 : 0))
+                        .accessibilityHidden(true)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if showThought {
-                Text(message.thought)
-                    .font(CobaltType.captionSmall)
-                    .foregroundStyle(CobaltColor.caption)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-                    .transition(.opacity)
+            if showActivity {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !message.thought.isEmpty {
+                        Text(message.thought)
+                            .font(CobaltType.captionSmall)
+                            .foregroundStyle(CobaltColor.caption)
+                            .textSelection(.enabled)
+                    }
+
+                    if !message.plan.isEmpty {
+                        FxPlanStrip(steps: message.plan)
+                    }
+
+                    if !message.toolCalls.isEmpty {
+                        FxToolCallTrail(
+                            toolCalls: message.toolCalls,
+                            onOpenInShell: onOpenInShell
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .transition(.opacity)
             }
         }
-        .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -645,7 +1180,7 @@ private struct FxPlanStrip: View, Equatable {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(CobaltColor.hairline, lineWidth: 1)
@@ -878,7 +1413,7 @@ private struct FxArtifactCard: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(CobaltColor.text)
                             .frame(minWidth: 34, minHeight: 34)
-                            .mediaGlassCircle(interactive: true)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
                     .buttonStyle(.plain)
                 }

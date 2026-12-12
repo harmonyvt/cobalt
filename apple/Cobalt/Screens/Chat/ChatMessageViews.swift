@@ -253,27 +253,43 @@ struct ChatMessageView: View, Equatable {
     private var failure: some View {
         let interrupted = message.error == ChatError.interrupted.code
         let prompt = content.prompt(before: message)
-        return HStack(spacing: 8) {
-            Image(systemName: Symbol.error).accessibilityHidden(true)
-            Text(interrupted ? Copy.Chat.replyInterrupted : Copy.Chat.replyFailed)
-            Spacer(minLength: 4)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: Symbol.chatActivityFailed)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(CobaltColor.errorText)
+                    .frame(width: 26, height: 26)
+                    .background(CobaltColor.errorText.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+
+                Text(interrupted ? Copy.Chat.replyInterrupted : Copy.Chat.replyFailed)
+                    .font(Font.cobalt(13, .medium))
+                    .foregroundStyle(CobaltColor.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+            }
+
             if let prompt {
-                Button(Copy.Chat.tryAgain, systemImage: Symbol.retry) { retry(prompt.text) }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
+                HStack(spacing: 8) {
+                    Button {
+                        retry(prompt.text)
+                    } label: {
+                        Label(Copy.Chat.tryAgain, systemImage: Symbol.retry)
+                    }
+                    .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
                     .disabled(!canRetry)
+                }
             }
         }
-        .font(CobaltType.caption)
-        .foregroundStyle(CobaltColor.errorText)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(CobaltColor.errorText.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture { if canRetry, let prompt { retry(prompt.text) } }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint(Copy.Chat.tryAgain)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CobaltColor.errorText.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(CobaltColor.errorText.opacity(0.26), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder

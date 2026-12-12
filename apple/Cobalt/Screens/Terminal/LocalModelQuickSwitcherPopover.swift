@@ -1,13 +1,18 @@
 import CobaltKit
 import SwiftUI
 
-/// Compact 1-tap model switcher popover launched from `TerminalFxChatView`'s top context pill bar.
+/// Compact 1-tap model & runtime switcher popover launched from the unified Terminal HUD pill.
 /// Lets the user swap between Apple On-Device, any installed local MLX model, Mac LAN, or Cloud API,
-/// or jump directly to the full `LocalModelPickerView` to download/manage models.
+/// unload resident weights, toggle MCP, open the Runtime Inspector, or manage/download models.
 struct LocalModelQuickSwitcherPopover: View {
     let model: AppModel
     let onManageModels: () -> Void
+    var onOpenRuntime: (() -> Void)? = nil
     let onDismiss: () -> Void
+
+    private var store: UnkernelStore { model.unkernel }
+    private var snap: UnkernelSnapshot { store.snapshot }
+    private var llm: UnkernelLLMServerStatus { store.llmStatus }
 
     private var installedItems: [LocalModelItemState] {
         model.localModels.snapshot.installedModels
@@ -15,6 +20,18 @@ struct LocalModelQuickSwitcherPopover: View {
 
     private var activeDownloads: [LocalModelItemState] {
         model.localModels.snapshot.items.filter(\.isInFlight)
+    }
+
+    private var mcpStatusLabel: String {
+        if snap.mcpPaused { return "mcp paused" }
+        let localOn = store.localMcpStatus.running
+        let relayOn = store.relaySnapshot.state == .connected
+        switch (localOn, relayOn) {
+        case (true, true): return "mcp · both"
+        case (true, false): return "mcp · local"
+        case (false, true): return "mcp · relay"
+        case (false, false): return "mcp · off"
+        }
     }
 
     var body: some View {
@@ -140,6 +157,77 @@ struct LocalModelQuickSwitcherPopover: View {
             .buttonStyle(.plain)
 
             Divider().overlay(CobaltColor.hairline)
+
+            // Quick VM / Weights / MCP cockpit controls
+            HStack(spacing: 6) {
+                Button {
+                    let nextPaused = !snap.mcpPaused
+                    Breadcrumbs.add("terminal.mcp_pause", ["paused": .bool(nextPaused)])
+                    Task { await store.setMCPPaused(nextPaused) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: snap.mcpPaused ? "pause.fill" : "bolt.horizontal.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(mcpStatusLabel)
+                            .font(CobaltType.badge)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(snap.mcpPaused ? CobaltColor.collection : CobaltColor.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity)
+                    .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("terminal.hud.mcpStatus")
+
+                if llm.mlxStatus.loadedInMemory {
+                    Button {
+                        Task {
+                            await model.localModels.evictLoadedWeights()
+                            await store.refreshLLMStatus()
+                            onDismiss()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eject.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("unload")
+                                .font(CobaltType.badge)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(CobaltColor.collection)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("terminal.hud.unloadWeights")
+                }
+
+                if let onOpenRuntime {
+                    Button {
+                        onDismiss()
+                        onOpenRuntime()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(snap.ramMB > 0 ? "\(snap.ramMB)m" : "vm")
+                                .font(CobaltType.badge)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(CobaltColor.text)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(CobaltColor.row, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("terminal.hud.openRuntime")
+                }
+            }
+            .padding(.horizontal, 4)
 
             Button {
                 onDismiss()

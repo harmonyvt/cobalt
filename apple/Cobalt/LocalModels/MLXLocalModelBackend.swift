@@ -193,10 +193,17 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         options: LocalModelInferenceOptions,
         continuation: AsyncThrowingStream<OpenAIStreamEvent, Error>.Continuation
     ) async throws {
+        let needsLoad = activeModelID != descriptor.id
+            || activeDirectoryPath != directory.path
+            || activeContainer == nil
+        if needsLoad {
+            continuation.yield(.loadingWeights(progress: nil))
+        }
         try await loadModel(descriptor: descriptor, directory: directory, options: options)
         guard let container = activeContainer else {
             throw UnkernelLLMError.modelUnavailable("Failed to initialize MLX container for \(descriptor.displayName).")
         }
+        continuation.yield(.prefilling)
 
         let rawMessages: [[String: any Sendable]] = request.messages.map { msg in
             var dict: [String: any Sendable] = [

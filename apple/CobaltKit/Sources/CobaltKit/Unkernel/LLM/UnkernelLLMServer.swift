@@ -59,6 +59,7 @@ public actor UnkernelLLMServer {
     private var lastTelemetryAppleStatus: UnkernelAppleModelStatus?
     private var requestsServed: Int = 0
     private var lastError: String?
+    private var turnTelemetry: UnkernelLLMTurnTelemetry = .idle
 
     private var statusSubscribers: [UUID: AsyncStream<UnkernelLLMServerStatus>.Continuation] = [:]
     private var lastPublishedStatus: UnkernelLLMServerStatus?
@@ -290,7 +291,8 @@ public actor UnkernelLLMServer {
             lanBaseURL: lanBaseURL,
             lanModelName: lanModelName,
             requestsServed: requestsServed,
-            lastError: lastError
+            lastError: lastError,
+            turnTelemetry: turnTelemetry
         )
     }
 
@@ -308,8 +310,51 @@ public actor UnkernelLLMServer {
         publishStatusIfChanged()
     }
 
-    private func recordError(_ message: String) {
+    private func beginTurn(modelName: String, loadingWeights: Bool) {
+        lastError = nil
+        turnTelemetry.phase = loadingWeights
+            ? .loadingWeights(modelName: modelName, progress: nil)
+            : .prefilling(modelName: modelName)
+        turnTelemetry.lastErrorMessage = nil
+        turnTelemetry.lastErrorStatusCode = nil
+        publishStatusIfChanged()
+    }
+
+    private func updateTurnPhase(_ phase: UnkernelLLMTurnPhase) {
+        guard turnTelemetry.phase != phase else { return }
+        turnTelemetry.phase = phase
+        publishStatusIfChanged()
+    }
+
+    private func finishTurn(tokensPerSecond: Double?, refreshMLX: Bool = false) async {
+        turnTelemetry.phase = .idle
+        if let tokensPerSecond, tokensPerSecond.isFinite, tokensPerSecond > 0 {
+            turnTelemetry.lastTokensPerSecond = (tokensPerSecond * 10).rounded() / 10
+        }
+        if refreshMLX {
+            await refreshCachedMLXStatus()
+        }
+        publishStatusIfChanged()
+    }
+
+    private func recordError(_ message: String, modelName: String? = nil, statusCode: Int? = nil) {
         lastError = message
+        turnTelemetry.errorSequence += 1
+        turnTelemetry.lastErrorMessage = message
+        turnTelemetry.lastErrorStatusCode = statusCode
+        turnTelemetry.phase = .failed(modelName: modelName, message: message, statusCode: statusCode)
+        publishStatusIfChanged()
+    }
+
+    /// Clears the last recorded LLM error and resets any `.failed` turn phase back to `.idle`.
+    public func clearLastError() {
+        MainThreadGuard.assertOffMain()
+        lastError = nil
+        turnTelemetry.lastErrorMessage = nil
+        turnTelemetry.lastErrorStatusCode = nil
+        if case .failed = turnTelemetry.phase {
+            turnTelemetry.phase = .idle
+        }
         publishStatusIfChanged()
     }
 
@@ -768,6 +813,8 @@ public actor UnkernelLLMServer {
         let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
         let created = Int(Date().timeIntervalSince1970)
         let modelName = completionRequest.model.isEmpty ? descriptor.id : completionRequest.model
+        let displayModelName = descriptor.displayName
+        await beginTurn(modelName: displayModelName, loadingWeights: !context.mlxStatus.loadedInMemory)
 
         if completionRequest.stream == true {
             await streamAppleCompletionSSE(
@@ -775,6 +822,8 @@ public actor UnkernelLLMServer {
                 completionID: completionID,
                 created: created,
                 model: modelName,
+                displayModelName: displayModelName,
+                isMLX: true,
                 meta: meta,
                 writer: writer
             )
@@ -784,6 +833,8 @@ public actor UnkernelLLMServer {
                 completionID: completionID,
                 created: created,
                 model: modelName,
+                displayModelName: displayModelName,
+                isMLX: true,
                 meta: meta,
                 writer: writer
             )
@@ -849,6 +900,8 @@ public actor UnkernelLLMServer {
         let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
         let created = Int(Date().timeIntervalSince1970)
         let modelName = completionRequest.model.isEmpty ? "apple-on-device" : completionRequest.model
+        let displayModelName = context.appleStatus.variantName
+        await beginTurn(modelName: displayModelName, loadingWeights: false)
 
         if completionRequest.stream == true {
             await streamAppleCompletionSSE(
@@ -856,6 +909,8 @@ public actor UnkernelLLMServer {
                 completionID: completionID,
                 created: created,
                 model: modelName,
+                displayModelName: displayModelName,
+                isMLX: false,
                 meta: meta,
                 writer: writer
             )
@@ -865,6 +920,8 @@ public actor UnkernelLLMServer {
                 completionID: completionID,
                 created: created,
                 model: modelName,
+                displayModelName: displayModelName,
+                isMLX: false,
                 meta: meta,
                 writer: writer
             )
@@ -876,11 +933,13 @@ public actor UnkernelLLMServer {
         completionID: String,
         created: Int,
         model: String,
+        displayModelName: String,
+        isMLX: Bool,
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
         let stallTimer = Self.startStallWarningTimer(
-            backend: "apple_foundation_models",
+            backend: isMLX ? "on_device_mlx" : "apple_foundation_models",
             messagesCount: meta.messagesCount,
             toolsCount: meta.toolsCount
         )
@@ -895,6 +954,10 @@ public actor UnkernelLLMServer {
         var finishReason: String?
         var ttftMs: Int?
         var toolCallIndices: Set<Int> = []
+        var firstTokenAt: ContinuousClock.Instant?
+        var streamedChunkCount = 0
+        var lastTpsPublishAt: ContinuousClock.Instant?
+        var lastMeasuredTps: Double?
 
         // Pull the first real event BEFORE committing HTTP 200 headers so pre-stream errors
         // (such as `context_length_exceeded` 400 or `model_unavailable` 503) return proper HTTP status codes.
@@ -902,6 +965,12 @@ public actor UnkernelLLMServer {
         do {
             while let next = try await iterator.next() {
                 switch next {
+                case let .loadingWeights(progress):
+                    await updateTurnPhase(.loadingWeights(modelName: displayModelName, progress: progress))
+                    continue
+                case .prefilling:
+                    await updateTurnPhase(.prefilling(modelName: displayModelName))
+                    continue
                 case let .contextTrimmed(count):
                     if count > 0 { trimmedEntriesCount += count }
                     continue
@@ -925,6 +994,7 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                await finishTurn(tokensPerSecond: nil, refreshMLX: isMLX)
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: true,
@@ -941,7 +1011,11 @@ public actor UnkernelLLMServer {
                 return
             }
             let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await recordError(
+                llmErr.openAIErrorEnvelope.error.message,
+                modelName: displayModelName,
+                statusCode: llmErr.httpStatus
+            )
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
             emitAppleRequestTelemetry(
                 meta: meta,
@@ -985,13 +1059,42 @@ public actor UnkernelLLMServer {
                 try await writer.sendChunk(line)
             }
 
+            func publishStreamingProgressIfNeeded(force: Bool = false) async {
+                let now = ContinuousClock.now
+                if firstTokenAt == nil {
+                    firstTokenAt = now
+                    lastTpsPublishAt = now
+                    await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: nil))
+                    return
+                }
+                guard let started = firstTokenAt else { return }
+                let shouldPublish = force || (lastTpsPublishAt.map { now - $0 >= .milliseconds(250) } ?? true)
+                guard shouldPublish else { return }
+                let elapsed = started.duration(to: now)
+                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                if seconds > 0.08, streamedChunkCount > 1 {
+                    let tps = (Double(streamedChunkCount) / seconds * 10).rounded() / 10
+                    lastMeasuredTps = tps
+                    lastTpsPublishAt = now
+                    await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: tps))
+                }
+            }
+
             func processEvent(_ event: OpenAIStreamEvent) async throws {
                 switch event {
+                case let .loadingWeights(progress):
+                    await updateTurnPhase(.loadingWeights(modelName: displayModelName, progress: progress))
+
+                case .prefilling:
+                    await updateTurnPhase(.prefilling(modelName: displayModelName))
+
                 case let .contentDelta(text):
                     if ttftMs == nil {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
                         stallTimer.cancel()
                     }
+                    streamedChunkCount += 1
+                    await publishStreamingProgressIfNeeded()
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -1013,6 +1116,8 @@ public actor UnkernelLLMServer {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
                         stallTimer.cancel()
                     }
+                    streamedChunkCount += 1
+                    await publishStreamingProgressIfNeeded()
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
                     let chunk = OpenAIChatCompletionChunk(
@@ -1034,6 +1139,8 @@ public actor UnkernelLLMServer {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
                         stallTimer.cancel()
                     }
+                    streamedChunkCount += 1
+                    await publishStreamingProgressIfNeeded()
                     toolCallIndices.insert(index)
                     let role = sentRole ? nil : "assistant"
                     sentRole = true
@@ -1133,6 +1240,15 @@ public actor UnkernelLLMServer {
 
             try await writer.sendChunk(Data("data: [DONE]\n\n".utf8))
             try await writer.finishChunkedResponse()
+            var finalTps = lastMeasuredTps
+            if let usage = telemetryUsage, usage.completionTokens > 0, let started = firstTokenAt {
+                let elapsed = started.duration(to: .now)
+                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                if seconds > 0.05 {
+                    finalTps = Double(usage.completionTokens) / seconds
+                }
+            }
+            await finishTurn(tokensPerSecond: finalTps, refreshMLX: isMLX)
             emitAppleRequestTelemetry(
                 meta: meta,
                 stream: true,
@@ -1150,6 +1266,7 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                await finishTurn(tokensPerSecond: lastMeasuredTps, refreshMLX: isMLX)
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: true,
@@ -1168,7 +1285,11 @@ public actor UnkernelLLMServer {
                 return
             }
             let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await recordError(
+                llmErr.openAIErrorEnvelope.error.message,
+                modelName: displayModelName,
+                statusCode: llmErr.httpStatus
+            )
             if let errData = try? encoder.encode(llmErr.openAIErrorEnvelope) {
                 var line = Data("data: ".utf8)
                 line.append(errData)
@@ -1199,11 +1320,13 @@ public actor UnkernelLLMServer {
         completionID: String,
         created: Int,
         model: String,
+        displayModelName: String,
+        isMLX: Bool,
         meta: AppleTelemetryMetadata,
         writer: LLMHTTPResponseWriter
     ) async {
         let stallTimer = Self.startStallWarningTimer(
-            backend: "apple_foundation_models",
+            backend: isMLX ? "on_device_mlx" : "apple_foundation_models",
             messagesCount: meta.messagesCount,
             toolsCount: meta.toolsCount
         )
@@ -1226,25 +1349,51 @@ public actor UnkernelLLMServer {
         var toolsDropped = 0
         var prepMs: Int?
         var ttftMs: Int?
+        var firstTokenAt: ContinuousClock.Instant?
+        var streamedChunkCount = 0
+        var lastTpsPublishAt: ContinuousClock.Instant?
+        var lastMeasuredTps: Double?
 
         do {
             for try await event in stream {
                 switch event {
+                case let .loadingWeights(progress):
+                    await updateTurnPhase(.loadingWeights(modelName: displayModelName, progress: progress))
+                case .prefilling:
+                    await updateTurnPhase(.prefilling(modelName: displayModelName))
                 case let .contentDelta(delta):
                     if ttftMs == nil {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        firstTokenAt = .now
                         stallTimer.cancel()
+                        await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: nil))
+                    }
+                    streamedChunkCount += 1
+                    if let started = firstTokenAt,
+                       lastTpsPublishAt.map({ ContinuousClock.now - $0 >= .milliseconds(250) }) ?? true {
+                        let elapsed = started.duration(to: .now)
+                        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                        if seconds > 0.08, streamedChunkCount > 1 {
+                            let tps = (Double(streamedChunkCount) / seconds * 10).rounded() / 10
+                            lastMeasuredTps = tps
+                            lastTpsPublishAt = .now
+                            await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: tps))
+                        }
                     }
                     contentText += delta
                 case .reasoningDelta:
                     if ttftMs == nil {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        firstTokenAt = .now
                         stallTimer.cancel()
+                        await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: nil))
                     }
                 case let .toolCallDelta(index, id, name, argumentsDelta):
                     if ttftMs == nil {
                         ttftMs = UnkernelTelemetry.elapsedMs(since: meta.startedAt)
+                        firstTokenAt = .now
                         stallTimer.cancel()
+                        await updateTurnPhase(.streaming(modelName: displayModelName, tokensPerSecond: nil))
                     }
                     if var existing = toolAccumulators[index] {
                         if let id, !id.isEmpty { existing.id = id }
@@ -1281,6 +1430,7 @@ public actor UnkernelLLMServer {
         } catch {
             stallTimer.cancel()
             if Self.isClientDisconnectError(error) {
+                await finishTurn(tokensPerSecond: lastMeasuredTps, refreshMLX: isMLX)
                 emitAppleRequestTelemetry(
                     meta: meta,
                     stream: false,
@@ -1299,7 +1449,11 @@ public actor UnkernelLLMServer {
                 return
             }
             let llmErr = Self.asLLMError(error)
-            await recordError(llmErr.openAIErrorEnvelope.error.message)
+            await recordError(
+                llmErr.openAIErrorEnvelope.error.message,
+                modelName: displayModelName,
+                statusCode: llmErr.httpStatus
+            )
             await writer.sendError(status: llmErr.httpStatus, envelope: llmErr.openAIErrorEnvelope)
             emitAppleRequestTelemetry(
                 meta: meta,
@@ -1350,6 +1504,15 @@ public actor UnkernelLLMServer {
         )
 
         stallTimer.cancel()
+        var finalTps = lastMeasuredTps
+        if let usage = telemetryUsage, usage.completionTokens > 0, let started = firstTokenAt {
+            let elapsed = started.duration(to: .now)
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            if seconds > 0.05 {
+                finalTps = Double(usage.completionTokens) / seconds
+            }
+        }
+        await finishTurn(tokensPerSecond: finalTps, refreshMLX: isMLX)
         await writer.sendEncodableJSON(status: 200, value: response)
         emitAppleRequestTelemetry(
             meta: meta,
