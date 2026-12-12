@@ -6,6 +6,8 @@ import Foundation
 public struct LocalModelInferenceOptions: Sendable, Equatable, Codable {
     /// Context / KV cache token ceiling (clamped to prevent iOS Jetsam kills).
     public var contextCap: Int
+    /// Metal buffer cache cap in MiB (`MLX.Memory.cacheLimit`), applied live without reloading weights.
+    public var metalCacheLimitMB: Int
     /// Disable thinking/reasoning tokens during `fx` tool loops so short prompts don't burn 3k+ tokens.
     public var disableThinkingForFx: Bool
     /// Evict GPU/unified-memory weights when the app backgrounds (keeps files on disk).
@@ -17,17 +19,67 @@ public struct LocalModelInferenceOptions: Sendable, Equatable, Codable {
 
     public init(
         contextCap: Int = 8_192,
+        metalCacheLimitMB: Int = 32,
         disableThinkingForFx: Bool = true,
         evictOnBackground: Bool = true,
         temperature: Double = 0.7,
         presencePenalty: Double = 1.5
     ) {
         self.contextCap = max(2_048, min(32_768, contextCap))
+        self.metalCacheLimitMB = max(16, min(128, metalCacheLimitMB))
         self.disableThinkingForFx = disableThinkingForFx
         self.evictOnBackground = evictOnBackground
         self.temperature = temperature
         self.presencePenalty = presencePenalty
     }
+}
+
+/// Live residency / execution phase for the on-device MLX backend.
+public enum LocalModelRuntimePhase: String, Sendable, Equatable, Codable {
+    case unloaded
+    case loading
+    case resident
+    case generating
+    case evicted
+    case error
+}
+
+/// Live Metal / KV / throughput counters reported by `LocalModelRuntimeBackend`.
+public struct LocalModelRuntimeTelemetry: Sendable, Equatable, Codable {
+    public let phase: LocalModelRuntimePhase
+    public let metalActiveBytes: UInt64
+    public let metalCacheBytes: UInt64
+    public let metalPeakBytes: UInt64
+    public let metalCacheLimitBytes: UInt64
+    public let lastTokensPerSecond: Double?
+    public let lastPromptTokens: Int
+    public let lastCompletionTokens: Int
+
+    public init(
+        phase: LocalModelRuntimePhase = .unloaded,
+        metalActiveBytes: UInt64 = 0,
+        metalCacheBytes: UInt64 = 0,
+        metalPeakBytes: UInt64 = 0,
+        metalCacheLimitBytes: UInt64 = 32 * 1024 * 1024,
+        lastTokensPerSecond: Double? = nil,
+        lastPromptTokens: Int = 0,
+        lastCompletionTokens: Int = 0
+    ) {
+        self.phase = phase
+        self.metalActiveBytes = metalActiveBytes
+        self.metalCacheBytes = metalCacheBytes
+        self.metalPeakBytes = metalPeakBytes
+        self.metalCacheLimitBytes = metalCacheLimitBytes
+        self.lastTokensPerSecond = lastTokensPerSecond
+        self.lastPromptTokens = lastPromptTokens
+        self.lastCompletionTokens = lastCompletionTokens
+    }
+
+    public var lastTotalTokens: Int {
+        lastPromptTokens + lastCompletionTokens
+    }
+
+    public static let idle = LocalModelRuntimeTelemetry()
 }
 
 /// Live status snapshot of the on-device downloaded MLX backend exposed by `UnkernelLLMServer`.
@@ -41,6 +93,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
     public let supportsToolCalling: Bool
     public let supportsVision: Bool
     public let loadedInMemory: Bool
+    public let telemetry: LocalModelRuntimeTelemetry
     public let reason: String?
 
     public init(
@@ -53,6 +106,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
         supportsToolCalling: Bool = true,
         supportsVision: Bool = false,
         loadedInMemory: Bool = false,
+        telemetry: LocalModelRuntimeTelemetry = .idle,
         reason: String? = nil
     ) {
         self.runtimeAvailable = runtimeAvailable
@@ -64,6 +118,7 @@ public struct UnkernelLocalMLXStatus: Sendable, Equatable, Codable {
         self.supportsToolCalling = supportsToolCalling
         self.supportsVision = supportsVision
         self.loadedInMemory = loadedInMemory
+        self.telemetry = telemetry
         self.reason = reason
     }
 
@@ -83,6 +138,12 @@ public protocol LocalModelRuntimeBackend: Sendable {
     var isRuntimeSupported: Bool { get }
     /// Currently resident model ID in GPU/unified memory, if any.
     func loadedModelID() async -> String?
+    /// Live Metal memory, residency phase, and last-turn token throughput counters.
+    func runtimeTelemetry() async -> LocalModelRuntimeTelemetry
+    /// Applies a new Metal buffer cache limit (`MLX.Memory.cacheLimit`) immediately without reloading weights.
+    func setMetalCacheLimit(bytes: Int) async
+    /// Clears transient Metal cache buffers immediately while keeping resident weights loaded.
+    func clearMetalCache() async
     /// Preloads a downloaded local model directory into memory.
     func loadModel(
         descriptor: LocalModelDescriptor,
@@ -98,6 +159,16 @@ public protocol LocalModelRuntimeBackend: Sendable {
         directory: URL,
         options: LocalModelInferenceOptions
     ) -> AsyncThrowingStream<OpenAIStreamEvent, Error>
+}
+
+public extension LocalModelRuntimeBackend {
+    func runtimeTelemetry() async -> LocalModelRuntimeTelemetry {
+        let loaded = await loadedModelID() != nil
+        return LocalModelRuntimeTelemetry(phase: loaded ? .resident : .unloaded)
+    }
+
+    func setMetalCacheLimit(bytes: Int) async {}
+    func clearMetalCache() async {}
 }
 
 /// Safe fallback backend used in unit tests and iOS Simulator where Metal MLX shaders are unavailable.

@@ -414,6 +414,7 @@ public final class AppModel {
             runtime: unkernelRuntime,
             nineP: unkernelNineP,
             profile: settings.unkernelProfile,
+            memoryCapMB: settings.unkernelMemoryCapMB > 0 ? settings.unkernelMemoryCapMB : nil,
             idleTimeout: .seconds(max(1, settings.unkernelIdleSleepSeconds)),
             autoRegisterLifecycle: false
         )

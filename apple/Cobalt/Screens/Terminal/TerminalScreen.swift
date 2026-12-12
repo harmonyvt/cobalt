@@ -11,6 +11,7 @@ struct TerminalScreen: View {
     let model: AppModel
 
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.lifecycle) private var lifecycle
     @Environment(\.shell) private var shell
     @State private var ctrlSticky = false
     @State private var showRuntimePopover = false
@@ -187,7 +188,12 @@ struct TerminalScreen: View {
         ) {
             Button("restart vm (reclaim ram)", role: .destructive) {
                 Breadcrumbs.add("terminal.restart_vm")
-                Task { _ = try? await store.restart(profile: model.settings.unkernelProfile) }
+                Task {
+                    _ = try? await store.restart(
+                        profile: model.settings.unkernelProfile,
+                        memoryCapMB: model.settings.effectiveUnkernelMemoryCapMB
+                    )
+                }
             }
             Button("cancel", role: .cancel) {}
         } message: {
@@ -286,6 +292,30 @@ struct TerminalScreen: View {
 
                 Spacer(minLength: 4)
 
+                if let thermalPill = statusThermalPill {
+                    Button {
+                        openRuntimeInspector()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: thermalPill.symbol)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(thermalPill.color)
+                            Text(thermalPill.label)
+                                .font(CobaltType.badge)
+                                .foregroundStyle(CobaltColor.text)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .mediaGlassCapsule(
+                            interactive: true,
+                            tint: thermalPill.color.opacity(0.22)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("terminal.hud.thermal")
+                }
+
                 if isScreenAwakeActive {
                     HStack(spacing: 4) {
                         Image(systemName: "sun.max.fill")
@@ -316,10 +346,13 @@ struct TerminalScreen: View {
     @ViewBuilder
     private var regularWorkspace: some View {
         if store.showTerminalInspector {
-            DuoSplit(ratio: 0.62, axes: [.horizontal, .vertical], spacing: 0) {
+            DuoSplit(ratio: 0.57, axes: [.horizontal, .vertical], spacing: 0) {
                 primaryPaneContent
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             } secondary: {
                 trailingInspectorPane
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
             }
         } else {
             primaryPaneContent
@@ -345,7 +378,8 @@ struct TerminalScreen: View {
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .padding(.horizontal, 12)
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
             Divider().overlay(CobaltColor.hairline)
@@ -363,6 +397,7 @@ struct TerminalScreen: View {
                 TerminalRuntimePopover(model: model)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(CobaltColor.bg)
     }
 
@@ -507,7 +542,12 @@ struct TerminalScreen: View {
             confirmRestart = true
         } else {
             Breadcrumbs.add("terminal.restart_vm")
-            Task { _ = try? await store.restart(profile: model.settings.unkernelProfile) }
+            Task {
+                _ = try? await store.restart(
+                    profile: model.settings.unkernelProfile,
+                    memoryCapMB: model.settings.effectiveUnkernelMemoryCapMB
+                )
+            }
         }
     }
 
@@ -610,6 +650,24 @@ struct TerminalScreen: View {
         if snap.mcpPaused { return CobaltColor.collection }
         let active = store.localMcpStatus.running || store.relaySnapshot.state == .connected
         return active ? CobaltColor.collectionSet : CobaltColor.caption
+    }
+
+    private var statusThermalPill: (label: String, symbol: String, color: Color)? {
+        if lifecycle.memoryPressure {
+            return ("tight ram", "memorychip", CobaltColor.errorText)
+        }
+        switch lifecycle.thermal {
+        case .critical:
+            return ("hot", "thermometer.high", CobaltColor.errorText)
+        case .serious:
+            return ("warm", "thermometer.medium", CobaltColor.collection)
+        case .fair:
+            return lifecycle.isLowPowerMode ? ("low pwr", "battery.25", CobaltColor.collection) : nil
+        case .nominal:
+            return lifecycle.isLowPowerMode ? ("low pwr", "battery.25", CobaltColor.collection) : nil
+        @unknown default:
+            return nil
+        }
     }
 }
 

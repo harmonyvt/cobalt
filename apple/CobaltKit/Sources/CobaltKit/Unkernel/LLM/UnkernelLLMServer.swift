@@ -209,6 +209,56 @@ public actor UnkernelLLMServer {
         self.mlxDescriptor = descriptor
         self.mlxDirectory = directory
         self.mlxOptions = options
+        await mlxBackend.setMetalCacheLimit(bytes: options.metalCacheLimitMB * 1024 * 1024)
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    /// Releases resident MLX weights from GPU/unified memory immediately (files remain on disk).
+    public func unloadMLXModel() async {
+        MainThreadGuard.assertOffMain()
+        await mlxBackend.unloadModel()
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    /// Preloads the currently configured MLX model into Metal unified memory.
+    public func preloadMLXModel() async throws {
+        MainThreadGuard.assertOffMain()
+        guard let desc = mlxDescriptor, let dir = mlxDirectory else {
+            throw UnkernelLLMError.modelUnavailable("No downloaded on-device MLX model is selected.")
+        }
+        do {
+            try await mlxBackend.loadModel(descriptor: desc, directory: dir, options: mlxOptions)
+            lastError = nil
+            await refreshCachedMLXStatus()
+            publishStatusIfChanged()
+        } catch {
+            lastError = error.localizedDescription
+            await refreshCachedMLXStatus()
+            publishStatusIfChanged()
+            throw error
+        }
+    }
+
+    /// Clears transient Metal cache buffers immediately without unloading resident weights.
+    public func clearMLXCache() async {
+        MainThreadGuard.assertOffMain()
+        await mlxBackend.clearMetalCache()
+        await refreshCachedMLXStatus()
+        publishStatusIfChanged()
+    }
+
+    /// Clears the last recorded LLM error banner.
+    public func clearLastError() {
+        guard lastError != nil else { return }
+        lastError = nil
+        publishStatusIfChanged()
+    }
+
+    /// Refreshes live Metal memory, residency phase, and token throughput counters.
+    public func refreshTelemetry() async {
+        MainThreadGuard.assertOffMain()
         await refreshCachedMLXStatus()
         publishStatusIfChanged()
     }
@@ -216,12 +266,14 @@ public actor UnkernelLLMServer {
     private func refreshCachedMLXStatus() async {
         let supported = mlxBackend.isRuntimeSupported
         let loadedID = await mlxBackend.loadedModelID()
+        let telemetry = await mlxBackend.runtimeTelemetry()
         guard let desc = mlxDescriptor, let dir = mlxDirectory else {
             cachedMLXStatus = UnkernelLocalMLXStatus(
                 runtimeAvailable: supported,
                 ready: false,
                 contextWindow: mlxOptions.contextCap,
                 loadedInMemory: loadedID != nil,
+                telemetry: telemetry,
                 reason: supported
                     ? "Download and select an on-device MLX model in Settings."
                     : "On-device MLX requires a physical Apple Silicon iPhone, iPad, or Mac."
@@ -248,6 +300,7 @@ public actor UnkernelLLMServer {
             supportsToolCalling: desc.supportsTools,
             supportsVision: desc.supportsVision,
             loadedInMemory: loadedID == desc.id,
+            telemetry: telemetry,
             reason: reason
         )
     }
@@ -303,13 +356,16 @@ public actor UnkernelLLMServer {
         }
     }
 
-    private func recordRequestServed() {
+    private func recordRequestServed() async {
         requestsServed += 1
+        lastError = nil
+        await refreshCachedMLXStatus()
         publishStatusIfChanged()
     }
 
-    private func recordError(_ message: String) {
+    private func recordError(_ message: String) async {
         lastError = message
+        await refreshCachedMLXStatus()
         publishStatusIfChanged()
     }
 

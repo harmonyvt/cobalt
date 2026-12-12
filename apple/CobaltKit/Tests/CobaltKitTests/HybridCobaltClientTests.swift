@@ -381,6 +381,9 @@ import Testing
         #expect(settings.computeEngineMode == .cloud)
         #expect(settings.currentComputeEngineMode() == .cloud)
         #expect(settings.unkernelProfile == .full)
+        #expect(settings.unkernelMemoryCapMB == 0)
+        #expect(settings.effectiveUnkernelMemoryCapMB == 512)
+        #expect(settings.localModelMetalCacheLimitMB == 32)
         #expect(settings.unkernelAllowLanEgress == false)
         #expect(settings.unkernelIdleSleepSeconds == 60)
         #expect(settings.unkernelLocalMcpEnabled == false)
@@ -391,6 +394,8 @@ import Testing
         // Mutate & verify exact UserDefaults keys + thread-safe snapshot
         settings.computeEngineMode = .unkernel
         settings.unkernelProfile = .workbench
+        settings.unkernelMemoryCapMB = 768
+        settings.localModelMetalCacheLimitMB = 64
         settings.unkernelAllowLanEgress = true
         settings.unkernelIdleSleepSeconds = 180
         settings.unkernelLocalMcpEnabled = true
@@ -413,6 +418,10 @@ import Testing
         #expect(reloaded.computeEngineMode == .unkernel)
         #expect(reloaded.currentComputeEngineMode() == .unkernel)
         #expect(reloaded.unkernelProfile == .workbench)
+        #expect(reloaded.unkernelMemoryCapMB == 768)
+        #expect(reloaded.effectiveUnkernelMemoryCapMB == 768)
+        #expect(reloaded.localModelMetalCacheLimitMB == 64)
+        #expect(reloaded.localModelInferenceOptions.metalCacheLimitMB == 64)
         #expect(reloaded.unkernelAllowLanEgress == true)
         #expect(reloaded.unkernelIdleSleepSeconds == 180)
         #expect(reloaded.unkernelLocalMcpEnabled == true)

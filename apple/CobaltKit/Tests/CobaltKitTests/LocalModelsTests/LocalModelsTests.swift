@@ -461,4 +461,31 @@ struct LocalModelsTests {
         #expect(root["providers"]?.objectValue?["anthropic"]?.objectValue?["api_key"]?.stringValue == "sk-ant-secret")
         #expect(root["providers"]?.objectValue?["on-device-mlx"]?.objectValue?["base_url"]?.stringValue == "http://127.0.0.1:11435/mlx/v1")
     }
+
+    @Test("UnkernelEngine memory cap scaling stages cleanly and applies on restart")
+    func unkernelEngineMemoryCapScalingAndRestart() async throws {
+        let runtime = PreviewUnkernelRuntime()
+        let bridge = try UnkernelNinePBridge()
+        let engine = UnkernelEngine(
+            runtime: runtime,
+            nineP: bridge,
+            profile: .full,
+            memoryCapMB: 512,
+            autoRegisterLifecycle: false
+        )
+
+        let booted = try await engine.boot(profile: .full)
+        #expect(booted.memoryCapMB == 512)
+        #expect(await runtime.lastBootOptions?.memoryMiB == 512)
+
+        // Updating preferred cap while running does not falsely overwrite the live booted VM cap.
+        await engine.setPreferredMemoryCapMB(768)
+        let runningSnap = await engine.currentSnapshot()
+        #expect(runningSnap.memoryCapMB == 512)
+
+        // Restart applies the staged memory cap cleanly.
+        let restarted = try await engine.restart(profile: .full, memoryCapMB: 768)
+        #expect(restarted.memoryCapMB == 768)
+        #expect(await runtime.lastBootOptions?.memoryMiB == 768)
+    }
 }

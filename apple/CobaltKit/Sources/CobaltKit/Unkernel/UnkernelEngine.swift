@@ -26,6 +26,7 @@ public actor UnkernelEngine {
     private struct BootKey: Equatable, Sendable {
         let profile: UnkernelProfile
         let imageName: String
+        let memoryCapMB: Int
         let allowLanEgress: Bool
     }
 
@@ -105,6 +106,7 @@ public actor UnkernelEngine {
     private var idleSleepTask: Task<Void, Never>?
     private var eventLoopTask: Task<Void, Never>?
     private var allowLanEgress = false
+    private var preferredMemoryCapMB: Int?
     private var llmProxyPort: UInt16?
     private var activeImageName: String?
     private var extraImageSearchDirectories: [URL]
@@ -133,6 +135,7 @@ public actor UnkernelEngine {
         runtime: any UnkernelRuntime,
         nineP: UnkernelNinePBridge,
         profile: UnkernelProfile = .full,
+        memoryCapMB: Int? = nil,
         idleTimeout: Duration = UnkernelEngine.defaultIdleTimeout,
         backgroundGracePeriod: Duration = UnkernelEngine.defaultBackgroundGracePeriod,
         imageSearchDirectories: [URL] = [],
@@ -142,20 +145,23 @@ public actor UnkernelEngine {
     ) {
         self.runtime = runtime
         self.nineP = nineP
+        self.preferredMemoryCapMB = memoryCapMB.flatMap { $0 > 0 ? max(256, min(1024, $0)) : nil }
         self.idleTimeout = idleTimeout
         self.backgroundGracePeriod = backgroundGracePeriod
         self.extraImageSearchDirectories = imageSearchDirectories
         self.now = now
         let memProvider = availableMemoryMBProvider ?? { Self.currentJetsamLimitMB() }
         self.availableMemoryMBProvider = memProvider
+        let resolvedCap = self.preferredMemoryCapMB ?? profile.defaultMemoryCapMB
         self.snapshot = UnkernelSnapshot(
             isSupported: true,
             state: .cold,
             profile: profile,
             cpus: 1,
             ramMB: 0,
-            memoryCapMB: profile.defaultMemoryCapMB,
-            jetsamLimitMB: memProvider()
+            memoryCapMB: resolvedCap,
+            jetsamLimitMB: memProvider(),
+            hostFootprintMB: Self.currentHostFootprintMB()
         )
         if autoRegisterLifecycle && !RunningTests.now {
             Task { [weak self] in
@@ -297,11 +303,17 @@ public actor UnkernelEngine {
 
     // MARK: - VM Lifecycle: Support, Boot, Restart, Shutdown
 
+    private func resolvedMemoryCapMB(for profile: UnkernelProfile) -> Int {
+        preferredMemoryCapMB ?? profile.defaultMemoryCapMB
+    }
+
     /// Updates the default profile used by subsequent `boot(profile: nil)` calls and keeps the snapshot in sync.
     public func setPreferredProfile(_ profile: UnkernelProfile) {
         let profileChanged = snapshot.profile != profile
         snapshot.profile = profile
-        snapshot.memoryCapMB = profile.defaultMemoryCapMB
+        if !snapshot.state.isReady && snapshot.state != .booting {
+            snapshot.memoryCapMB = resolvedMemoryCapMB(for: profile)
+        }
         if profileChanged {
             activeImageName = nil
             if snapshot.state == .imageMissing {
@@ -310,6 +322,29 @@ public actor UnkernelEngine {
             }
         }
         publishSnapshot()
+    }
+
+    /// Updates the desired guest RAM cap override in MiB (`nil` or `0` reverts to the profile default).
+    /// Applies immediately on next boot or restart without disturbing a running VM's reported cap.
+    public func setPreferredMemoryCapMB(_ memoryCapMB: Int?) {
+        let normalized = memoryCapMB.flatMap { $0 > 0 ? max(256, min(1024, $0)) : nil }
+        preferredMemoryCapMB = normalized
+        if !snapshot.state.isReady && snapshot.state != .booting {
+            snapshot.memoryCapMB = resolvedMemoryCapMB(for: snapshot.profile)
+            publishSnapshot()
+        }
+    }
+
+    /// Refreshes live Cobalt host process footprint (`phys_footprint`) and iOS Jetsam headroom off-main.
+    public func refreshHostMemoryTelemetry() {
+        MainThreadGuard.assertOffMain()
+        let nextAvail = availableMemoryMBProvider()
+        let nextFootprint = Self.currentHostFootprintMB()
+        if snapshot.jetsamLimitMB != nextAvail || snapshot.hostFootprintMB != nextFootprint {
+            snapshot.jetsamLimitMB = nextAvail
+            snapshot.hostFootprintMB = nextFootprint
+            publishSnapshot()
+        }
     }
 
     public func checkSupport() async throws -> UnkernelSupportReport {
@@ -374,7 +409,13 @@ public actor UnkernelEngine {
         } else {
             chosenImage = activeImageName ?? chosenProfile.defaultImageName
         }
-        let key = BootKey(profile: chosenProfile, imageName: chosenImage, allowLanEgress: chosenAllowLan)
+        let chosenMemoryCapMB = resolvedMemoryCapMB(for: chosenProfile)
+        let key = BootKey(
+            profile: chosenProfile,
+            imageName: chosenImage,
+            memoryCapMB: chosenMemoryCapMB,
+            allowLanEgress: chosenAllowLan
+        )
 
         while let current = inFlightBoot {
             if current.key == key {
@@ -514,11 +555,13 @@ public actor UnkernelEngine {
             }
         }
 
+        let chosenMemoryCapMB = resolvedMemoryCapMB(for: chosenProfile)
         let priorState = snapshot.state
         cancelIdleSleepTimer()
         snapshot.profile = chosenProfile
-        snapshot.memoryCapMB = chosenProfile.defaultMemoryCapMB
-        snapshot.jetsamLimitMB = Self.currentJetsamLimitMB()
+        snapshot.memoryCapMB = chosenMemoryCapMB
+        snapshot.jetsamLimitMB = availableMemoryMBProvider()
+        snapshot.hostFootprintMB = Self.currentHostFootprintMB()
         snapshot.state = .booting
         snapshot.lastError = nil
         publishSnapshot()
@@ -532,7 +575,7 @@ public actor UnkernelEngine {
             profile: chosenProfile,
             imageName: chosenImage,
             cpus: 1,
-            memoryMiB: chosenProfile.defaultMemoryCapMB,
+            memoryMiB: chosenMemoryCapMB,
             allowLanEgress: self.allowLanEgress
         )
         let bootStart = ContinuousClock.now
@@ -672,8 +715,14 @@ public actor UnkernelEngine {
     /// Cleanly destroys the active VM / WebContent process to reclaim 100% of guest RAM,
     /// preserves `/mnt/io` on disk, and boots a fresh instance.
     @discardableResult
-    public func restart(profile: UnkernelProfile? = nil) async throws -> UnkernelSnapshot {
+    public func restart(
+        profile: UnkernelProfile? = nil,
+        memoryCapMB: Int? = nil
+    ) async throws -> UnkernelSnapshot {
         MainThreadGuard.assertOffMain()
+        if let memoryCapMB {
+            preferredMemoryCapMB = memoryCapMB > 0 ? max(256, min(1024, memoryCapMB)) : nil
+        }
         await shutdown(nextState: .cold, reason: .restart, graceful: true)
         return try await coalescedBoot(
             profile: profile,
@@ -2812,5 +2861,10 @@ public actor UnkernelEngine {
         let bytes = ProcessInfo.processInfo.physicalMemory
         return bytes > 0 ? Int(bytes / (1024 * 1024)) : nil
         #endif
+    }
+
+    private static func currentHostFootprintMB() -> Int? {
+        guard let snap = MachEnergySnapshot.readCurrent(), snap.physFootprintBytes > 0 else { return nil }
+        return Int(snap.physFootprintBytes / (1024 * 1024))
     }
 }

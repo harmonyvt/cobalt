@@ -502,6 +502,29 @@ public final class Settings {
 
     nonisolated static let unkernelProfileKey = "unkernel.profile"
 
+    /// Explicit guest RAM cap override in MiB (`0` uses `unkernelProfile.defaultMemoryCapMB`).
+    /// Clamped to `256...1024` when non-zero; UI further clamps to device RAM safety bounds.
+    public var unkernelMemoryCapMB: Int {
+        get {
+            access(keyPath: \.unkernelMemoryCapMB)
+            let raw = defaults.integer(forKey: Settings.unkernelMemoryCapMBKey)
+            return raw > 0 ? max(256, min(1024, raw)) : 0
+        }
+        set {
+            let stored = newValue > 0 ? max(256, min(1024, newValue)) : 0
+            withMutation(keyPath: \.unkernelMemoryCapMB) {
+                defaults.set(stored, forKey: Settings.unkernelMemoryCapMBKey)
+            }
+        }
+    }
+
+    nonisolated static let unkernelMemoryCapMBKey = "unkernel.memoryCapMB"
+
+    /// Effective desired guest RAM cap in MiB (`unkernelMemoryCapMB` if explicitly set, else profile default).
+    public var effectiveUnkernelMemoryCapMB: Int {
+        unkernelMemoryCapMB > 0 ? unkernelMemoryCapMB : unkernelProfile.defaultMemoryCapMB
+    }
+
     /// Whether the Unkernel Wisp egress proxy allows connections to private LAN IP ranges. Defaults to `false`.
     public var unkernelAllowLanEgress: Bool {
         get {
@@ -671,6 +694,23 @@ public final class Settings {
 
     nonisolated static let localModelFxContextCapKey = "localModels.fxContextCap"
 
+    /// Live Metal buffer cache limit in MiB (`MLX.Memory.cacheLimit`, default 32 MB, clamped 16...128 MB).
+    public var localModelMetalCacheLimitMB: Int {
+        get {
+            access(keyPath: \.localModelMetalCacheLimitMB)
+            let raw = defaults.integer(forKey: Settings.localModelMetalCacheLimitMBKey)
+            return raw > 0 ? max(16, min(128, raw)) : 32
+        }
+        set {
+            let clamped = max(16, min(128, newValue))
+            withMutation(keyPath: \.localModelMetalCacheLimitMB) {
+                defaults.set(clamped, forKey: Settings.localModelMetalCacheLimitMBKey)
+            }
+        }
+    }
+
+    nonisolated static let localModelMetalCacheLimitMBKey = "localModels.metalCacheLimitMB"
+
     /// Whether thinking/reasoning tokens are disabled by default for `fx` tool loops on downloaded MLX models.
     public var localModelFxDisableThinking: Bool {
         get {
@@ -720,6 +760,7 @@ public final class Settings {
     public var localModelInferenceOptions: LocalModelInferenceOptions {
         LocalModelInferenceOptions(
             contextCap: localModelFxContextCap,
+            metalCacheLimitMB: localModelMetalCacheLimitMB,
             disableThinkingForFx: localModelFxDisableThinking,
             evictOnBackground: localModelEvictOnBackground
         )

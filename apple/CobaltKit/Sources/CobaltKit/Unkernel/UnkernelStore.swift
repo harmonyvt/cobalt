@@ -308,8 +308,11 @@ public final class UnkernelStore {
     }
 
     @discardableResult
-    public func restart(profile: UnkernelProfile? = nil) async throws -> UnkernelSnapshot {
-        let next = try await engine.restart(profile: profile)
+    public func restart(
+        profile: UnkernelProfile? = nil,
+        memoryCapMB: Int? = nil
+    ) async throws -> UnkernelSnapshot {
+        let next = try await engine.restart(profile: profile, memoryCapMB: memoryCapMB)
         applySnapshot(next)
         return next
     }
@@ -320,18 +323,77 @@ public final class UnkernelStore {
         applySnapshot(next)
     }
 
-    /// Refreshes live VM JIT, RAM, and guest service telemetry on demand while the Runtime Inspector is visible.
+    /// Refreshes live VM JIT/RAM/services, host process Jetsam footprint, and MLX Metal telemetry
+    /// on demand while the Runtime Inspector is visible.
     public func refreshStats() async {
+        await engine.refreshHostMemoryTelemetry()
+        await llmServer.refreshTelemetry()
+        let nextLLM = await llmServer.currentStatus()
+        if nextLLM != llmStatus {
+            llmStatus = nextLLM
+        }
+        guard snapshot.state.isReady else {
+            let nextHost = await engine.currentSnapshot()
+            applySnapshot(nextHost)
+            return
+        }
+        guard let latest = try? await engine.runtime.stats() else {
+            let nextHost = await engine.currentSnapshot()
+            applySnapshot(nextHost)
+            return
+        }
         guard snapshot.state.isReady else { return }
-        guard let latest = try? await engine.runtime.stats() else { return }
-        guard snapshot.state.isReady else { return }
-        var updated = snapshot
+        var updated = await engine.currentSnapshot()
         updated.jitStats = latest.jit
         updated.ramMB = latest.ramMB
         updated.services = latest.services
         if updated != snapshot {
             snapshot = updated
         }
+    }
+
+    /// Updates the desired guest RAM cap override in MiB (applies on next boot or restart).
+    public func setPreferredMemoryCapMB(_ memoryCapMB: Int?) async {
+        await engine.setPreferredMemoryCapMB(memoryCapMB)
+        let next = await engine.currentSnapshot()
+        applySnapshot(next)
+    }
+
+    /// Releases resident on-device MLX weights from GPU/unified memory immediately.
+    public func unloadLocalModel() async {
+        await llmServer.unloadMLXModel()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus { llmStatus = next }
+        await engine.refreshHostMemoryTelemetry()
+        let nextSnap = await engine.currentSnapshot()
+        applySnapshot(nextSnap)
+    }
+
+    /// Preloads the selected on-device MLX model into Metal unified memory.
+    public func preloadLocalModel() async throws {
+        try await llmServer.preloadMLXModel()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus { llmStatus = next }
+        await engine.refreshHostMemoryTelemetry()
+        let nextSnap = await engine.currentSnapshot()
+        applySnapshot(nextSnap)
+    }
+
+    /// Clears transient Metal cache buffers without unloading resident MLX weights.
+    public func clearLocalModelCache() async {
+        await llmServer.clearMLXCache()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus { llmStatus = next }
+        await engine.refreshHostMemoryTelemetry()
+        let nextSnap = await engine.currentSnapshot()
+        applySnapshot(nextSnap)
+    }
+
+    /// Clears the last recorded LLM error banner.
+    public func clearLLMError() async {
+        await llmServer.clearLastError()
+        let next = await llmServer.currentStatus()
+        if next != llmStatus { llmStatus = next }
     }
 
     /// Replays startup LLM availability telemetry once analytics becomes active.

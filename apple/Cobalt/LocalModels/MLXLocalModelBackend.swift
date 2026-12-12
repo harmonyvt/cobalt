@@ -81,16 +81,48 @@ private struct SwiftTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader {
 /// Enforces single-model residency, low `MLX.Memory.cacheLimit` (32 MB), iOS `os_proc_available_memory()`
 /// pre-load guards, and clamped `maxKVSize` to keep Cobalt safe under iOS Jetsam alongside Unkernel.
 actor MLXLocalModelBackend: LocalModelRuntimeBackend {
-    private static let metalCacheLimitBytes = 32 * 1024 * 1024 // 32 MB Jetsam-safe cache cap
+    private static let defaultMetalCacheLimitBytes = 32 * 1024 * 1024 // 32 MB Jetsam-safe cache cap
 
     private var activeModelID: String?
     private var activeDirectoryPath: String?
     private var activeContainer: ModelContainer?
+    private var metalCacheLimitBytes: Int = MLXLocalModelBackend.defaultMetalCacheLimitBytes
+    private var phase: LocalModelRuntimePhase = .unloaded
+    private var lastTokensPerSecond: Double?
+    private var lastPromptTokens: Int = 0
+    private var lastCompletionTokens: Int = 0
 
     nonisolated var isRuntimeSupported: Bool { true }
 
     func loadedModelID() async -> String? {
         activeModelID
+    }
+
+    func runtimeTelemetry() async -> LocalModelRuntimeTelemetry {
+        LocalModelRuntimeTelemetry(
+            phase: phase,
+            metalActiveBytes: UInt64(max(0, MLX.Memory.activeMemory)),
+            metalCacheBytes: UInt64(max(0, MLX.Memory.cacheMemory)),
+            metalPeakBytes: UInt64(max(0, MLX.Memory.peakMemory)),
+            metalCacheLimitBytes: UInt64(max(0, metalCacheLimitBytes)),
+            lastTokensPerSecond: lastTokensPerSecond,
+            lastPromptTokens: lastPromptTokens,
+            lastCompletionTokens: lastCompletionTokens
+        )
+    }
+
+    func setMetalCacheLimit(bytes: Int) async {
+        let clamped = max(16 * 1024 * 1024, min(128 * 1024 * 1024, bytes))
+        let lowered = clamped < metalCacheLimitBytes
+        metalCacheLimitBytes = clamped
+        MLX.Memory.cacheLimit = clamped
+        if lowered {
+            MLX.Memory.clearCache()
+        }
+    }
+
+    func clearMetalCache() async {
+        MLX.Memory.clearCache()
     }
 
     func loadModel(
@@ -100,9 +132,16 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
     ) async throws {
         MainThreadGuard.assertOffMain()
 
+        let requestedCacheLimit = max(16, min(128, options.metalCacheLimitMB)) * 1024 * 1024
+        metalCacheLimitBytes = requestedCacheLimit
+        MLX.Memory.cacheLimit = requestedCacheLimit
+
         if activeModelID == descriptor.id,
            activeDirectoryPath == directory.path,
            activeContainer != nil {
+            if phase != .generating {
+                phase = .resident
+            }
             return
         }
 
@@ -116,6 +155,7 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         let availableBytes = UInt64(os_proc_available_memory())
         let neededBytes = UInt64(max(0, descriptor.estimatedWeightsRAMBytes))
         if availableBytes > 0, neededBytes > 0, availableBytes < neededBytes {
+            phase = .error
             let availGB = String(format: "%.2f", Double(availableBytes) / 1_073_741_824.0)
             let needGB = String(format: "%.2f", Double(neededBytes) / 1_073_741_824.0)
             throw UnkernelLLMError.modelUnavailable(
@@ -124,38 +164,48 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
         }
         #endif
 
-        MLX.Memory.cacheLimit = Self.metalCacheLimitBytes
+        phase = .loading
         let tokenizerLoader: any MLXLMCommon.TokenizerLoader = SwiftTransformersTokenizerLoader()
         let container: ModelContainer
-        if descriptor.isVLM {
-            do {
-                container = try await VLMModelFactory.shared.loadContainer(
-                    from: directory,
-                    using: tokenizerLoader
-                )
-            } catch {
-                // Fallback to LLM factory if a custom/text-only checkpoint lacks vision config.
+        do {
+            if descriptor.isVLM {
+                do {
+                    container = try await VLMModelFactory.shared.loadContainer(
+                        from: directory,
+                        using: tokenizerLoader
+                    )
+                } catch {
+                    // Fallback to LLM factory if a custom/text-only checkpoint lacks vision config.
+                    container = try await LLMModelFactory.shared.loadContainer(
+                        from: directory,
+                        using: tokenizerLoader
+                    )
+                }
+            } else {
                 container = try await LLMModelFactory.shared.loadContainer(
                     from: directory,
                     using: tokenizerLoader
                 )
             }
-        } else {
-            container = try await LLMModelFactory.shared.loadContainer(
-                from: directory,
-                using: tokenizerLoader
-            )
+        } catch {
+            phase = .error
+            throw error
         }
 
         activeModelID = descriptor.id
         activeDirectoryPath = directory.path
         activeContainer = container
+        phase = .resident
     }
 
     func unloadModel() async {
         activeContainer = nil
         activeModelID = nil
         activeDirectoryPath = nil
+        lastTokensPerSecond = nil
+        lastPromptTokens = 0
+        lastCompletionTokens = 0
+        phase = .unloaded
         MLX.Memory.clearCache()
     }
 
@@ -254,6 +304,15 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
             temperature: effectiveTemp
         )
 
+        phase = .generating
+        defer {
+            if activeContainer != nil {
+                phase = .resident
+            } else {
+                phase = .unloaded
+            }
+        }
+
         let stream: AsyncStream<Generation> = try await container.perform { context in
             let userInput = UserInput(
                 messages: rawMessages,
@@ -295,6 +354,11 @@ actor MLXLocalModelBackend: LocalModelRuntimeBackend {
                 )
                 toolIndex += 1
             case let .info(info):
+                lastPromptTokens = info.promptTokenCount
+                lastCompletionTokens = info.generationTokenCount
+                if info.tokensPerSecond.isFinite, info.tokensPerSecond > 0 {
+                    lastTokensPerSecond = info.tokensPerSecond
+                }
                 continuation.yield(
                     .usage(
                         OpenAIUsage(
