@@ -377,12 +377,24 @@ public final class Settings {
 
     nonisolated public static let powerPreferenceKey = "power.preference"
 
-    /// User-selected power preference (`auto`, `standard`, `lowPower`, `extreme`). Defaults to `.auto` (Follow iOS).
+    /// Default power preference for the current platform.
+    /// Apple TV is wall-powered and passively cooled (fanless), so `.standard` keeps animated emotes and 7TV
+    /// sync active (at 12 fps) during `.serious` thermal while still throttling on memory pressure or `.critical` thermal.
+    nonisolated public static var defaultPowerPreference: PowerPreference {
+        #if os(tvOS)
+        return .standard
+        #else
+        return .auto
+        #endif
+    }
+
+    /// User-selected power preference (`auto`, `standard`, `lowPower`, `extreme`). Defaults to `.auto` on iOS/macOS
+    /// and `.standard` on tvOS.
     public var powerPreference: PowerPreference {
         get {
             access(keyPath: \.powerPreference)
             return defaults.string(forKey: Settings.powerPreferenceKey)
-                .flatMap(PowerPreference.init(rawValue:)) ?? .auto
+                .flatMap(PowerPreference.init(rawValue:)) ?? Self.defaultPowerPreference
         }
         set {
             withMutation(keyPath: \.powerPreference) {

@@ -368,6 +368,92 @@ struct TwitchStoreSessionRecheckTests {
         await store.load(force: true)
         #expect(await script.calls == 3)
     }
+
+    @Test func chatOnlyModePersistsAcrossChannelTransitionsAndResetsOnClose() {
+        let h = Harness(.shortClip)
+        let store = h.app.twitch
+        defer { store.close() }
+
+        #expect(!store.isChatOnly)
+        store.setChatPaused(true)
+        store.setChatVisible(false)
+
+        // Entering Chat Only unpauses chat and ensures chat is visible.
+        store.setChatOnly(true)
+        #expect(store.isChatOnly)
+        #expect(!store.isChatPaused)
+
+        // Single -> multi -> single transitions keep Chat Only active.
+        store.open("capy")
+        #expect(store.isChatOnly)
+        #expect(store.activeChannels == ["capy"])
+
+        store.openMulti(channels: ["capy", "yawn"])
+        #expect(store.isChatOnly)
+        #expect(store.activeChannels == ["capy", "yawn"])
+
+        store.open("yawn")
+        #expect(store.isChatOnly)
+        #expect(store.activeChannels == ["yawn"])
+
+        // Closing the watch session resets Chat Only back to false.
+        store.close()
+        #expect(!store.isChatOnly)
+        #expect(store.activeChannels.isEmpty)
+    }
+
+    @Test func openDoesNotDeadlockSuspendedWhenChatBecomesVisibleDuringAsyncSessionRefresh() async throws {
+        let far = Date().addingTimeInterval(3600)
+        let canChat = TwitchSession(connected: true, login: "capy", accessToken: "t", expiresAt: far, canChat: true)
+        let gate = AsyncGate()
+
+        let h = Harness(.shortClip)
+        h.ctx.client = ScriptedClient(base: h.ctx.client, twitchSessionHook: {
+            await gate.wait()
+            return canChat
+        })
+        let store = h.app.twitch
+        defer { store.close() }
+
+        // Simulate Apple TV / iOS opening a stream before its view's `.onAppear` marks chat visible.
+        store.setChatVisible(false)
+        store.open("capy")
+
+        // While `open()` is still awaiting `GET /stage/twitch/session`, the watch view appears and makes chat visible.
+        try? await Task.sleep(for: .milliseconds(25))
+        store.setChatVisible(true)
+        await gate.release()
+
+        // The newly created chat engine must start connecting rather than staying permanently suspended in `.idle`.
+        var started = false
+        for _ in 0..<40 {
+            if store.chatStatus != .idle {
+                started = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(started)
+    }
+}
+
+private actor AsyncGate {
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for cont in pending { cont.resume() }
+    }
 }
 
 // The emote picker's sections (APP-API-CONTRACT 70.6).
@@ -611,6 +697,48 @@ struct TwitchChatEngineBadgesAndCosmeticsTests {
         let resetEnv = try SevenTvChatWire.decoder().decode(SevenTvChatWire.Envelope.self, from: Data(resetJSON.utf8))
         await engine.dispatchEventForTesting(type: "entitlement.reset", body: try #require(resetEnv.d?.body))
         #expect(await engine.currentSnapshot().paints["bob"] == nil)
+    }
+
+    @Test func historyFetchRetriesAfterTransientFailureInsteadOfStayingBlank() async throws {
+        defer { ChatStubURLProtocol.setHandler(nil) }
+        final class AttemptCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let counter = AttemptCounter()
+        ChatStubURLProtocol.setHandler { req, _ in
+            guard req.url?.host() == "recent-messages.robotty.de" else { return (404, Data()) }
+            if counter.next() == 1 {
+                return (503, Data())
+            }
+            let payload = #"{"messages":["@display-name=Alice;id=h1;tmi-sent-ts=1700000000000 :alice!alice@alice.tmi.twitch.tv PRIVMSG #capy :recovered history"]}"#
+            return (200, Data(payload.utf8))
+        }
+
+        let engine = TwitchChatEngine(
+            channel: "capy",
+            credentials: nil,
+            session: ChatStubURLProtocol.makeSession(),
+            historyRetryDelay: .seconds(60)
+        )
+        defer { Task { await engine.stop() } }
+
+        // First fetch fails with 503; must NOT permanently poison `historyAsked`.
+        await engine.loadHistoryForTesting()
+        #expect(await engine.currentSnapshot().lines.isEmpty)
+
+        // Subsequent retry (e.g. on JOIN or retry timer) succeeds and populates chat history.
+        await engine.loadHistoryForTesting()
+        let lines = await engine.currentSnapshot().lines
+        #expect(lines.count == 1)
+        #expect(lines.first?.id == "h1")
+        #expect(lines.first?.plainText == "recovered history")
     }
 }
 

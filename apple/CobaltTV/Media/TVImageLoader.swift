@@ -39,19 +39,19 @@ public actor TVImageLoader {
 
     private init() {
         let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 250 * 1024 * 1024)
+        config.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 150 * 1024 * 1024)
         config.requestCachePolicy = .returnCacheDataElseLoad
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
 
         let cache = NSCache<NSString, TVLoadedImage>()
-        cache.countLimit = 220
-        cache.totalCostLimit = 140 * 1024 * 1024
+        cache.countLimit = 120
+        cache.totalCostLimit = 48 * 1024 * 1024
         self.memoryCache = cache
 
         let animCache = NSCache<NSString, NSData>()
-        animCache.countLimit = 48
-        animCache.totalCostLimit = 64 * 1024 * 1024
+        animCache.countLimit = 24
+        animCache.totalCostLimit = 24 * 1024 * 1024
         self.animatedDataCache = animCache
 
         Task { @MainActor [weak self] in
@@ -80,6 +80,7 @@ public actor TVImageLoader {
     nonisolated func purgeMemory() {
         memoryCache.removeAllObjects()
         animatedDataCache.removeAllObjects()
+        session.configuration.urlCache?.removeAllCachedResponses()
     }
 
     func image(for url: URL, maxPixel: Int) async -> CGImage? {

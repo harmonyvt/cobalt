@@ -11,6 +11,15 @@ extension Copy {
 
         static let searchPrompt = "twitch, kick, or youtube live link"
         static let open = "watch"
+        static let chatOnly = "chat only"
+        static let chatOnlyShort = "chat"
+        static let watchVideo = "watch stream"
+        static let chatOnlySubtitle = "chat only · video off"
+        static let chatOnlyHere = "chat only here"
+        static let addChannel = "add channel"
+        static func chatOnlyChannels(_ count: Int) -> String {
+            count <= 1 ? chatOnly : "\(chatOnly) · \(count) channels"
+        }
         static let yourChannel = "your channel"
         static let liveNow = "live now"
         static let following = "following"

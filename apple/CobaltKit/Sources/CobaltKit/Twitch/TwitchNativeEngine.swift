@@ -233,35 +233,29 @@ public enum TwitchSampleBufferFactory {
     private static func makeBlockBuffer(from data: Data) -> CMBlockBuffer? {
         let length = data.count
         guard length > 0 else { return nil }
-        let nsData = data as NSData
-        let retained = Unmanaged.passRetained(nsData)
-        var blockSource = CMBlockBufferCustomBlockSource(
-            version: kCMBlockBufferCustomBlockSourceVersion,
-            AllocateBlock: nil,
-            FreeBlock: { refCon, _, _ in
-                if let refCon {
-                    Unmanaged<NSData>.fromOpaque(refCon).release()
-                }
-            },
-            refCon: retained.toOpaque()
-        )
         var blockBuffer: CMBlockBuffer?
         let createStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
-            memoryBlock: UnsafeMutableRawPointer(mutating: nsData.bytes),
+            memoryBlock: nil,
             blockLength: length,
-            blockAllocator: nil,
-            customBlockSource: &blockSource,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
             offsetToData: 0,
             dataLength: length,
-            flags: 0,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBuffer
         )
-        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else {
-            retained.release()
-            return nil
+        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else { return nil }
+        let copyStatus = data.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: length
+            )
         }
-        return blockBuffer
+        return copyStatus == kCMBlockBufferNoErr ? blockBuffer : nil
     }
 }
 
@@ -286,6 +280,9 @@ private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unc
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 20
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         config.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
@@ -365,6 +362,14 @@ private final class ChunkedStreamSession: NSObject, URLSessionDataDelegate, @unc
             return
         }
         completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        willCacheResponse proposedResponse: CachedURLResponse,
+        completionHandler: @escaping (CachedURLResponse?) -> Void
+    ) {
+        completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -496,6 +501,49 @@ private struct UnsafeSendable<T>: @unchecked Sendable {
 /// Serializes all `AVSampleBufferVideoRenderer`, `AVSampleBufferAudioRenderer`, and `AVSampleBufferRenderSynchronizer`
 /// calls on one private queue (`mediaQueue`).
 private final class SampleBufferPipeline: @unchecked Sendable {
+    private final class WeakPipelineBox: @unchecked Sendable {
+        weak var pipeline: SampleBufferPipeline?
+        init(_ pipeline: SampleBufferPipeline) { self.pipeline = pipeline }
+    }
+
+    private static let ownershipLock = NSLock()
+    private nonisolated(unsafe) static var rendererOwners: [ObjectIdentifier: WeakPipelineBox] = [:]
+
+    private static func swapOwner(
+        for renderer: AVSampleBufferVideoRenderer,
+        to pipeline: SampleBufferPipeline
+    ) -> SampleBufferPipeline? {
+        let key = ObjectIdentifier(renderer)
+        ownershipLock.lock()
+        let previous = rendererOwners[key]?.pipeline
+        rendererOwners[key] = WeakPipelineBox(pipeline)
+        ownershipLock.unlock()
+        return previous
+    }
+
+    private static func isCurrentOwner(
+        _ pipeline: SampleBufferPipeline,
+        for renderer: AVSampleBufferVideoRenderer
+    ) -> Bool {
+        let key = ObjectIdentifier(renderer)
+        ownershipLock.lock()
+        let matches = rendererOwners[key]?.pipeline === pipeline
+        ownershipLock.unlock()
+        return matches
+    }
+
+    private static func clearOwner(
+        for renderer: AVSampleBufferVideoRenderer,
+        ifMatching pipeline: SampleBufferPipeline
+    ) {
+        let key = ObjectIdentifier(renderer)
+        ownershipLock.lock()
+        if let box = rendererOwners[key], box.pipeline == nil || box.pipeline === pipeline {
+            rendererOwners.removeValue(forKey: key)
+        }
+        ownershipLock.unlock()
+    }
+
     private let queue = DispatchQueue(label: "com.capybaraharmony.cobalt.twitch.media", qos: .userInitiated)
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let audioRenderer = AVSampleBufferAudioRenderer()
@@ -558,6 +606,14 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         if let videoFlushObserver {
             NotificationCenter.default.removeObserver(videoFlushObserver)
         }
+        if let vr = videoRenderer {
+            vr.stopRequestingMediaData()
+            synchronizer.removeRenderer(vr, at: .invalid)
+            Self.clearOwner(for: vr, ifMatching: self)
+            videoRenderer = nil
+        }
+        audioRenderer.stopRequestingMediaData()
+        synchronizer.removeRenderer(audioRenderer, at: .invalid)
     }
 
     private func registerNotifications() {
@@ -582,45 +638,109 @@ private final class SampleBufferPipeline: @unchecked Sendable {
         }
     }
 
-    func attach(videoRenderer: AVSampleBufferVideoRenderer) {
-        let box = UnsafeSendable(value: videoRenderer)
-        queue.async { [weak self] in
-            guard let self else { return }
-            let vr = box.value
-            if !self.audioRequestRegistered {
-                self.audioRequestRegistered = true
-                self.audioRenderer.requestMediaDataWhenReady(on: self.queue) { [weak self] in
-                    self?.drainAudio()
-                }
-            }
-            if self.videoRenderer === vr {
-                self.recoverVideoRendererIfNeeded(vr)
-                self.drainVideo()
-                return
-            }
-            if let existing = self.videoRenderer {
-                existing.stopRequestingMediaData()
-                self.synchronizer.removeRenderer(existing, at: .invalid)
-            }
-            if let oldObserver = self.videoFlushObserver {
-                NotificationCenter.default.removeObserver(oldObserver)
-                self.videoFlushObserver = nil
-            }
-            self.videoRenderer = vr
-            self.videoFlushObserver = NotificationCenter.default.addObserver(
-                forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
-                object: vr,
-                queue: nil
-            ) { [weak self] _ in
-                self?.recoverVideoRenderer()
-            }
-            self.synchronizer.addRenderer(vr)
-            self.recoverVideoRendererIfNeeded(vr)
-            vr.requestMediaDataWhenReady(on: self.queue) { [weak self] in
-                self?.drainVideo()
-            }
-            self.drainVideo()
+    func attach(videoRenderer box: TwitchVideoRendererBox) async {
+        // Ensure any previous synchronizer owning this AVSampleBufferVideoRenderer removes it before we add it,
+        // preventing NSInvalidArgumentException ("The DisplayLayer cannot be added to a Synchronizer when it has
+        // already been added to a Synchronizer") across rapid slot swaps or engine replacements.
+        if let previousOwner = Self.swapOwner(for: box.renderer, to: self), previousOwner !== self {
+            await previousOwner.detachIfMatching(box)
         }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [weak self] in
+                defer { cont.resume() }
+                guard let self else { return }
+                let vr = box.renderer
+                // If another pipeline claimed this renderer while we were awaiting detachment, abort cleanly.
+                guard Self.isCurrentOwner(self, for: vr) else { return }
+                if !self.audioRequestRegistered {
+                    self.audioRequestRegistered = true
+                    self.audioRenderer.requestMediaDataWhenReady(on: self.queue) { [weak self] in
+                        self?.drainAudio()
+                    }
+                }
+                if self.videoRenderer === vr {
+                    self.recoverVideoRendererIfNeeded(vr)
+                    self.drainVideo()
+                    return
+                }
+                self.detachCurrentVideoRendererOnQueue(clearImage: false)
+                self.videoRenderer = vr
+                self.videoFlushObserver = NotificationCenter.default.addObserver(
+                    forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
+                    object: vr,
+                    queue: nil
+                ) { [weak self] _ in
+                    self?.recoverVideoRenderer()
+                }
+                self.synchronizer.addRenderer(vr)
+                self.recoverVideoRendererIfNeeded(vr)
+                vr.requestMediaDataWhenReady(on: self.queue) { [weak self] in
+                    self?.drainVideo()
+                }
+                self.drainVideo()
+            }
+        }
+    }
+
+    func detachVideoRenderer(clearImage: Bool, generation: UInt64) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [weak self] in
+                defer { cont.resume() }
+                guard let self else { return }
+                self.activeGeneration = generation
+                self.synchronizer.rate = 0
+                self.audioRenderer.flush()
+                self.detachCurrentVideoRendererOnQueue(clearImage: clearImage)
+                self.resetBufferedStateOnQueue(keepingCapacity: false)
+            }
+        }
+    }
+
+    private func detachIfMatching(_ box: TwitchVideoRendererBox) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [weak self] in
+                defer { cont.resume() }
+                guard let self, self.videoRenderer === box.renderer else { return }
+                self.detachCurrentVideoRendererOnQueue(clearImage: false)
+            }
+        }
+    }
+
+    private func detachCurrentVideoRendererOnQueue(clearImage: Bool) {
+        if let oldObserver = self.videoFlushObserver {
+            NotificationCenter.default.removeObserver(oldObserver)
+            self.videoFlushObserver = nil
+        }
+        guard let existing = self.videoRenderer else { return }
+        existing.stopRequestingMediaData()
+        existing.flush(removingDisplayedImage: clearImage)
+        self.synchronizer.removeRenderer(existing, at: .invalid)
+        Self.clearOwner(for: existing, ifMatching: self)
+        self.videoRenderer = nil
+    }
+
+    private func resetBufferedStateOnQueue(keepingCapacity: Bool) {
+        self.pendingVideo.removeAll(keepingCapacity: keepingCapacity)
+        self.pendingVideoHead = 0
+        self.pendingAudio.removeAll(keepingCapacity: keepingCapacity)
+        self.pendingAudioHead = 0
+        self.awaitingKeyframe = true
+        self.clockStarted = false
+        self.isPaused = false
+        self.isInterrupted = false
+        self.isBuffering = false
+        self.bufferingSince = nil
+        self.firstSamplePTS = nil
+        self.highestVideoPTS = nil
+        self.highestAudioPTS = nil
+        self.pdtAnchorPTS = nil
+        self.pdtAnchorDate = nil
+        self.pendingSegmentPDT = nil
+        self.videoFormatDesc = nil
+        self.lastSPS = nil
+        self.lastPPS = nil
+        self.audioFormatDesc = nil
+        self.lastASC = nil
     }
 
     /// Re-checks the attached `AVSampleBufferVideoRenderer` immediately after a view reparenting or layout swap
@@ -763,27 +883,7 @@ private final class SampleBufferPipeline: @unchecked Sendable {
             } else {
                 self.videoRenderer?.flush()
             }
-            self.pendingVideo.removeAll(keepingCapacity: true)
-            self.pendingVideoHead = 0
-            self.pendingAudio.removeAll(keepingCapacity: true)
-            self.pendingAudioHead = 0
-            self.awaitingKeyframe = true
-            self.clockStarted = false
-            self.isPaused = false
-            self.isInterrupted = false
-            self.isBuffering = false
-            self.bufferingSince = nil
-            self.firstSamplePTS = nil
-            self.highestVideoPTS = nil
-            self.highestAudioPTS = nil
-            self.pdtAnchorPTS = nil
-            self.pdtAnchorDate = nil
-            self.pendingSegmentPDT = nil
-            self.videoFormatDesc = nil
-            self.lastSPS = nil
-            self.lastPPS = nil
-            self.audioFormatDesc = nil
-            self.lastASC = nil
+            self.resetBufferedStateOnQueue(keepingCapacity: !clearImage)
         }
     }
 
@@ -1276,8 +1376,13 @@ public actor TwitchNativeEngine {
         self.onSamples = tap
     }
 
-    public func attach(videoRenderer box: TwitchVideoRendererBox) {
-        pipeline.attach(videoRenderer: box.renderer)
+    public func attach(videoRenderer box: TwitchVideoRendererBox) async {
+        await pipeline.attach(videoRenderer: box)
+    }
+
+    /// Detaches any attached `AVSampleBufferVideoRenderer` from this engine's synchronizer cleanly.
+    public func detachVideoRenderer(clearImage: Bool = false) async {
+        await pipeline.detachVideoRenderer(clearImage: clearImage, generation: generation)
     }
 
     /// Triggers immediate video-renderer recovery and queue drain (e.g., after view reparenting on layout swap / span).
@@ -1324,8 +1429,9 @@ public actor TwitchNativeEngine {
         }
     }
 
-    public func stop() {
-        stopInternal(clearImage: true, releaseAudioClaim: true)
+    public func stop() async {
+        stopInternal(clearImage: true, releaseAudioClaim: true, flushPipeline: false)
+        await pipeline.detachVideoRenderer(clearImage: true, generation: generation)
     }
 
     public func setPaused(_ paused: Bool) {
@@ -1674,7 +1780,7 @@ public actor TwitchNativeEngine {
         emit(.failed(reason))
     }
 
-    private func stopInternal(clearImage: Bool, releaseAudioClaim: Bool) {
+    private func stopInternal(clearImage: Bool, releaseAudioClaim: Bool, flushPipeline: Bool = true) {
         generation &+= 1
         let gen = generation
         volumeRampTask?.cancel()
@@ -1689,7 +1795,9 @@ public actor TwitchNativeEngine {
         ChunkedStreamSession.shared.cancelTasks(for: streamerOwnerID)
         resetDemuxers(clearInitCache: true)
         resetDiagnostics()
-        pipeline.flush(clearImage: clearImage, generation: gen)
+        if flushPipeline {
+            pipeline.flush(clearImage: clearImage, generation: gen)
+        }
         loadingSince = nil
         lastEmittedStats = nil
         stallRecoveries = 0

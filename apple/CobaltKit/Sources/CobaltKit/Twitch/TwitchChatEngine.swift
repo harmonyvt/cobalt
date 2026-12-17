@@ -57,7 +57,12 @@ public actor TwitchChatEngine {
 
     private var irc: URLSessionWebSocketTask?
     private var ircLoop: Task<Void, Never>?
+    private var ircKeepaliveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var lastIRCActivityAt: ContinuousClock.Instant = .now
+    private let ircKeepaliveInterval: Duration
+    private let ircPongTimeout: Duration
+    private let historyRetryDelay: Duration
     private var attempts = 0
     /// The account's IRC login failed: read-only from here (a token without chat scopes, or an expired one).
     private var authRefused = false
@@ -115,9 +120,11 @@ public actor TwitchChatEngine {
     private var myBadges: [TwitchBadgeRef] = []
     private var myDisplayName: String?
     private var localCounter = 0
-    /// The recent lines were asked for once (and again as a gap backfill after resuming from suspension).
-    private var historyAsked = false
+    /// Tracks recent-messages history loading so transient HTTP failures retry instead of leaving chat blank.
+    private var historyInFlight = false
     private var hasLoadedHistoryOnce = false
+    private var historyRetryCount = 0
+    private var historyRetryTask: Task<Void, Never>?
     private var lastPreSuspendTimestamp: Date?
 
     public init(
@@ -127,7 +134,10 @@ public actor TwitchChatEngine {
         assetCache: TwitchChatAssetCache? = nil,
         sendLimiter: TwitchChatSendLimiter? = nil,
         offlineEmotes: OfflineEmoteSetEngine? = nil,
-        emoteCache: EmoteCache = .shared
+        emoteCache: EmoteCache = .shared,
+        ircKeepaliveInterval: Duration = .seconds(45),
+        ircPongTimeout: Duration = .seconds(15),
+        historyRetryDelay: Duration = .seconds(3)
     ) {
         let lower = channel.lowercased()
         self.channel = lower
@@ -138,6 +148,9 @@ public actor TwitchChatEngine {
         self.sendLimiter = sendLimiter ?? (session === URLSession.shared ? .shared : TwitchChatSendLimiter())
         self.offlineEmotes = offlineEmotes ?? ((session === URLSession.shared && !RunningTests.now) ? .shared : nil)
         self.emoteCache = emoteCache
+        self.ircKeepaliveInterval = ircKeepaliveInterval
+        self.ircPongTimeout = ircPongTimeout
+        self.historyRetryDelay = historyRetryDelay
         let initialPolicy = RunningTests.now ? PowerPolicy.forTier(.standard) : AppLifecycle.currentPowerPolicy()
         self.powerPolicy = initialPolicy
         self.lowPowerMode = initialPolicy.isConserving
@@ -165,7 +178,9 @@ public actor TwitchChatEngine {
         stopped = true
         suspended = false
         ircLoop?.cancel()
+        ircKeepaliveTask?.cancel()
         reconnectTask?.cancel()
+        historyRetryTask?.cancel()
         eventsLoop?.cancel()
         cosmeticTask?.cancel()
         publishTask?.cancel()
@@ -173,7 +188,9 @@ public actor TwitchChatEngine {
         events?.cancel(with: .goingAway, reason: nil)
         irc = nil
         ircLoop = nil
+        ircKeepaliveTask = nil
         reconnectTask = nil
+        historyRetryTask = nil
         events = nil
         eventsLoop = nil
         eventsReady = false
@@ -193,8 +210,12 @@ public actor TwitchChatEngine {
             lastPreSuspendTimestamp = snapshot.lines.last?.timestamp
             ircLoop?.cancel()
             ircLoop = nil
+            ircKeepaliveTask?.cancel()
+            ircKeepaliveTask = nil
             reconnectTask?.cancel()
             reconnectTask = nil
+            historyRetryTask?.cancel()
+            historyRetryTask = nil
             irc?.cancel(with: .goingAway, reason: nil)
             irc = nil
             disconnectEvents()
@@ -215,6 +236,7 @@ public actor TwitchChatEngine {
         // Resuming
         guard started else { return }
         attempts = 0
+        historyRetryCount = 0
         set(status: .connecting)
         connectIRC()
         if roomID != nil, powerPolicy.allowSevenTvEventSocket {
@@ -226,7 +248,6 @@ public actor TwitchChatEngine {
         if !hasLoadedHistoryOnce || globalEmotes.isEmpty {
             Task { await self.loadGlobals() }
         }
-        historyAsked = false
         let backfill = hasLoadedHistoryOnce || !snapshot.lines.isEmpty
         Task { await self.loadHistory(isResumeBackfill: backfill) }
         if let credentials {
@@ -304,6 +325,11 @@ public actor TwitchChatEngine {
     }
 
     private func ircSession(_ task: URLSessionWebSocketTask, login: TwitchCredentials?) async {
+        lastIRCActivityAt = .now
+        ircKeepaliveTask?.cancel()
+        ircKeepaliveTask = Task { [weak self] in
+            await self?.runIRCKeepalive(for: task)
+        }
         do {
             try await task.send(.string(TwitchIRC.capabilities()))
             if let login {
@@ -315,6 +341,7 @@ public actor TwitchChatEngine {
             try await task.send(.string(TwitchIRC.join(channel)))
             while !Task.isCancelled {
                 let message = try await task.receive()
+                lastIRCActivityAt = .now
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -329,9 +356,39 @@ public actor TwitchChatEngine {
         } catch {
             // closed, or the network went away
         }
+        if irc === task {
+            ircKeepaliveTask?.cancel()
+            ircKeepaliveTask = nil
+        }
         guard !stopped, !suspended, irc === task else { return }
         irc = nil
         scheduleReconnect()
+    }
+
+    /// Detects silently half-open IRC WebSockets (e.g. Wi-Fi/NAT drop with no TCP FIN) by sending an IRC PING
+    /// after `ircKeepaliveInterval` of silence and forcing a reconnect if no reply arrives within `ircPongTimeout`.
+    private func runIRCKeepalive(for task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled, !stopped, !suspended, irc === task {
+            try? await Task.sleep(for: ircKeepaliveInterval)
+            guard !Task.isCancelled, !stopped, !suspended, irc === task else { return }
+            let silence = lastIRCActivityAt.duration(to: .now)
+            guard silence >= ircKeepaliveInterval else { continue }
+            let pingSentAt = ContinuousClock.now
+            do {
+                try await task.send(.string("PING :tmi.twitch.tv"))
+            } catch {
+                if irc === task {
+                    task.cancel(with: .goingAway, reason: nil)
+                }
+                return
+            }
+            try? await Task.sleep(for: ircPongTimeout)
+            guard !Task.isCancelled, !stopped, !suspended, irc === task else { return }
+            if lastIRCActivityAt < pingSentAt {
+                task.cancel(with: .goingAway, reason: nil)
+                return
+            }
+        }
     }
 
     private func scheduleReconnect() {
@@ -357,6 +414,8 @@ public actor TwitchChatEngine {
         switch m.command {
         case "PING":
             try? await task.send(.string("PONG :\(m.trailing ?? "tmi.twitch.tv")"))
+        case "PONG":
+            break
         case "RECONNECT":
             task.cancel(with: .goingAway, reason: nil)
         case "ROOMSTATE":
@@ -366,6 +425,9 @@ public actor TwitchChatEngine {
             // only our own JOIN arrives (no membership capability): we are in
             attempts = 0
             set(status: .joined(canSend: login?.canChat == true && !authRefused))
+            if !hasLoadedHistoryOnce && !historyInFlight {
+                Task { await self.loadHistory(isResumeBackfill: false) }
+            }
         case "USERSTATE", "GLOBALUSERSTATE":
             if let c = TwitchIRC.color(m.tags["color"]) { myColor = c }
             if m.command == "USERSTATE" { myBadges = TwitchIRC.badges(m.tags["badges"]) }
@@ -615,8 +677,10 @@ public actor TwitchChatEngine {
     /// The channel's recent lines, put in front of whatever arrived live meanwhile, so the chat opens full.
     /// On resume from suspension, backfills only messages newer than pre-suspend lines without duplicating or reordering.
     private func loadHistory(isResumeBackfill: Bool = false) async {
-        guard !historyAsked, !stopped, !suspended else { return }
-        historyAsked = true
+        guard !historyInFlight, !stopped, !suspended else { return }
+        if !isResumeBackfill && hasLoadedHistoryOnce { return }
+        historyInFlight = true
+        defer { historyInFlight = false }
         let limit = min(Self.historyLimit, max(20, powerPolicy.chatLineLimit))
         var comps = URLComponents(string: Self.historyBase + channel)
         comps?.queryItems = [
@@ -625,8 +689,22 @@ public actor TwitchChatEngine {
         ]
         guard let url = comps?.url, let data = await get(url),
               let wire = try? plainDecoder.decode(HistoryWire.self, from: data), !stopped, !suspended
-        else { return }
+        else {
+            if !isResumeBackfill && !hasLoadedHistoryOnce && !stopped && !suspended && historyRetryCount < 2 {
+                historyRetryCount += 1
+                let delay = historyRetryDelay
+                historyRetryTask?.cancel()
+                historyRetryTask = Task { [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled else { return }
+                    await self?.loadHistory(isResumeBackfill: false)
+                }
+            }
+            return
+        }
         hasLoadedHistoryOnce = true
+        historyRetryTask?.cancel()
+        historyRetryTask = nil
         let login = authRefused ? nil : credentials
         let live = snapshot.lines
         if isResumeBackfill, !live.isEmpty {
@@ -1333,6 +1411,10 @@ public actor TwitchChatEngine {
 
     func loadGlobalsForTesting() async {
         await loadGlobals()
+    }
+
+    func loadHistoryForTesting(isResumeBackfill: Bool = false) async {
+        await loadHistory(isResumeBackfill: isResumeBackfill)
     }
 
     func loadCachedOfflineEmotesForTesting() async {

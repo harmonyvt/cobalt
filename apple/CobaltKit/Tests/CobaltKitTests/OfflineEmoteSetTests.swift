@@ -637,3 +637,131 @@ struct OfflineEmoteSetEngineTests {
         #expect(summary.failed == 1)
     }
 }
+
+// MARK: - Cross-Device Favourites Sync (LWW + Tombstones)
+
+@Suite struct CrossDeviceFavoritesSyncTests {
+    @Test func mergeAddsRemovesAndRespectsNewerLocalWrites() async throws {
+        let root = makeTempDir("fav-sync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = Mutex<Date>(Date(timeIntervalSince1970: 1_750_000_000))
+        let cache = EmoteCache(
+            directory: root.appendingPathComponent("lru", isDirectory: true),
+            pinnedDirectory: root.appendingPathComponent("pinned", isDirectory: true)
+        )
+        let engine = OfflineEmoteSetEngine(
+            directory: root.appendingPathComponent("sets", isDirectory: true),
+            emoteCache: cache,
+            now: { clock.withLock { $0 } }
+        )
+
+        // Device already has "caedrel" locally at t = 1_750_000_000s.
+        _ = await engine.addFavorite(channel: "caedrel", displayName: "Caedrel", platformUserID: "92038375", syncImmediately: false)
+        let exported = await engine.exportSyncRecords()
+        #expect(exported.count == 1)
+        #expect(exported[0].channel == "caedrel")
+        #expect(exported[0].removed == false)
+        #expect(exported[0].updatedAtMs == 1_750_000_000_000)
+
+        // Remote has "xqc" (added earlier) and does NOT know about "caedrel" yet -> localHadNewer is true.
+        let r1 = await engine.mergeRemoteFavorites(
+            [
+                SyncedTwitchFavorite(
+                    channel: "xqc",
+                    displayName: "xQc",
+                    platform: .twitch,
+                    platformUserID: "71092938",
+                    addedAtMs: 1_749_999_990_000,
+                    updatedAtMs: 1_750_000_005_000,
+                    removed: false
+                ),
+            ],
+            syncNew: false
+        )
+        #expect(r1.localHadNewer == true)
+        #expect(r1.addedChannels == ["xqc"])
+        #expect(r1.snapshot.favorites.map(\.channel) == ["xqc", "caedrel"])
+
+        // Remote tombstone for "caedrel" newer than local add removes "caedrel" locally.
+        let r2 = await engine.mergeRemoteFavorites(
+            [
+                SyncedTwitchFavorite(
+                    channel: "xqc",
+                    displayName: "xQc",
+                    platform: .twitch,
+                    platformUserID: "71092938",
+                    addedAtMs: 1_749_999_990_000,
+                    updatedAtMs: 1_750_000_005_000,
+                    removed: false
+                ),
+                SyncedTwitchFavorite(
+                    channel: "caedrel",
+                    displayName: "Caedrel",
+                    platform: .twitch,
+                    addedAtMs: 0,
+                    updatedAtMs: 1_750_000_010_000,
+                    removed: true
+                ),
+            ],
+            syncNew: false
+        )
+        #expect(r2.localHadNewer == false)
+        #expect(r2.removedChannels == ["caedrel"])
+        #expect(r2.snapshot.favorites.map(\.channel) == ["xqc"])
+
+        // User explicitly re-favourites "caedrel" at t + 20s -> survives an older remote tombstone and flags push.
+        clock.withLock { $0 = Date(timeIntervalSince1970: 1_750_000_020) }
+        _ = await engine.addFavorite(channel: "caedrel", displayName: "Caedrel", syncImmediately: false)
+        let r3 = await engine.mergeRemoteFavorites(
+            [
+                SyncedTwitchFavorite(
+                    channel: "xqc",
+                    displayName: "xQc",
+                    platform: .twitch,
+                    platformUserID: "71092938",
+                    addedAtMs: 1_749_999_990_000,
+                    updatedAtMs: 1_750_000_005_000,
+                    removed: false
+                ),
+                SyncedTwitchFavorite(
+                    channel: "caedrel",
+                    displayName: "Caedrel",
+                    platform: .twitch,
+                    addedAtMs: 0,
+                    updatedAtMs: 1_750_000_010_000,
+                    removed: true
+                ),
+            ],
+            syncNew: false
+        )
+        #expect(r3.localHadNewer == true)
+        #expect(r3.snapshot.isFavorite("caedrel"))
+
+        // Removing locally emits a tombstone in exportSyncRecords().
+        clock.withLock { $0 = Date(timeIntervalSince1970: 1_750_000_030) }
+        _ = await engine.removeFavorite("xqc")
+        let afterRemove = await engine.exportSyncRecords()
+        let xqcTomb = try #require(afterRemove.first { $0.channel == "xqc" })
+        #expect(xqcTomb.removed == true)
+        #expect(xqcTomb.updatedAtMs == 1_750_000_030_000)
+    }
+
+    @Test func legacyFavoritesManifestDecodesWithoutUpdatedAtOrTombstones() throws {
+        let legacyJSON = """
+        {
+            "channel": "caedrel",
+            "displayName": "Caedrel",
+            "platform": "twitch",
+            "addedAt": 750000000,
+            "emoteCount": 42,
+            "cachedEmoteCount": 42,
+            "animatedEmoteCount": 12,
+            "diskBytes": 123456
+        }
+        """
+        let fav = try JSONDecoder().decode(FavoriteStream.self, from: Data(legacyJSON.utf8))
+        #expect(fav.channel == "caedrel")
+        #expect(fav.updatedAt == fav.addedAt)
+        #expect(fav.emoteCount == 42)
+    }
+}

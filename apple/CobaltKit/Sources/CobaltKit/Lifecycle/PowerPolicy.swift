@@ -292,11 +292,16 @@ public struct PowerPolicy: Sendable, Equatable {
     }
 
     /// Resolves the active `PowerPolicy` from user preference and live OS thermal/power/memory signals.
+    ///
+    /// When `chatOnlyActive` is `true` (zero video decoding on iPhone/Mac), `.serious` thermal under `.auto`
+    /// steps down to `.balanced` (12 fps animated emotes + 7TV sync still active) instead of `.lowPower`,
+    /// while explicit Low Power Mode, memory pressure, and `.critical` thermal still throttle normally.
     public static func resolve(
         preference: PowerPreference,
         thermal: ProcessInfo.ThermalState,
         isLowPowerMode: Bool,
-        memoryPressure: Bool
+        memoryPressure: Bool,
+        chatOnlyActive: Bool = false
     ) -> PowerPolicy {
         let tier: PowerTier
         let reason: PowerReason
@@ -310,12 +315,15 @@ public struct PowerPolicy: Sendable, Equatable {
             } else if thermal == .critical {
                 tier = .extreme
                 reason = .thermalCritical
-            } else if thermal == .serious {
+            } else if thermal == .serious && !chatOnlyActive {
                 tier = .lowPower
                 reason = .thermalSerious
             } else if memoryPressure {
                 tier = .lowPower
                 reason = .memoryPressure
+            } else if thermal == .serious {
+                tier = .balanced
+                reason = .thermalSerious
             } else if thermal == .fair {
                 tier = .balanced
                 reason = .thermalFair

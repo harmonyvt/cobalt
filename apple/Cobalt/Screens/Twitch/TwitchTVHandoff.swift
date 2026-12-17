@@ -25,6 +25,7 @@ struct TwitchTVHandoffContext {
     let client: any CobaltClient
     let appModel: AppModel?
     let onPauseLocal: (() -> Void)?
+    let onChatOnlyLocal: (() -> Void)?
 
     init(
         channels: [String],
@@ -38,7 +39,8 @@ struct TwitchTVHandoffContext {
         canUseCloudFallback: Bool,
         client: any CobaltClient,
         appModel: AppModel? = nil,
-        onPauseLocal: (() -> Void)?
+        onPauseLocal: (() -> Void)?,
+        onChatOnlyLocal: (() -> Void)? = nil
     ) {
         self.channels = channels
         self.focusedChannel = focusedChannel
@@ -52,6 +54,7 @@ struct TwitchTVHandoffContext {
         self.client = client
         self.appModel = appModel
         self.onPauseLocal = onPauseLocal
+        self.onChatOnlyLocal = onChatOnlyLocal
     }
 
     func displayName(for channel: String) -> String {

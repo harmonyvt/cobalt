@@ -110,14 +110,22 @@ public enum TwitchWatchLayout: Equatable, Sendable {
         !accessibilityText && width >= inlineBarMinWidth
     }
 
+    /// Whether live video players/decoders (`TwitchPlayer`, `TwitchDualStage`, `TwitchDualBarThumb`) should run.
+    /// Chat Only mode keeps video completely torn down so zero decoders, HLS streams, or PiP surfaces run.
+    public static func shouldRunVideoPlayer(isChatOnly: Bool) -> Bool {
+        !isChatOnly
+    }
+
     /// Whether iPhone Duo Half-Closed Tabletop posture (horizontal crease, video above / chat below)
     /// should relocate watch controls off the top navigation bar into a dedicated bottom Liquid Glass pill
     /// below the chat composer so the angled upper display stays unobstructed.
+    /// In Chat Only mode there is no upper video half, so controls stay in the top toolbar and chat gets full height.
     public static func usesTabletopBottomControlDeck(
         ownsGlassHUD: Bool,
-        isVerticalFold: Bool
+        isVerticalFold: Bool,
+        isChatOnly: Bool = false
     ) -> Bool {
-        ownsGlassHUD && isVerticalFold
+        ownsGlassHUD && isVerticalFold && !isChatOnly
     }
 
     /// Whether the tabletop bottom Liquid Glass control pill should currently be rendered below the composer.
@@ -142,9 +150,15 @@ public enum TwitchWatchLayout: Equatable, Sendable {
     }
 
     /// Whether live chat should stay subscribed/visible in the current watch state.
-    /// Fullscreen hides chat so the stream fills the screen without background chat rendering churn.
-    public static func shouldShowChat(isBar: Bool, isPaneHidden: Bool, isFullscreen: Bool) -> Bool {
-        !isBar && !isPaneHidden && !isFullscreen
+    /// Fullscreen hides chat so the stream fills the screen without background chat rendering churn;
+    /// Chat Only always keeps chat visible whenever the pane is open.
+    public static func shouldShowChat(
+        isBar: Bool,
+        isPaneHidden: Bool,
+        isFullscreen: Bool,
+        isChatOnly: Bool = false
+    ) -> Bool {
+        !isBar && !isPaneHidden && (isChatOnly || !isFullscreen)
     }
 
     /// Whether the optional floating Liquid Glass controls overlay should be shown in fullscreen.

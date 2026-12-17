@@ -31,6 +31,7 @@ struct TwitchDualStage: View {
     let onRemoveStream: (String) -> Void
     let onKeepOnly: (String) -> Void
     let onOpenOnTwitch: (String) -> Void
+    var onChatOnly: (() -> Void)? = nil
 
     @Environment(Pane.self) private var pane
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1003,6 +1004,10 @@ struct TwitchDualStage: View {
 
     private var streamManagementMenu: some View {
         Menu {
+            if let onChatOnly {
+                Button(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly, action: onChatOnly)
+                Divider()
+            }
             if canAddMoreStreams {
                 Button(
                     Copy.Twitch.addStreamTitle(current: streamCount, max: PaneItem.maxSimultaneousStreams),

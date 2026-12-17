@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import Foundation
 import Testing
@@ -1418,6 +1419,22 @@ struct TwitchNativeEngineTests {
         }
         #expect(!anyBufferingAfterResume)
         #expect(!events.contains(where: { if case .failed = $0 { return true } else { return false } }))
+    }
+
+    @Test func videoRendererTransfersSafelyBetweenEnginesWithoutSynchronizerException() async {
+        let layer = await MainActor.run { AVSampleBufferDisplayLayer() }
+        let box = await MainActor.run { TwitchVideoRendererBox(layer.sampleBufferRenderer) }
+
+        let engine1 = TwitchNativeEngine()
+        let engine2 = TwitchNativeEngine()
+
+        // Attaching a renderer to engine1 and immediately transferring it to engine2 must detach engine1's
+        // synchronizer first instead of throwing `NSInvalidArgumentException` in `addRenderer:`.
+        await engine1.attach(videoRenderer: box)
+        await engine2.attach(videoRenderer: box)
+        await engine1.stop()
+        await engine2.detachVideoRenderer(clearImage: true)
+        await engine2.stop()
     }
 
     private func waitUntil(

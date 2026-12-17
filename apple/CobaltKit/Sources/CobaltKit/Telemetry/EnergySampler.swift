@@ -2,7 +2,7 @@ import Darwin
 import Dispatch
 import Foundation
 import Synchronization
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import os
 #endif
 
@@ -93,7 +93,7 @@ public struct MachEnergySnapshot: Sendable, Equatable {
         let energy: UInt64? = nil
         #endif
 
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let available: UInt64? = UInt64(os_proc_available_memory())
         #else
         let available: UInt64? = nil

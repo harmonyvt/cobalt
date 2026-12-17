@@ -261,6 +261,7 @@ private struct TVRootShell: View {
         .onChange(of: isWatchingFullscreen) { _, watching in
             if watching {
                 wallpaperModel.deactivate()
+                TVImageLoader.shared.purgeMemory()
                 TVAnalytics.screen("tv.watch.stage")
             } else {
                 showChatEmotes = false
@@ -276,8 +277,16 @@ private struct TVRootShell: View {
             handoffReceiver.updateAuth(client: appModel.apiClient, isSignedIn: signedIn)
             if signedIn {
                 Task {
+                    await appModel.twitch.load(force: false)
                     await appModel.sevenTv.load()
                     appModel.twitch.syncGlobalEmotes(force: false)
+                }
+            }
+        }
+        .onChange(of: lifecycleSnapshot.phase) { previous, next in
+            if next == .active, previous != .active, isSignedIn {
+                Task {
+                    await appModel.twitch.load(force: false)
                 }
             }
         }

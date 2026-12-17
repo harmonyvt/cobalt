@@ -63,7 +63,12 @@ struct TwitchScreen: View {
                 }
             }
             .sheet(isPresented: $showingTVRemote) {
-                TwitchTVRemoteSheet(appModel: model)
+                TwitchTVRemoteSheet(appModel: model) { channels in
+                    let normalized = channels.compactMap { TwitchStore.login(from: $0) }
+                    guard let item = PaneItem.streams(normalized) else { return }
+                    store.setChatOnly(true)
+                    pane.open(item)
+                }
             }
             .task {
                 if !store.sessionLoaded || !store.followingLoaded {
@@ -195,6 +200,7 @@ private struct TwitchChannelList: View {
                 model: model,
                 excluding: [StreamAddress.canonicalKey(for: target.login)]
             ) { partner in
+                store.setChatOnly(false)
                 pane.open(.dualStream(primary: target.login, secondary: partner))
             }
             #if os(iOS)
@@ -220,6 +226,13 @@ private struct TwitchChannelList: View {
                 if parsed.platform != .twitch {
                     StreamPlatformBadge(platform: parsed.platform)
                 }
+                Button(action: openQueryChatOnly) {
+                    Label(Copy.Twitch.chatOnlyShort, systemImage: Symbol.Twitch.chatOnly)
+                }
+                .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+                .help(Copy.Twitch.chatOnly)
+                .accessibilityLabel(Copy.Twitch.chatOnly)
+                .accessibilityIdentifier("twitch.search.chatOnly")
                 Button(Copy.Twitch.open, action: openQuery)
                     .buttonStyle(.cobaltPrimary(fullWidth: false, compact: true))
             }
@@ -239,9 +252,23 @@ private struct TwitchChannelList: View {
         query = ""
     }
 
-    /// A channel opens in the pane (its page opens the chat and starts the player).
+    private func openQueryChatOnly() {
+        guard TwitchStore.login(from: query) != nil else { return }
+        openChatOnly(query)
+        query = ""
+    }
+
+    /// A channel opens in the pane with live video and chat.
     private func watch(_ name: String) {
         guard let login = TwitchStore.login(from: name) else { return }
+        store.setChatOnly(false)
+        pane.open(.stream(login))
+    }
+
+    /// Opens a channel directly in Chat Only mode (zero video playback, full-height live chat).
+    private func openChatOnly(_ name: String) {
+        guard let login = TwitchStore.login(from: name) else { return }
+        store.setChatOnly(true)
         pane.open(.stream(login))
     }
 
@@ -273,6 +300,11 @@ private struct TwitchChannelList: View {
             watch(login)
         } label: {
             Label(Copy.Twitch.open, systemImage: Symbol.Twitch.tab)
+        }
+        Button {
+            openChatOnly(login)
+        } label: {
+            Label(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly)
         }
         if !isWatching {
             Button {
@@ -415,6 +447,7 @@ private struct TwitchChannelList: View {
                         syncing: offline.syncingChannels.contains(fav.channel),
                         progress: offline.progressByChannel[fav.channel],
                         onWatch: { watch(fav.channel) },
+                        onChatOnly: { openChatOnly(fav.channel) },
                         onSync: { store.syncFavoriteEmotes(channel: fav.channel, force: true) }
                     )
                     .contextMenu {
@@ -462,8 +495,10 @@ private struct TwitchChannelList: View {
                             TwitchStreamCard(
                                 stream: s,
                                 watching: watching,
+                                chatOnly: watching && store.isChatOnly,
                                 isFavorite: fav,
                                 onWatch: { watch(s.login) },
+                                onChatOnly: { openChatOnly(s.login) },
                                 onToggleFavorite: {
                                     store.toggleFavorite(s.login, displayName: s.displayName, platformUserID: s.userID)
                                 },
@@ -600,6 +635,7 @@ private struct TwitchFavoriteCard: View {
     var syncing = false
     var progress: EmoteSyncProgress?
     let onWatch: () -> Void
+    let onChatOnly: () -> Void
     let onSync: () -> Void
 
     private var statusLine: String {
@@ -679,6 +715,18 @@ private struct TwitchFavoriteCard: View {
             }
             .buttonStyle(.plain)
 
+            Button(action: onChatOnly) {
+                Image(systemName: Symbol.Twitch.chatOnly)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(CobaltColor.caption)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(Copy.Twitch.chatOnly)
+            .accessibilityLabel("\(Copy.Twitch.chatOnly) \(favorite.displayName)")
+            .accessibilityIdentifier("twitch.favourite.chatOnly.\(favorite.channel)")
+
             if favorite.supportsSevenTv {
                 Button(action: onSync) {
                     Image(systemName: Symbol.Twitch.syncEmotes)
@@ -710,8 +758,10 @@ private struct TwitchFavoriteCard: View {
 private struct TwitchStreamCard: View {
     let stream: TwitchStreamInfo
     var watching = false
+    var chatOnly = false
     var isFavorite = false
     let onWatch: () -> Void
+    let onChatOnly: () -> Void
     let onToggleFavorite: () -> Void
     var onAddDual: (() -> Void)? = nil
 
@@ -760,7 +810,7 @@ private struct TwitchStreamCard: View {
                                 .mediaGlassCapsule(interactive: false)
 
                                 if watching {
-                                    Text(Copy.Twitch.watchingNow)
+                                    Text(chatOnly ? Copy.Twitch.chatOnly : Copy.Twitch.watchingNow)
                                         .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 8)
@@ -819,12 +869,26 @@ private struct TwitchStreamCard: View {
                     Spacer(minLength: 0)
                 }
 
-                // Sibling button (never nested inside the watch button) for 1-tap dual-stream promotion.
-                if let onAddDual {
-                    VStack {
+                // Sibling buttons (never nested inside the watch button) for 1-tap Chat Only and dual-stream promotion.
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 4) {
                         Spacer(minLength: 0)
-                        HStack {
-                            Spacer(minLength: 0)
+                        Button(action: onChatOnly) {
+                            Image(systemName: Symbol.Twitch.chatOnly)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .mediaGlassCircle()
+                                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit, alignment: .bottomTrailing)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(Copy.Twitch.chatOnly)
+                        .accessibilityLabel("\(Copy.Twitch.chatOnly) \(stream.displayName)")
+                        .accessibilityIdentifier("twitch.card.chatOnly.\(stream.login)")
+
+                        if let onAddDual {
                             Button(action: onAddDual) {
                                 HStack(spacing: 4) {
                                     Image(systemName: Symbol.Twitch.addStream)
@@ -842,9 +906,9 @@ private struct TwitchStreamCard: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("\(Copy.Twitch.watchAlongside) \(stream.displayName)")
                             .accessibilityIdentifier("twitch.card.addDual.\(stream.login)")
-                            .padding(6)
                         }
                     }
+                    .padding(6)
                 }
             }
 

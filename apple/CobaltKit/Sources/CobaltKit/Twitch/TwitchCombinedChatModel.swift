@@ -525,7 +525,6 @@ public final class TwitchCombinedChatModel {
 
         // Start engines for newly added channels, routing Twitch / Kick / YouTube via LiveChatEngineFactory
         let policy = powerPolicy
-        let suspended = shouldSuspendEngines
         for ch in normalized where engines[ch] == nil {
             let engine = LiveChatEngineFactory.make(
                 channel: ch,
@@ -536,10 +535,20 @@ public final class TwitchCombinedChatModel {
                 offlineEmotes: offlineEmotes)
             engines[ch] = engine
             startListening(to: engine, channel: ch)
-            Task {
-                await engine.setPowerPolicy(policy)
-                if suspended { await engine.setSuspended(true) }
+            Task { [weak self] in
+                await engine.setPowerPolicy(self?.powerPolicy ?? policy)
+                let initialSuspended = self?.shouldSuspendEngines ?? false
+                if initialSuspended {
+                    await engine.setSuspended(true)
+                }
                 await engine.start()
+                // Reconcile if visibility/pause changed while `start()` or `setPowerPolicy` was awaiting.
+                if let self, (self.engines[ch] as AnyObject?) === (engine as AnyObject) {
+                    let currentSuspended = self.shouldSuspendEngines
+                    if currentSuspended != initialSuspended {
+                        await engine.setSuspended(currentSuspended)
+                    }
+                }
             }
         }
 
@@ -615,7 +624,6 @@ public final class TwitchCombinedChatModel {
         stop()
         var ordered: [String] = []
         let policy = powerPolicy
-        let suspended = shouldSuspendEngines
         for engine in newEngines.prefix(Self.maxChannels) {
             let ch = StreamAddress.canonicalKey(for: engine.channelName)
             guard !ch.isEmpty, !ordered.contains(ch) else { continue }
@@ -623,10 +631,17 @@ public final class TwitchCombinedChatModel {
             engines[ch] = engine
             startListening(to: engine, channel: ch)
             if autoStart {
-                Task {
-                    await engine.setPowerPolicy(policy)
-                    if suspended { await engine.setSuspended(true) }
+                Task { [weak self] in
+                    await engine.setPowerPolicy(self?.powerPolicy ?? policy)
+                    let initialSuspended = self?.shouldSuspendEngines ?? false
+                    if initialSuspended { await engine.setSuspended(true) }
                     await engine.start()
+                    if let self, (self.engines[ch] as AnyObject?) === (engine as AnyObject) {
+                        let currentSuspended = self.shouldSuspendEngines
+                        if currentSuspended != initialSuspended {
+                            await engine.setSuspended(currentSuspended)
+                        }
+                    }
                 }
             }
         }
@@ -820,6 +835,19 @@ public final class TwitchCombinedChatModel {
         return out
     }
 
+    /// Seeds pre-existing lines/cosmetics from a standalone single-stream chat snapshot when promoting 1 -> 2+ streams
+    /// so combined chat stays populated immediately while the newly spawned multi-stream engines connect.
+    public func seedInitialSnapshot(_ snapshot: TwitchChatSnapshot) {
+        let ch = StreamAddress.canonicalKey(for: snapshot.channel)
+        guard !ch.isEmpty, channels.contains(ch), !snapshot.lines.isEmpty, knownIDsByChannel[ch] == nil else { return }
+        var seeded = snapshot
+        seeded.channel = ch
+        seeded.version = 0
+        seeded.linesVersion = 0
+        seeded.status = .connecting
+        ingest(seeded)
+    }
+
     // MARK: - monotonic live arrival merging
 
     /// Merges a channel's snapshot into the combined feed in strict monotonic live arrival order.
@@ -979,15 +1007,16 @@ public final class TwitchCombinedChatModel {
     // MARK: - focus, filter & Opus's Foolproof Composer Target Locking
 
     /// Updates which stream currently holds audio/visual focus.
-    /// In multi-stream mode, switching focus also switches the visible chat filter to the focused stream
-    /// so chat follows audio focus (tapping `All` or another filter chip manually still works anytime).
+    /// In multi-stream mode, switching focus switches the visible chat filter to the focused stream when `followFilter`
+    /// is `true` (default on iOS/Mac); pass `followFilter: false` (e.g. Apple TV in merged `All` mode) to keep the
+    /// merged feed intact when shifting video/audio spotlight.
     /// Does NOT disturb a locked mid-type composer target or an active reply.
-    public func setFocusedChannel(_ channel: String?) {
+    public func setFocusedChannel(_ channel: String?, followFilter: Bool = true) {
         let key = channel.map(StreamAddress.canonicalKey(for:))
         guard key != focusedChannel else { return }
         if let key, !channels.contains(key) { return }
         focusedChannel = key
-        if isDualChannel, let key {
+        if followFilter, isDualChannel, let key {
             filter = .channel(key)
         }
         if !composerTargetLocked, replyTo == nil {

@@ -79,6 +79,7 @@ struct TwitchStreamPage: View {
     private var secondaryDisplayName: String { secondaryLogin.map { store.displayName(for: $0) } ?? "" }
     private var isDualStream: Bool { channels.count >= 2 }
     private var isMultiStream: Bool { channels.count >= 3 }
+    private var isChatOnly: Bool { store.isChatOnly }
     private var canAddMoreStreams: Bool { channels.count < PaneItem.maxSimultaneousStreams }
 
     private var item: PaneItem {
@@ -141,7 +142,8 @@ struct TwitchStreamPage: View {
         guard !isFullscreen else { return false }
         return TwitchWatchLayout.usesTabletopBottomControlDeck(
             ownsGlassHUD: ownsGlassHUD,
-            isVerticalFold: activeFoldAxis == .vertical
+            isVerticalFold: activeFoldAxis == .vertical,
+            isChatOnly: isChatOnly
         )
         #else
         return false
@@ -261,6 +263,13 @@ struct TwitchStreamPage: View {
         .onChange(of: isFullscreen) { _, _ in
             syncVisibilityAndBarMode()
         }
+        .onChange(of: isChatOnly) { _, chatOnly in
+            if chatOnly {
+                if isFullscreen { isFullscreen = false }
+                host.stop()
+            }
+            syncVisibilityAndBarMode()
+        }
         .onChange(of: sessionKey) { _, _ in
             syncWatchSession()
         }
@@ -363,8 +372,8 @@ struct TwitchStreamPage: View {
         }
         #endif
         #if os(iOS)
-        // The TV (70.5): while this page is up (single-stream), a mirrored screen shows capystore's own window.
-        .background(TwitchTVAccessory(enabled: !isDualStream && TwitchTV.shared.wanted).frame(width: 0, height: 0))
+        // The TV (70.5): while this page is up (single-stream with video), a mirrored screen shows capystore's own window.
+        .background(TwitchTVAccessory(enabled: !isDualStream && !isChatOnly && TwitchTV.shared.wanted).frame(width: 0, height: 0))
         .onChange(of: login) { TwitchTV.shared.refresh() }
         #endif
         .sheet(isPresented: $choosingTV) {
@@ -379,11 +388,29 @@ struct TwitchStreamPage: View {
         TwitchWatchLayout.shouldShowChat(
             isBar: shape == .bar,
             isPaneHidden: pane.state == .hidden,
-            isFullscreen: isFullscreen
+            isFullscreen: isFullscreen,
+            isChatOnly: isChatOnly
         )
     }
 
+    private func enterChatOnly() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            if isFullscreen { isFullscreen = false }
+            store.setChatOnly(true)
+        }
+        host.stop()
+        syncVisibilityAndBarMode()
+    }
+
+    private func exitChatOnly() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            store.setChatOnly(false)
+        }
+        syncVisibilityAndBarMode()
+    }
+
     private func enterFullscreen() {
+        guard !isChatOnly else { return }
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
             isFullscreen = true
         }
@@ -413,7 +440,7 @@ struct TwitchStreamPage: View {
         let visible = isChatVisible
         store.setChatVisible(visible)
         store.combinedChat.setChatVisible(visible)
-        host.setMinimizedBarMode(shape == .bar)
+        host.setMinimizedBarMode(!isChatOnly && shape == .bar)
     }
 
     private func makeTVHandoffContext() -> TwitchTVHandoffContext {
@@ -466,7 +493,7 @@ struct TwitchStreamPage: View {
 
         let names = Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
         let signedIn = model.settings.apiKey() != nil && model.capabilities.key != .invalid
-        let canPauseLocally = host.isPlaying
+        let canPauseLocally = !isChatOnly && host.isPlaying
 
         return TwitchTVHandoffContext(
             channels: channels,
@@ -480,12 +507,16 @@ struct TwitchStreamPage: View {
             canUseCloudFallback: signedIn,
             client: model.apiClient,
             appModel: model,
-            onPauseLocal: canPauseLocally ? { host.setPaused(true) } : nil
+            onPauseLocal: canPauseLocally ? { host.setPaused(true) } : nil,
+            onChatOnlyLocal: !isChatOnly ? { enterChatOnly() } : nil
         )
     }
 
     /// Synchronizes `TwitchStore` and `PaneKeepAlive` for 1...4 streams without dropping surviving live channels.
     private func syncWatchSession() {
+        if isChatOnly {
+            host.stop()
+        }
         if channels.count >= 2 {
             store.openMulti(
                 channels: channels,
@@ -510,7 +541,65 @@ struct TwitchStreamPage: View {
             pane.close()
         }
 
-        if !usesTabletopBottomDeck {
+        if isChatOnly {
+            ToolbarItem(placement: .primaryAction) {
+                DuoToolbarButton(
+                    title: Copy.Twitch.watchVideo,
+                    systemImage: Symbol.Twitch.watchVideo
+                ) {
+                    exitChatOnly()
+                }
+                .accessibilityIdentifier("twitch.toolbar.watchVideo")
+            }
+            .duoVisibilityPriority(.high)
+
+            if canAddMoreStreams {
+                ToolbarItem(placement: .automatic) {
+                    DuoToolbarButton(
+                        title: isDualStream
+                            ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
+                            : Copy.Twitch.addChannel,
+                        systemImage: Symbol.Twitch.addStream
+                    ) {
+                        streamPickerMode = .add
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.addSecondStream")
+                }
+                .duoVisibilityPriority(.high)
+            }
+
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    choosingTV = true
+                } label: {
+                    Label(
+                        Copy.Twitch.putOnTV,
+                        systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.putOnTV : Symbol.Twitch.tv
+                    )
+                }
+                .tint(tvHandoff.hasOnlineTV ? TwitchTVPalette.online : nil)
+                .accessibilityIdentifier("twitch.toolbar.tv")
+            }
+            .duoVisibilityPriority(tvHandoff.hasOnlineTV ? .high : .automatic)
+
+            if !isDualStream {
+                ToolbarItem(placement: .automatic) {
+                    let fav = store.isFavorite(login)
+                    DuoToolbarButton(
+                        title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                        systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                    ) {
+                        toggleFavorite(login)
+                    }
+                    .accessibilityIdentifier("twitch.toolbar.favourite")
+                }
+                .duoVisibilityPriority(.automatic)
+            }
+
+            DuoOverflowToolbarMenu(Copy.Media.more) {
+                chatOnlyOverflowMenuContent
+            }
+        } else if !usesTabletopBottomDeck {
             #if os(iOS)
             if showsHorizontalDualToolbar, secondaryLogin != nil {
                 ToolbarItem(placement: .principal) {
@@ -650,6 +739,17 @@ struct TwitchStreamPage: View {
 
             ToolbarItem(placement: .automatic) {
                 DuoToolbarButton(
+                    title: Copy.Twitch.chatOnly,
+                    systemImage: Symbol.Twitch.chatOnly
+                ) {
+                    enterChatOnly()
+                }
+                .accessibilityIdentifier("twitch.toolbar.chatOnly")
+            }
+            .duoVisibilityPriority(isDualStream ? .low : .automatic)
+
+            ToolbarItem(placement: .automatic) {
+                DuoToolbarButton(
                     title: Copy.Twitch.fullscreenEnter,
                     systemImage: Symbol.Twitch.fullscreenEnter
                 ) {
@@ -706,7 +806,114 @@ struct TwitchStreamPage: View {
     }
 
     @ViewBuilder
+    private var chatOnlyOverflowMenuContent: some View {
+        Button(Copy.Twitch.watchVideo, systemImage: Symbol.Twitch.watchVideo) {
+            exitChatOnly()
+        }
+        if canAddMoreStreams {
+            Button(
+                isDualStream
+                    ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
+                    : Copy.Twitch.addChannel,
+                systemImage: Symbol.Twitch.addStream
+            ) {
+                streamPickerMode = .add
+            }
+        }
+        Divider()
+        if isDualStream {
+            if !isMultiStream {
+                Button(Copy.Twitch.swapSecondStream, systemImage: Symbol.Twitch.swapFocus) {
+                    streamPickerMode = .replaceSecond
+                }
+            }
+            ForEach(channels, id: \.self) { ch in
+                Button(Copy.Twitch.dropStream(store.displayName(for: ch)), systemImage: Symbol.Twitch.dropStream) {
+                    removeStream(ch)
+                }
+            }
+            Divider()
+            ForEach(channels, id: \.self) { ch in
+                Button(Copy.Twitch.keepOnly(store.displayName(for: ch)), systemImage: Symbol.Twitch.focusLayout) {
+                    keepOnly(ch)
+                }
+            }
+            Divider()
+            ForEach(channels, id: \.self) { ch in
+                let fav = store.isFavorite(ch)
+                Button(
+                    "\(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favouriteShort) (\(store.displayName(for: ch)))",
+                    systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+                ) {
+                    toggleFavorite(ch)
+                }
+            }
+            Divider()
+            Button(Copy.Twitch.putOnTV, systemImage: Symbol.Twitch.appleTV) {
+                choosingTV = true
+            }
+            Divider()
+            ForEach(channels, id: \.self) { ch in
+                let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
+                Button("\(openLabel) (\(store.displayName(for: ch)))", systemImage: Symbol.Twitch.open) {
+                    openChannelOnTwitch(ch)
+                }
+            }
+        } else {
+            let fav = store.isFavorite(login)
+            Button(
+                fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                systemImage: fav ? Symbol.Twitch.unfavourite : Symbol.Twitch.favourite
+            ) {
+                toggleFavorite(login)
+            }
+            if fav {
+                Button(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
+                    store.syncFavoriteEmotes(channel: login, force: true)
+                }
+                .disabled(store.offlineEmotes.isSyncing(login))
+            }
+            Divider()
+            Button(Copy.Twitch.putOnTV, systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.appleTV : Symbol.Twitch.tv) {
+                choosingTV = true
+            }
+            Button(Copy.Twitch.openOnPlatform(StreamAddress.platform(for: login).lowercaseName), systemImage: Symbol.Twitch.open) {
+                openChannelOnTwitch(login)
+            }
+        }
+        Divider()
+        Menu {
+            ForEach(PowerPreference.allCases, id: \.self) { pref in
+                Button {
+                    model.settings.powerPreference = pref
+                } label: {
+                    if pref == model.settings.powerPreference {
+                        Label(Copy.Power.option(pref), systemImage: "checkmark")
+                    } else {
+                        Text(Copy.Power.option(pref))
+                    }
+                }
+            }
+        } label: {
+            Label(
+                "\(Copy.Twitch.powerModeMenu) · \(lifecycle.power.tier.label.lowercased())",
+                systemImage: model.settings.powerPreference == .fullPower
+                    ? Symbol.Twitch.powerOverride
+                    : Symbol.Twitch.powerGauge
+            )
+        }
+        Divider()
+        Button(Copy.Twitch.stop, systemImage: "stop.fill", role: .destructive) {
+            stop()
+        }
+    }
+
+    @ViewBuilder
     private func watchOverflowMenuContent(includeDrafts: Bool) -> some View {
+        Button(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly) {
+            enterChatOnly()
+        }
+        Divider()
         Button(
             isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
             systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
@@ -1027,6 +1234,14 @@ struct TwitchStreamPage: View {
                     }
 
                     tabletopDeckIconButton(
+                        title: Copy.Twitch.chatOnly,
+                        systemImage: Symbol.Twitch.chatOnly,
+                        accessibilityID: "twitch.tabletop.chatOnly"
+                    ) {
+                        enterChatOnly()
+                    }
+
+                    tabletopDeckIconButton(
                         title: Copy.Twitch.fullscreenEnter,
                         systemImage: Symbol.Twitch.fullscreenEnter,
                         accessibilityID: "twitch.tabletop.fullscreen"
@@ -1193,7 +1408,9 @@ struct TwitchStreamPage: View {
     /// - Folded / Tall: stacked video + chat, condensing stage cleanly when keyboard opens.
     private var adaptiveWatch: some View {
         Group {
-            if isFullscreen {
+            if isChatOnly {
+                chatOnlyStage
+            } else if isFullscreen {
                 fullscreenWatchStage
             } else if activeFoldAxis == .vertical {
                 // Half-Closed Tabletop: video stage above the crease, chat + full-width composer + dedicated bottom
@@ -1236,7 +1453,159 @@ struct TwitchStreamPage: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: keyboardOpen)
         .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: typingTrayOpen)
         .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isFullscreen)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isChatOnly)
         .task(id: store.clipState) { await clearClipStateSoon() }
+    }
+
+    // MARK: - Chat Only Stage (Zero Video Decoders, Full-Height Live Chat)
+
+    /// Full-height chat-only workspace for iOS and macOS: keeps zero video players/decoders alive while preserving
+    /// single-channel and multi-channel merged chat, emotes, composer, Put on TV handoff, and 1-tap return to video.
+    private var chatOnlyStage: some View {
+        VStack(spacing: 0) {
+            chatOnlyHeaderBar
+            hairline(horizontal: true)
+            chatPanel
+            fullWidthComposerDock
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CobaltColor.bg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("twitch.chatOnly.stage")
+    }
+
+    private var chatOnlyHeaderBar: some View {
+        let wideControls = !ownsGlassHUD && (containerSize.width == 0 || containerSize.width >= 540)
+        return Group {
+            if ownsGlassHUD {
+                chatOnlyIdentity
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            } else if wideControls {
+                HStack(spacing: 12) {
+                    chatOnlyIdentity
+                    chatOnlyControls
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    chatOnlyIdentity
+                        .padding(.horizontal, 14)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        chatOnlyControls
+                            .padding(.horizontal, 14)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .background(CobaltColor.bg)
+    }
+
+    private var chatOnlyIdentity: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if isDualStream {
+                    ForEach(TwitchStreamSlot.slots(forCount: channels.count)) { slot in
+                        Circle()
+                            .fill(Color(dualRGB: slot.darkRGB))
+                            .frame(width: 6.5, height: 6.5)
+                            .accessibilityHidden(true)
+                    }
+                } else if isLive {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(Font.cobalt(14.5, .semibold, relativeTo: .headline))
+                    .foregroundStyle(CobaltColor.text)
+                    .lineLimit(1)
+
+                HStack(spacing: 4) {
+                    Image(systemName: Symbol.Twitch.chatOnly)
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(Copy.Twitch.chatOnly)
+                        .font(Font.cobalt(10.5, .semibold))
+                }
+                .foregroundStyle(TwitchChatPalette.twitch)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(TwitchChatPalette.twitch.opacity(0.14), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(TwitchChatPalette.twitch.opacity(0.35), lineWidth: 0.75)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if let subtitle {
+                Text(subtitle)
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(CobaltColor.caption)
+                    .lineLimit(1)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var chatOnlyControls: some View {
+        HStack(spacing: 6) {
+            Button(action: exitChatOnly) {
+                Label(Copy.Twitch.watchVideo, systemImage: Symbol.Twitch.watchVideo)
+            }
+            .buttonStyle(.cobaltPrimary(fullWidth: false, compact: true))
+            .help(Copy.Twitch.watchVideo)
+            .accessibilityIdentifier("twitch.chatOnly.watchVideo")
+
+            if canAddMoreStreams {
+                Button { streamPickerMode = .add } label: {
+                    Label(
+                        isDualStream
+                            ? Copy.Twitch.addStreamTitle(current: channels.count, max: PaneItem.maxSimultaneousStreams)
+                            : Copy.Twitch.addChannel,
+                        systemImage: Symbol.Twitch.addStream
+                    )
+                }
+                .buttonStyle(.cobaltIcon(.small))
+                .help(isDualStream ? Copy.Twitch.addStream : Copy.Twitch.addChannel)
+                .accessibilityIdentifier("twitch.chatOnly.addChannel")
+            }
+
+            Button { choosingTV = true } label: {
+                Label(
+                    Copy.Twitch.putOnTV,
+                    systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.putOnTV : Symbol.Twitch.tv
+                )
+            }
+            .buttonStyle(.cobaltIcon(.small, tint: tvHandoff.hasOnlineTV ? TwitchTVPalette.online : nil))
+            .help(Copy.Twitch.putOnTV)
+            .accessibilityIdentifier("twitch.chatOnly.tv")
+
+            if !isDualStream {
+                let fav = store.isFavorite(login)
+                Button { toggleFavorite(login) } label: {
+                    Label(
+                        fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                        systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
+                    )
+                }
+                .buttonStyle(.cobaltIcon(.small, tint: fav ? .yellow : nil))
+                .help(fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite)
+                .accessibilityIdentifier("twitch.chatOnly.favourite")
+            }
+
+            Button(role: .destructive, action: stop) {
+                Label(Copy.Twitch.stop, systemImage: "stop.fill")
+            }
+            .buttonStyle(.cobaltIcon(.small, tint: CobaltColor.errorText))
+            .help(Copy.Twitch.stop)
+            .accessibilityIdentifier("twitch.chatOnly.stop")
+        }
     }
 
     // MARK: - Fullscreen Watch Stage (Optional Floating Liquid Glass Buttons)
@@ -1768,6 +2137,7 @@ struct TwitchStreamPage: View {
             onOpenDrafts: { showingDrafts = true },
             onClip: makeClip,
             onTVTap: { choosingTV = true },
+            onChatOnly: enterChatOnly,
             onFullscreen: enterFullscreen,
             onStop: stop)
     }
@@ -1805,7 +2175,8 @@ struct TwitchStreamPage: View {
                 onSwitchSecondStream: { streamPickerMode = .replaceSecond },
                 onRemoveStream: removeStream,
                 onKeepOnly: keepOnly,
-                onOpenOnTwitch: openChannelOnTwitch
+                onOpenOnTwitch: openChannelOnTwitch,
+                onChatOnly: enterChatOnly
             )
             .frame(maxWidth: .infinity)
             .frame(maxHeight: maxHeight ?? .infinity)
@@ -2136,6 +2507,17 @@ struct TwitchStreamPage: View {
                     .accessibilityLabel(Copy.Twitch.putOnTV)
                     .accessibilityIdentifier("twitch.tv")
 
+                    Button(action: enterChatOnly) {
+                        Image(systemName: Symbol.Twitch.chatOnly)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: Metrics.hit, height: Metrics.hit)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Copy.Twitch.chatOnly)
+                    .accessibilityIdentifier("twitch.compact.chatOnly")
+
                     Button(action: enterFullscreen) {
                         Image(systemName: Symbol.Twitch.fullscreenEnter)
                             .font(.system(size: 13, weight: .semibold))
@@ -2219,8 +2601,8 @@ struct TwitchStreamPage: View {
                         .foregroundStyle(CobaltColor.text)
                         .lineLimit(1)
                 }
-                if let subtitle {
-                    Text(subtitle)
+                if let barSubtitle {
+                    Text(barSubtitle)
                         .font(CobaltType.captionSmall)
                         .foregroundStyle(CobaltColor.caption)
                         .lineLimit(1)
@@ -2228,16 +2610,13 @@ struct TwitchStreamPage: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                if isDualStream {
+                if isChatOnly {
                     Button {
-                        if isMultiStream {
-                            host.cycleSpotlight(forward: true)
-                        } else {
-                            host.swapDualFocus()
-                        }
+                        exitChatOnly()
+                        pane.open(item)
                     } label: {
-                        Image(systemName: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus)
-                            .font(.system(size: 13, weight: .semibold))
+                        Image(systemName: Symbol.Twitch.watchVideo)
+                            .font(.system(size: 13.5, weight: .semibold))
                             .frame(minWidth: 22, minHeight: 22)
                     }
                     .buttonStyle(.glass)
@@ -2245,21 +2624,42 @@ struct TwitchStreamPage: View {
                     #if os(iOS)
                     .controlSize(.regular)
                     #endif
-                    .accessibilityLabel(Copy.Twitch.swapFocus)
-                    .accessibilityIdentifier("twitch.bar.swapFocus")
-                }
+                    .accessibilityLabel(Copy.Twitch.watchVideo)
+                    .accessibilityIdentifier("twitch.bar.watchVideo")
+                } else {
+                    if isDualStream {
+                        Button {
+                            if isMultiStream {
+                                host.cycleSpotlight(forward: true)
+                            } else {
+                                host.swapDualFocus()
+                            }
+                        } label: {
+                            Image(systemName: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus)
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(minWidth: 22, minHeight: 22)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        #if os(iOS)
+                        .controlSize(.regular)
+                        #endif
+                        .accessibilityLabel(Copy.Twitch.swapFocus)
+                        .accessibilityIdentifier("twitch.bar.swapFocus")
+                    }
 
-                Button { host.setPaused(showsPauseGlyph) } label: {
-                    Image(systemName: showsPauseGlyph ? "pause.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(minWidth: 22, minHeight: 22)
+                    Button { host.setPaused(showsPauseGlyph) } label: {
+                        Image(systemName: showsPauseGlyph ? "pause.fill" : "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 22, minHeight: 22)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    #if os(iOS)
+                    .controlSize(.regular)
+                    #endif
+                    .accessibilityLabel(showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play)
                 }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                #if os(iOS)
-                .controlSize(.regular)
-                #endif
-                .accessibilityLabel(showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play)
 
                 Button(role: .destructive, action: stop) {
                     Image(systemName: Symbol.close)
@@ -2316,16 +2716,34 @@ struct TwitchStreamPage: View {
         return store.channelInfo != nil ? Copy.Twitch.offline : nil
     }
 
+    private var barSubtitle: String? {
+        if isChatOnly {
+            if let subtitle {
+                return "\(Copy.Twitch.chatOnly) · \(subtitle)"
+            }
+            return isDualStream ? Copy.Twitch.chatOnlyChannels(channels.count) : Copy.Twitch.chatOnlySubtitle
+        }
+        return subtitle
+    }
+
     /// Secondary actions handed to `PaneChrome`'s header `⋯` menu (macOS / iPad split-column).
     private var moreActions: [PaneAction] {
         var out: [PaneAction] = [
             PaneAction(
+                isChatOnly ? Copy.Twitch.watchVideo : Copy.Twitch.chatOnly,
+                systemImage: isChatOnly ? Symbol.Twitch.watchVideo : Symbol.Twitch.chatOnly
+            ) {
+                if isChatOnly { exitChatOnly() } else { enterChatOnly() }
+            }
+        ]
+        if !isChatOnly {
+            out.append(PaneAction(
                 isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
                 systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
             ) {
                 toggleFullscreen()
-            }
-        ]
+            })
+        }
         if isDualStream {
             if canAddMoreStreams {
                 out.append(PaneAction(
@@ -2354,7 +2772,7 @@ struct TwitchStreamPage: View {
                     keepOnly(ch)
                 })
             }
-            if host.canTogglePiP {
+            if !isChatOnly && host.canTogglePiP {
                 out.append(PaneAction(
                     host.isPiPActive ? Copy.Twitch.closeFloatingWindow : Copy.Twitch.floatingWindow,
                     systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.floatingPanel
@@ -2372,6 +2790,9 @@ struct TwitchStreamPage: View {
                     toggleFavorite(ch)
                 })
             }
+            out.append(PaneAction(Copy.Twitch.putOnTV, systemImage: Symbol.Twitch.appleTV) {
+                choosingTV = true
+            })
             for ch in channels {
                 let name = store.displayName(for: ch)
                 let openLabel = Copy.Twitch.openOnPlatform(StreamAddress.platform(for: ch).lowercaseName)
@@ -2392,10 +2813,14 @@ struct TwitchStreamPage: View {
                     store.syncFavoriteEmotes(channel: login, force: true)
                 })
             }
-            out.append(PaneAction(Copy.Twitch.addSecondStream, systemImage: Symbol.Twitch.addStream) {
+            out.append(PaneAction(isChatOnly ? Copy.Twitch.addChannel : Copy.Twitch.addSecondStream, systemImage: Symbol.Twitch.addStream) {
                 streamPickerMode = .add
             })
-            if StreamAddress.platform(for: login).supportsEmbedFallback {
+            if isChatOnly {
+                out.append(PaneAction(Copy.Twitch.putOnTV, systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.appleTV : Symbol.Twitch.tv) {
+                    choosingTV = true
+                })
+            } else if StreamAddress.platform(for: login).supportsEmbedFallback {
                 out.append(PaneAction(
                     host.activeMode == .lowLatency ? Copy.Twitch.playerEmbed : Copy.Twitch.playerLowLatency,
                     systemImage: host.activeMode == .lowLatency ? Symbol.Twitch.embed : Symbol.Twitch.lowLatency
@@ -2520,9 +2945,21 @@ struct TwitchStreamPage: View {
         .frame(maxWidth: .infinity, maxHeight: inFullscreen ? .infinity : nil)
     }
 
-    /// The bar's thumb: live focused/spotlighted stream in a 40 pt window (never demotes multi-stream to single!).
+    /// The bar's thumb: live focused/spotlighted stream in a 40 pt window (never demotes multi-stream to single!),
+    /// or a zero-video Chat Only badge/avatar when `isChatOnly` is active.
     @ViewBuilder private var barThumb: some View {
-        if isDualStream {
+        if isChatOnly {
+            ZStack {
+                if !isDualStream, let url = store.channelInfo?.avatar {
+                    StillImage(url: url)
+                } else {
+                    CobaltColor.surface
+                    Image(systemName: Symbol.Twitch.chatOnly)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(TwitchChatPalette.twitch)
+                }
+            }
+        } else if isDualStream {
             TwitchDualBarThumb(channels: channels)
         } else if onTV, let url = store.channelInfo?.avatar {
             StillImage(url: url)
@@ -2901,6 +3338,7 @@ private struct TwitchStreamBar: View {
     let onOpenDrafts: () -> Void
     let onClip: () -> Void
     let onTVTap: () -> Void
+    let onChatOnly: () -> Void
     let onFullscreen: () -> Void
     let onStop: () -> Void
 
@@ -3148,6 +3586,13 @@ private struct TwitchStreamBar: View {
                 .buttonStyle(.cobaltIcon(.small, tint: appleTVOnline ? TwitchTVPalette.online : (onTV ? TwitchTVPalette.tv : nil)))
                 .help(Copy.Twitch.putOnTV)
                 .accessibilityIdentifier("twitch.tv")
+
+                Button(action: onChatOnly) {
+                    Label(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly)
+                }
+                .buttonStyle(.cobaltIcon(.small))
+                .help(Copy.Twitch.chatOnly)
+                .accessibilityIdentifier("twitch.chatOnly")
 
                 Button(action: onFullscreen) {
                     Label(Copy.Twitch.fullscreenEnter, systemImage: Symbol.Twitch.fullscreenEnter)

@@ -417,6 +417,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             let eng = bundle.engine
             Task { await eng.stop() }
             bundle.view?.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+            bundle.view?.removeFromSuperview()
             reparentRecoveryTaskBySlot.removeValue(forKey: bundle.oldSlot)?.cancel()
         }
 
@@ -448,6 +449,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
             reparentRecoveryTaskBySlot.removeValue(forKey: slot)?.cancel()
             if let leftover = videoViews[slot], !nextVideoViews.values.contains(where: { $0 === leftover }) {
                 leftover.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+                leftover.removeFromSuperview()
             }
         }
 
@@ -543,6 +545,8 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         audioMixer.syncToTarget(animated: false)
 
         // Sync TwitchStore live chat (single or merged combined chat).
+        // Set chat visibility BEFORE opening chat engines so engines never start suspended when chat is visible.
+        store.setChatVisible(preferredShowChat)
         if normalized.count == 1 {
             currentChatFilter = .all
             store.open(normalized[0])
@@ -624,7 +628,13 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         guard activeSlots.contains(slot) else { return }
         audioMixer.setSpotlight(slot, animated: true)
         if let ch = channel(for: slot) {
-            twitchStore?.updateCombinedChatFocus(ch)
+            // Preserve merged `.all` chat on Apple TV when moving spotlight focus between streams;
+            // only follow focus into a single-channel filter when the user explicitly chose single-channel chat.
+            let followFilter = currentChatFilter != .all
+            twitchStore?.updateCombinedChatFocus(ch, followFilter: followFilter)
+            if followFilter {
+                currentChatFilter = .channel(ch)
+            }
         }
         bumpStateRevision()
     }
@@ -1055,6 +1065,7 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         totalCount: Int,
         initialGain: Float
     ) {
+        let previousEngine = engines.removeValue(forKey: slot)
         stopSlot(slot)
         let engine = TwitchNativeEngine()
         engines[slot] = engine
@@ -1067,17 +1078,24 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
         slotStates[slot] = initial
 
         let view = videoView(for: slot)
+        view.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
         let rendererBox = TwitchVideoRendererBox(view.displayLayer.sampleBufferRenderer)
         let token = activeAuthToken
         let budget = qualityBudget(for: slot, totalCount: totalCount)
+        let powerPolicy = AppLifecycle.shared.snapshot.power
 
         Task { [weak self] in
+            if let previousEngine {
+                await previousEngine.stop()
+            }
+            guard let self, self.engines[slot] === engine else { return }
             let host = self
             await engine.setEventHandler { [weak host] event in
                 Task { @MainActor [weak host] in
                     host?.handle(event: event, for: slot, channel: channel)
                 }
             }
+            await engine.setPowerPolicy(powerPolicy)
             await engine.attach(videoRenderer: rendererBox)
             // Apply initial gain & mute state atomically BEFORE starting playback so secondary streams
             // never briefly blast audio on join and Mix All streams start unmuted at their equal-power gain.
@@ -1268,14 +1286,15 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
     // MARK: - LifecycleAware
 
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
-        if event == .didEnterBackground {
+        switch event {
+        case .didEnterBackground:
             AudioSessionCoordinator.shared.release(Self.audioSessionClaimID)
             for slot in activeSlots {
                 if let eng = engines[slot] {
                     Task { await eng.setPaused(true) }
                 }
             }
-        } else if event == .becameActive && !isPaused && !activeChannels.isEmpty {
+        case .becameActive where !isPaused && !activeChannels.isEmpty:
             AudioSessionCoordinator.shared.claim(Self.audioSessionClaimID, kind: .playback(allowsPiP: false))
             AudioSessionCoordinator.shared.reactivateIfNeeded()
             for slot in activeSlots {
@@ -1287,6 +1306,15 @@ final class TVStreamHost: LifecycleAware, TwitchMultiAudioTarget {
                 }
             }
             audioMixer.syncToTarget(animated: false)
+        case .memoryWarning, .memoryPressureCleared, .thermalChanged, .lowPowerModeChanged, .powerPreferenceChanged:
+            let policy = snapshot.power
+            for slot in activeSlots {
+                if let eng = engines[slot] {
+                    Task { await eng.setPowerPolicy(policy) }
+                }
+            }
+        default:
+            break
         }
     }
 }

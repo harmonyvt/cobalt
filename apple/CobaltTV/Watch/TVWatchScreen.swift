@@ -329,21 +329,36 @@ struct TVWatchScreen: View {
             }
             .buttonStyle(.card)
 
-            Button {
-                toggleStage(key)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: isQueued ? "checkmark.circle.fill" : "plus.circle")
-                    Text(isQueued ? "In Multi-Stream" : "Queue for Multi-Stream")
+            let isFav = store.isFavorite(key)
+            HStack(spacing: 10) {
+                Button {
+                    toggleStage(key)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isQueued ? "checkmark.circle.fill" : "plus.circle")
+                        Text(isQueued ? "In Multi-Stream" : "Queue for Multi-Stream")
+                    }
+                    .font(TVFont.mono(17, weight: .medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .foregroundStyle(isQueued ? .black : TVColor.text)
+                    .background(isQueued ? TVColor.twitch : TVColor.elevated, in: Capsule())
                 }
-                .font(TVFont.mono(17, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .foregroundStyle(isQueued ? .black : TVColor.text)
-                .background(isQueued ? TVColor.twitch : TVColor.elevated, in: Capsule())
+                .buttonStyle(.plain)
+                .disabled(!canQueue)
+
+                Button {
+                    store.toggleFavorite(stream.login, displayName: stream.displayName, platformUserID: stream.userID)
+                } label: {
+                    Image(systemName: isFav ? "star.fill" : "star")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isFav ? .yellow : TVColor.text)
+                        .frame(width: 48, height: 44)
+                        .background(isFav ? Color.yellow.opacity(0.18) : TVColor.elevated, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFav ? "Unfavourite \(stream.displayName)" : "Favourite & sync 7TV emotes for \(stream.displayName)")
             }
-            .buttonStyle(.plain)
-            .disabled(!canQueue)
         }
     }
 

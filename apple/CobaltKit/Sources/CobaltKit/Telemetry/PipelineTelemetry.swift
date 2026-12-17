@@ -1,5 +1,5 @@
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import os
 #endif
 
@@ -95,7 +95,7 @@ extension Telemetry {
     /// How much memory the process may still use (iOS: the share extension has about 120 MB in all).
     /// Empty on the Mac.
     public static func memoryData() -> [String: TelemetryValue] {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return ["availableMB": .int(Int(os_proc_available_memory() / 1_048_576))]
         #else
         return [:]

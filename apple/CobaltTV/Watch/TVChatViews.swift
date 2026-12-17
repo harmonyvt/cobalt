@@ -22,6 +22,8 @@ enum TVChatMetrics {
 struct TVChatSidebar: View {
     let store: TwitchStore
 
+    @Environment(\.lifecycle) private var lifecycle
+
     /// Deduplicated newest-first list of 7TV emotes appearing in recent live chat lines (supports both single and
     /// multi-stream merged chat), for quick-add flows from the Watch HUD / Pause Mode.
     @MainActor
@@ -98,9 +100,19 @@ struct TVChatSidebar: View {
                     .font(TVFont.mono(19, weight: .semibold))
                     .foregroundStyle(TVColor.text)
                 Spacer()
-                Text(statusLabel)
-                    .font(TVFont.mono(16))
-                    .foregroundStyle(TVColor.caption)
+                if !lifecycle.power.allowAnimatedEmotes {
+                    Text("emotes paused · \(lifecycle.power.reason.shortLabel)")
+                        .font(TVFont.mono(13, weight: .semibold))
+                        .foregroundStyle(TVColor.warning)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(TVColor.warning.opacity(0.16), in: Capsule())
+                        .lineLimit(1)
+                } else {
+                    Text(statusLabel)
+                        .font(TVFont.mono(16))
+                        .foregroundStyle(TVColor.caption)
+                }
             }
 
             if isMerged {
@@ -148,36 +160,115 @@ struct TVChatSidebar: View {
             .background(selected ? color : color.opacity(0.14), in: Capsule())
     }
 
+    /// Keep the 10-foot read-only sidebar tightly bounded so LazyVStack stays light on RAM and never strands
+    /// its scroll offset when `PowerPolicy` trims the store's backing line buffer under memory pressure.
+    private static let maxRenderedLines = 60
+
+    private var visibleLines: [TwitchChatLine] {
+        let all = lines
+        if all.count <= Self.maxRenderedLines {
+            return all
+        }
+        return Array(all.suffix(Self.maxRenderedLines))
+    }
+
     private var messageStream: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(lines) { line in
-                        let accent = isMerged ? combined.accent(for: line.channel) : nil
-                        let paint = paint(for: line)
-                        let sevenBadge = sevenTvBadge(for: line)
-                        TVChatRow(
-                            line: line,
-                            paint: paint,
-                            sevenTvBadge: sevenBadge,
-                            channelAccent: accent,
-                            avoidAccentHues: avoidAccentHues
-                        )
-                        .equatable()
-                        .id(line.id)
+        let shown = visibleLines
+        return Group {
+            if shown.isEmpty {
+                emptyChatPlaceholder
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(shown) { line in
+                                let accent = isMerged ? combined.accent(for: line.channel) : nil
+                                let paint = paint(for: line)
+                                let sevenBadge = sevenTvBadge(for: line)
+                                TVChatRow(
+                                    line: line,
+                                    paint: paint,
+                                    sevenTvBadge: sevenBadge,
+                                    channelAccent: accent,
+                                    avoidAccentHues: avoidAccentHues
+                                )
+                                .equatable()
+                                .id(line.id)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                     }
-                    Color.clear
-                        .frame(height: 1)
-                        .id("tv-chat-bottom")
+                    .defaultScrollAnchor(.bottom)
+                    .scrollIndicators(.hidden)
+                    .onAppear {
+                        scrollToLatest(proxy: proxy, lastID: shown.last?.id)
+                    }
+                    .onScrollGeometryChange(for: CGSize.self) { g in
+                        CGSize(width: g.containerSize.height, height: g.contentSize.height)
+                    } action: { _, _ in
+                        scrollToLatest(proxy: proxy, lastID: visibleLines.last?.id)
+                    }
+                    .onChange(of: shown.last?.id) { _, lastID in
+                        scrollToLatest(proxy: proxy, lastID: lastID)
+                    }
+                    .onChange(of: shown.count) { _, _ in
+                        scrollToLatest(proxy: proxy, lastID: visibleLines.last?.id)
+                    }
+                    .onChange(of: combined.filter) { _, _ in
+                        scrollToLatest(proxy: proxy, lastID: visibleLines.last?.id)
+                    }
+                    .onChange(of: isMerged) { _, _ in
+                        scrollToLatest(proxy: proxy, lastID: visibleLines.last?.id)
+                    }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
             }
-            .scrollIndicators(.hidden)
-            .onChange(of: lines.last?.id) { _, lastID in
-                guard lastID != nil else { return }
-                proxy.scrollTo("tv-chat-bottom", anchor: .bottom)
+        }
+    }
+
+    private func scrollToLatest(proxy: ScrollViewProxy, lastID: String?) {
+        guard let lastID else { return }
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            proxy.scrollTo(lastID, anchor: .bottom)
+        }
+    }
+
+    private var emptyChatPlaceholder: some View {
+        VStack(spacing: 12) {
+            if case .connecting = status {
+                ProgressView()
+                    .tint(TVColor.caption)
+            } else if case .reconnecting = status {
+                ProgressView()
+                    .tint(TVColor.warning)
             }
+            Text(emptyStatusMessage)
+                .font(TVFont.mono(18))
+                .foregroundStyle(TVColor.caption)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyStatusMessage: String {
+        if store.isChatPaused { return "chat paused" }
+        switch status {
+        case .connecting:
+            return "joining chat…"
+        case .reconnecting(let s):
+            return "reconnecting in \(s)s…"
+        case .failed:
+            return "chat offline"
+        case .joined:
+            if isMerged, case .channel(let ch) = combined.filter {
+                return "waiting for \(combined.displayName(for: ch)) chat…"
+            }
+            return "waiting for messages…"
+        case .idle:
+            return "connecting to chat…"
         }
     }
 

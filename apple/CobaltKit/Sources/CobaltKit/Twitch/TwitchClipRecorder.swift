@@ -272,7 +272,7 @@ public actor TwitchClipRecorder {
                 appendToActiveRecording(audio: item)
             }
         }
-        if keepRolling && sawKeyframe {
+        if keepRolling && (sawKeyframe || (videoRing.count - videoRingHead) >= 600) {
             trimRollingBuffers()
         }
         publishState(force: false, now: now)
@@ -647,7 +647,7 @@ public actor TwitchClipRecorder {
                 audioRingHead += 1
             }
         }
-        if videoRingHead > 0 && (forceCompact || videoRingHead >= videoRing.count || (videoRingHead >= 240 && videoRingHead * 2 >= videoRing.count)) {
+        if videoRingHead > 0 && (forceCompact || videoRingHead >= videoRing.count || videoRingHead >= 60) {
             if videoRingHead >= videoRing.count {
                 videoRing.removeAll(keepingCapacity: false)
             } else {
@@ -655,7 +655,7 @@ public actor TwitchClipRecorder {
             }
             videoRingHead = 0
         }
-        if audioRingHead > 0 && (forceCompact || audioRingHead >= audioRing.count || (audioRingHead >= 240 && audioRingHead * 2 >= audioRing.count)) {
+        if audioRingHead > 0 && (forceCompact || audioRingHead >= audioRing.count || audioRingHead >= 120) {
             if audioRingHead >= audioRing.count {
                 audioRing.removeAll(keepingCapacity: false)
             } else {

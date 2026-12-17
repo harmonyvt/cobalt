@@ -400,4 +400,61 @@ struct PowerPolicyTests {
         hub.purge(.memoryWarning)
         #expect(hub.cachedFrame(url: url, maxPixel: 84) == nil)
     }
+
+    @Test func chatOnlyModeKeepsAnimatedEmotesAliveDuringSeriousThermalWithoutIgnoringCriticalOrLPM() {
+        // Under `.auto` with video running, `.serious` thermal drops to `.lowPower` (animated emotes off).
+        let videoSerious = PowerPolicy.resolve(
+            preference: .auto,
+            thermal: .serious,
+            isLowPowerMode: false,
+            memoryPressure: false,
+            chatOnlyActive: false
+        )
+        #expect(videoSerious.tier == .lowPower)
+        #expect(!videoSerious.allowAnimatedEmotes)
+
+        // Under `.auto` in Chat Only mode (zero video decoding), `.serious` thermal steps down only to `.balanced`
+        // so cached 7TV/Twitch emotes stay animated at 12 fps and 7TV sync stays enabled.
+        let chatOnlySerious = PowerPolicy.resolve(
+            preference: .auto,
+            thermal: .serious,
+            isLowPowerMode: false,
+            memoryPressure: false,
+            chatOnlyActive: true
+        )
+        #expect(chatOnlySerious.tier == .balanced)
+        #expect(chatOnlySerious.reason == .thermalSerious)
+        #expect(chatOnlySerious.allowAnimatedEmotes)
+        #expect(chatOnlySerious.emoteMaxFPS == 12)
+        #expect(chatOnlySerious.allowSevenTvEventSocket)
+        #expect(chatOnlySerious.allowBackgroundEmoteSync)
+
+        // Memory pressure, explicit Low Power Mode, and `.critical` thermal still throttle in Chat Only mode.
+        let chatOnlyMem = PowerPolicy.resolve(
+            preference: .auto, thermal: .serious, isLowPowerMode: false, memoryPressure: true, chatOnlyActive: true)
+        #expect(chatOnlyMem.tier == .lowPower)
+        #expect(!chatOnlyMem.allowAnimatedEmotes)
+
+        let chatOnlyLPM = PowerPolicy.resolve(
+            preference: .auto, thermal: .nominal, isLowPowerMode: true, memoryPressure: false, chatOnlyActive: true)
+        #expect(chatOnlyLPM.tier == .extreme)
+        #expect(!chatOnlyLPM.allowAnimatedEmotes)
+
+        let chatOnlyCrit = PowerPolicy.resolve(
+            preference: .auto, thermal: .critical, isLowPowerMode: false, memoryPressure: false, chatOnlyActive: true)
+        #expect(chatOnlyCrit.tier == .extreme)
+        #expect(!chatOnlyCrit.allowAnimatedEmotes)
+
+        // LifecycleRules applies `.chatOnlyChanged` cleanly and recomputes `power`.
+        let hotVideo = LifecycleSnapshot(phase: .active, memoryPressure: false, thermal: .serious, isLowPowerMode: false, powerPreference: .auto)
+        #expect(!hotVideo.power.allowAnimatedEmotes)
+        let enteredChatOnly = LifecycleRules.apply(.chatOnlyChanged(true), to: hotVideo)
+        #expect(enteredChatOnly.deliver)
+        #expect(enteredChatOnly.snapshot.isChatOnly)
+        #expect(enteredChatOnly.snapshot.power.allowAnimatedEmotes)
+        let exitedChatOnly = LifecycleRules.apply(.chatOnlyChanged(false), to: enteredChatOnly.snapshot)
+        #expect(exitedChatOnly.deliver)
+        #expect(!exitedChatOnly.snapshot.isChatOnly)
+        #expect(!exitedChatOnly.snapshot.power.allowAnimatedEmotes)
+    }
 }

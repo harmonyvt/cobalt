@@ -120,6 +120,9 @@ private actor SharedEmoteScheduler {
             tickGeneration &+= 1
             tickTask?.cancel()
             tickTask = nil
+            // Drop cached multi-frame CGImage decoders immediately while animations are paused/disabled
+            // (e.g. Low Power Mode or Memory Warning) so decoded frame arrays return RAM right away.
+            decoders.removeAll(keepingCapacity: false)
         } else if !decoders.isEmpty {
             ensureTickLoop(onBatch: onBatch)
         }
@@ -378,11 +381,17 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
             let scheduler = self.scheduler
             Task { await scheduler.stopAll(seq: seq) }
         case .becameActive, .willEnterForeground, .unhidden,
-             .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged,
+             .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged, .chatOnlyChanged,
              .memoryWarning, .memoryPressureCleared:
             if snapshot.phase != .background && snapshot.power.allowAnimatedEmotes {
                 for entry in entries.values {
                     entry.ensurePlayingIfGranted()
+                }
+            } else if !snapshot.power.allowAnimatedEmotes {
+                // Pause active entries so decoders are released immediately and cleanly re-activate when
+                // animated emotes resume (e.g. after memory pressure clears or Low Power Mode turns off).
+                for entry in entries.values {
+                    entry.stopPlayback()
                 }
             }
             let scheduler = self.scheduler
@@ -407,8 +416,14 @@ public final class SharedEmoteAnimationHub: Purgeable, LifecycleAware {
             let scheduler = self.scheduler
             Task { await scheduler.stopAll(seq: seq) }
         case .memoryWarning:
-            for entry in entries.values where !entry.ticket.granted || entry.refCount <= 0 {
+            let allowAnimated = AppLifecycle.currentPowerPolicy().allowAnimatedEmotes
+            for entry in entries.values where !allowAnimated || !entry.ticket.granted || entry.refCount <= 0 {
                 entry.stopPlayback()
+            }
+            if !allowAnimated {
+                let seq = nextCommandSeq()
+                let scheduler = self.scheduler
+                Task { await scheduler.stopAll(seq: seq) }
             }
         }
     }

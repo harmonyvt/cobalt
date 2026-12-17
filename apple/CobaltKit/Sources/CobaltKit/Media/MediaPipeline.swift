@@ -37,10 +37,19 @@ public enum MediaPipeline {
     /// when the app leaves the screen and on a memory warning (`purgedWithApp`); every picture is decoded again from disk.
     public static let memory: MediaMemoryCache = {
         let inExtension = Bundle.main.bundleURL.pathExtension == "appex"
+        #if os(tvOS)
+        // Apple TV runs up to 4 live HD H.264 streams alongside merged chat and wallpaper; keep decoded image
+        // RAM bounded so Jetsam headroom stays generous under multi-stream playback.
+        return MediaMemoryCache(
+            costLimit: 64 * 1024 * 1024,
+            countLimit: 600)
+            .purgedWithApp()
+        #else
         return MediaMemoryCache(
             costLimit: (inExtension ? 24 : 192) * 1024 * 1024,
             countLimit: inExtension ? 300 : 1_000)
             .purgedWithApp()
+        #endif
     }()
 
     /// The cache key of one picture at one size. `kind` keeps a file's still apart from an emote's or a video's frame.
@@ -534,7 +543,11 @@ final class EmoteAnimationDecoder: @unchecked Sendable {
         } else {
             self.delays = []
         }
-        self.canCacheFrames = clampedPixel <= 192 && count <= 64
+        // Cache decoded frames under a strict per-emote decoded-byte budget (<= 4 MB, <= 120 frames, <= 192 px)
+        // so small chat emotes (e.g. 76–128 px with 80–100 frames) stop re-decoding WebP/GIF every loop while
+        // preventing large multi-frame assets from bloating memory.
+        let estimatedBytes = clampedPixel * clampedPixel * 4 * count
+        self.canCacheFrames = clampedPixel <= 192 && count <= 120 && estimatedBytes <= 4 * 1024 * 1024
         self.cached = self.canCacheFrames ? Array(repeating: nil, count: count) : []
     }
 
@@ -549,20 +562,22 @@ final class EmoteAnimationDecoder: @unchecked Sendable {
         }
         guard frameCount > 1 else { return nil }
 
+        // Cap uncached large animations at <= 10 fps so they never saturate CPU re-decoding every frame.
+        let effectiveMinDelay = canCacheFrames ? minFrameDelay : max(minFrameDelay, 0.10)
         elapsedInFrame += max(0, dt)
-        let currentDelay = max(minFrameDelay, delays[currentIndex])
+        let currentDelay = max(effectiveMinDelay, delays[currentIndex])
         guard elapsedInFrame >= currentDelay else { return nil }
 
         var steps = 0
         while steps < frameCount {
-            let d = max(minFrameDelay, delays[currentIndex])
+            let d = max(effectiveMinDelay, delays[currentIndex])
             guard elapsedInFrame >= d else { break }
             elapsedInFrame -= d
             currentIndex = (currentIndex + 1) % frameCount
             steps += 1
         }
         // Clamp any large drift (e.g. debugger pause) so the next tick stays smooth.
-        if elapsedInFrame >= max(minFrameDelay, delays[currentIndex]) {
+        if elapsedInFrame >= max(effectiveMinDelay, delays[currentIndex]) {
             elapsedInFrame = 0
         }
         return decodeFrame(currentIndex)

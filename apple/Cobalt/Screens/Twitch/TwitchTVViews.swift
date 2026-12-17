@@ -835,6 +835,18 @@ struct TwitchTVSheet: View {
                     .foregroundStyle(CobaltColor.text)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+                if let onChatOnlyLocal = context.onChatOnlyLocal {
+                    Button {
+                        onChatOnlyLocal()
+                        dismiss()
+                    } label: {
+                        Label(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly)
+                            .font(Font.cobalt(12, .semibold))
+                            .foregroundStyle(TwitchChatPalette.twitch)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("twitch.tv.sent.chatOnly")
+                }
                 if let onPauseLocal = context.onPauseLocal {
                     Button(Copy.Twitch.appleTVPauseHere) {
                         onPauseLocal()
@@ -985,6 +997,7 @@ enum TwitchTVPalette {
 /// Wallpaper layout/source/search control and Watch playback control over TV Link Protocol v2.
 struct TwitchTVRemoteSheet: View {
     let appModel: AppModel
+    var onOpenChatOnly: (([String]) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     private var handoff: TwitchTVHandoff { .shared }
@@ -1079,6 +1092,21 @@ struct TwitchTVRemoteSheet: View {
                                             .background(CobaltColor.errorText.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
                                     }
                                     .buttonStyle(.plain)
+                                }
+
+                                if let onOpenChatOnly {
+                                    Button {
+                                        onOpenChatOnly(status.channels)
+                                        dismiss()
+                                    } label: {
+                                        Label(Copy.Twitch.chatOnlyHere, systemImage: Symbol.Twitch.chatOnly)
+                                            .font(Font.cobalt(13, .semibold))
+                                            .foregroundStyle(TwitchChatPalette.twitch)
+                                            .frame(maxWidth: .infinity, minHeight: 38)
+                                            .background(TwitchChatPalette.twitch.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("twitch.tvRemote.chatOnlyHere")
                                 }
                             }
                             .padding(14)

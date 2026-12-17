@@ -20,7 +20,7 @@ public extension UnkernelService {
 ///   and Tier 3 (`shareSets`, `stage`, `chat`, `swarms`, `mcpSettings`, `account*`, `editor`, `booru`, `7tv`)
 ///   forwarded to `remote`.
 public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileRequests, ChatLiveClient, BooruClient,
-    SevenTvClient, TwitchSessionClient, CutoutClient, ImageCropClient, RmbgClient, Sendable
+    SevenTvClient, TwitchSessionClient, TwitchFavoritesClient, CutoutClient, ImageCropClient, RmbgClient, Sendable
 {
     public static let localSessionPrefix = "local-"
     public static let cobaltPort: UInt16 = 9000
@@ -1952,6 +1952,16 @@ public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileReq
     public func twitchSession() async throws -> TwitchSession {
         guard let client = remote as? any TwitchSessionClient else { throw PipelineFailure.unsupported }
         return try await client.twitchSession()
+    }
+
+    public func fetchTwitchFavorites() async throws -> [SyncedTwitchFavorite]? {
+        guard let client = remote as? any TwitchFavoritesClient else { return nil }
+        return try await client.fetchTwitchFavorites()
+    }
+
+    public func syncTwitchFavorites(_ items: [SyncedTwitchFavorite]) async throws -> [SyncedTwitchFavorite]? {
+        guard let client = remote as? any TwitchFavoritesClient else { return nil }
+        return try await client.syncTwitchFavorites(items)
     }
 
     public func makeCutout(of id: String, spec: CutoutSpec) async throws -> CutoutResult {

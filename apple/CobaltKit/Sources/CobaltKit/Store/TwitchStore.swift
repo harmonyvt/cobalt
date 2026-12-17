@@ -60,6 +60,8 @@ public final class TwitchStore {
     public private(set) var chatRoom: TwitchRoomState = TwitchRoomState()
     /// True when the user explicitly paused live chat (suspends active single/combined chat sockets).
     public private(set) var isChatPaused: Bool = false
+    /// True when the active stream(s) are open in Chat Only mode (zero video player/decoders, live chat only).
+    public private(set) var isChatOnly: Bool = false
     public private(set) var emotes = TwitchEmoteList()
     /// Favourited streams and their offline synced 7TV emote sets (durable local cache).
     public private(set) var offlineEmotes: OfflineEmoteSetsSnapshot = .empty
@@ -102,6 +104,8 @@ public final class TwitchStore {
     @ObservationIgnored private var followingFetchedAt: Date?
     @ObservationIgnored private var followingTask: Task<Void, Never>?
     @ObservationIgnored private var lastFavoriteSyncAt: Date?
+    @ObservationIgnored private var favoritesCloudSyncedAt: Date?
+    @ObservationIgnored private var favoritesCloudTask: Task<Void, Never>?
     /// When `GET /stage/twitch/session` was last asked, so a session that cannot chat yet is asked again (after a
     /// reconnect in studio) without asking on every appearance.
     @ObservationIgnored var sessionFetchedAt: Date?  // internal: tests age it past `recheckAfter`
@@ -109,6 +113,7 @@ public final class TwitchStore {
     @ObservationIgnored private var engineCanChat = false
     static let recheckAfter: TimeInterval = 15
     static let followingCooldown: TimeInterval = 20
+    static let favoritesCloudCooldown: TimeInterval = 15
 
     static let recentsKey = "twitchRecentChannels"
     static let recentsMax = 8
@@ -186,6 +191,44 @@ public final class TwitchStore {
         syncChatSuspension()
     }
 
+    /// Toggles Chat Only mode (zero video decoders/playback; chat remains active and full-height).
+    /// Entering Chat Only unpauses chat and ensures chat is visible so the user immediately sees live chat.
+    public func setChatOnly(_ enabled: Bool) {
+        guard isChatOnly != enabled else {
+            if enabled {
+                if isChatPaused { setChatPaused(false) }
+                if !chatVisible { setChatVisible(true) }
+            }
+            syncChatOnlyLifecycle()
+            return
+        }
+        isChatOnly = enabled
+        if enabled {
+            if isChatPaused { setChatPaused(false) }
+            if !chatVisible { setChatVisible(true) }
+        }
+        syncChatOnlyLifecycle()
+    }
+
+    private func syncChatOnlyLifecycle() {
+        let active = isChatOnly && !activeChannels.isEmpty
+        if AppLifecycle.shared.snapshot.isChatOnly != active {
+            AppLifecycle.shared.feed(.chatOnlyChanged(active))
+        }
+    }
+
+    /// Opens `name` directly in Chat Only mode (zero video playback, live chat only).
+    public func openChatOnly(_ name: String) {
+        setChatOnly(true)
+        open(name)
+    }
+
+    /// Opens 1...4 channels directly in Chat Only mode (zero video playback, merged live chat only).
+    public func openMultiChatOnly(channels rawChannels: [String], focusedChannel rawFocused: String? = nil) {
+        setChatOnly(true)
+        openMulti(channels: rawChannels, focusedChannel: rawFocused)
+    }
+
     /// Optional guard keeping chat unsuspended when a clip recording explicitly captures live chat.
     public func setClipRecordingChat(_ recording: Bool) {
         guard isClipRecordingChat != recording else { return }
@@ -205,27 +248,77 @@ public final class TwitchStore {
         offlineEmotes.isFavorite(channel)
     }
 
-    /// Favourites or unfavourites `channel`. Favouriting immediately caches and syncs its 7TV emote set locally.
+    /// Favourites or unfavourites `channel`. Favouriting immediately caches and syncs its 7TV emote set locally
+    /// and pushes the change to `/twitch/favorites` so iPhone, Mac, and Apple TV stay in sync.
     public func toggleFavorite(_ rawChannel: String, displayName: String? = nil, platformUserID: String? = nil) {
         let key = Self.login(from: rawChannel) ?? StreamAddress.canonicalKey(for: rawChannel)
         guard !key.isEmpty else { return }
         let emotesEngine = offlineEmotesEngine
         if offlineEmotes.isFavorite(key) {
-            Task {
+            Task { [weak self] in
                 _ = await emotesEngine.removeFavorite(key)
+                await self?.syncFavoritesWithServer(push: true, force: true)
             }
         } else {
             let bestName = displayName ?? self.displayName(for: key)
             let bestID = platformUserID ?? streamInfo(for: key)?.userID ?? channelInfo(for: key)?.id
             let creds = session?.credentials
-            Task {
+            Task { [weak self] in
                 _ = await emotesEngine.addFavorite(
                     channel: key,
                     displayName: bestName,
                     platformUserID: bestID,
                     credentials: creds
                 )
+                await self?.syncFavoritesWithServer(push: true, force: true)
             }
+        }
+    }
+
+    /// Synchronizes favourite channels across devices via `GET/PUT /twitch/favorites`.
+    /// Uses read-only `GET` when `push == false` and only follows up with `PUT` if local state has newer edits or
+    /// unpushed legacy favourites. Gracefully no-ops when signed out or talking to an older server (404).
+    public func syncFavoritesWithServer(push: Bool = false, force: Bool = false) async {
+        guard ctx.settings.hasAPIKey, let client = ctx.client as? any TwitchFavoritesClient else { return }
+        if !push, !force, let at = favoritesCloudSyncedAt,
+           ctx.clock.now().timeIntervalSince(at) < Self.favoritesCloudCooldown
+        {
+            return
+        }
+        if let existing = favoritesCloudTask {
+            await existing.value
+            if !push && !force { return }
+        }
+        let gen = generation
+        let emotesEngine = offlineEmotesEngine
+        let creds = session?.credentials
+        let task = Task { [weak self] in
+            let remote: [SyncedTwitchFavorite]?
+            if push {
+                let local = await emotesEngine.exportSyncRecords()
+                remote = try? await client.syncTwitchFavorites(local)
+            } else {
+                remote = try? await client.fetchTwitchFavorites()
+            }
+            guard let remote else { return }
+            let merge = await emotesEngine.mergeRemoteFavorites(remote, credentials: creds, syncNew: true)
+            var finalSnapshot = merge.snapshot
+            if !push, merge.localHadNewer {
+                let updatedLocal = await emotesEngine.exportSyncRecords()
+                if let pushed = try? await client.syncTwitchFavorites(updatedLocal) {
+                    finalSnapshot = await emotesEngine.mergeRemoteFavorites(pushed, credentials: creds, syncNew: true).snapshot
+                }
+            }
+            guard let self, gen == self.generation else { return }
+            if finalSnapshot != self.offlineEmotes {
+                self.offlineEmotes = finalSnapshot
+            }
+            self.favoritesCloudSyncedAt = self.ctx.clock.now()
+        }
+        favoritesCloudTask = task
+        await task.value
+        if favoritesCloudTask == task {
+            favoritesCloudTask = nil
         }
     }
 
@@ -285,6 +378,7 @@ public final class TwitchStore {
     public func load(force: Bool = false) async {
         await refreshSessionIfNeeded(force: force)
         await loadFollowing(force: force)
+        await syncFavoritesWithServer(push: false, force: force)
         rejoinIfChatGained()
         let now = ctx.clock.now()
         let shouldSyncFavorites = force
@@ -381,15 +475,14 @@ public final class TwitchStore {
         // Preserve already-fetched metadata if demoting from dual/multi-stream to one of the active channels.
         let preservedInfo = channelInfos[login]
         let preservedStream = streamInfos[login]
-        close()
+        teardownActiveSession(resetChatOnly: false)
         activeChannels = [login]
         syncActiveStreamPresence()
+        syncChatOnlyLifecycle()
         if let preservedInfo { channelInfos[login] = preservedInfo }
         if let preservedStream { streamInfos[login] = preservedStream }
         remember(login)
         let gen = generation
-        let policy = powerPolicy
-        let suspended = shouldSuspendChat
         Task { [weak self] in
             guard let self else { return }
             if platform == .twitch {
@@ -425,11 +518,19 @@ public final class TwitchStore {
                     }
                 }
             }
-            await engine.setPowerPolicy(policy)
-            if suspended || self.shouldSuspendChat {
+            await engine.setPowerPolicy(self.powerPolicy)
+            let initialSuspended = self.shouldSuspendChat
+            if initialSuspended {
                 await engine.setSuspended(true)
             }
             await engine.start()
+            // Reconcile if chat visibility, pause, or foreground state changed while starting.
+            if gen == self.generation, (self.engine as AnyObject?) === (engine as AnyObject) {
+                let currentSuspended = self.shouldSuspendChat
+                if currentSuspended != initialSuspended {
+                    await engine.setSuspended(currentSuspended)
+                }
+            }
             if platform == .twitch {
                 if let creds {
                     let dir = TwitchDirectory(credentials: creds)
@@ -497,9 +598,10 @@ public final class TwitchStore {
             return
         }
 
-        // Preserve any known metadata across 1 -> 2 -> 3 -> 4 transitions or slot reordering.
+        // Preserve any known metadata and existing single-stream chat lines across 1 -> 2 -> 3 -> 4 transitions.
         let knownInfo = channelInfos
         let knownStream = streamInfos
+        let previousSingleSnapshot = chat
 
         // Tear down standalone single-stream chat engine so we never run duplicate chat sockets.
         generation += 1
@@ -519,6 +621,7 @@ public final class TwitchStore {
 
         activeChannels = normalized
         syncActiveStreamPresence()
+        syncChatOnlyLifecycle()
         var nextChannelInfos: [String: TwitchChannelInfo] = [:]
         var nextStreamInfos: [String: TwitchStreamInfo] = [:]
         for login in normalized {
@@ -554,6 +657,9 @@ public final class TwitchStore {
                 normalized,
                 displayNames: initialNames,
                 focusedChannel: focused)
+        }
+        if let previousSingleSnapshot {
+            combinedChat.seedInitialSnapshot(previousSingleSnapshot)
         }
 
         Task {
@@ -612,9 +718,9 @@ public final class TwitchStore {
     }
 
     /// Syncs visual/audio focus into `combinedChat` without disturbing any locked composer target.
-    public func updateCombinedChatFocus(_ login: String?) {
+    public func updateCombinedChatFocus(_ login: String?, followFilter: Bool = true) {
         guard isDualStream else { return }
-        combinedChat.setFocusedChannel(login)
+        combinedChat.setFocusedChannel(login, followFilter: followFilter)
     }
 
     /// Live stream info for `login` (checks active streams and followed live directory in O(1)).
@@ -649,6 +755,10 @@ public final class TwitchStore {
 
     /// Back to the list: the chat connection closes and its lines are gone.
     public func close() {
+        teardownActiveSession(resetChatOnly: true)
+    }
+
+    private func teardownActiveSession(resetChatOnly: Bool) {
         generation += 1
         listen?.cancel()
         listen = nil
@@ -669,6 +779,10 @@ public final class TwitchStore {
         emotesVersion = -1
         replyTo = nil
         clipState = .idle
+        if resetChatOnly {
+            isChatOnly = false
+        }
+        syncChatOnlyLifecycle()
     }
 
     /// The picker put `emote` in the composer: it moves to the front of `recentEmotes`.
@@ -729,6 +843,9 @@ public final class TwitchStore {
         followingTask = nil
         followingFetchedAt = nil
         lastFavoriteSyncAt = nil
+        favoritesCloudTask?.cancel()
+        favoritesCloudTask = nil
+        favoritesCloudSyncedAt = nil
         session = nil
         sessionLoaded = false
         following = []
@@ -771,6 +888,11 @@ extension TwitchStore: LifecycleAware {
             setPowerPolicy(snapshot.power)
             combinedChat.setForeground(true)
             syncChatSuspension()
+            if !ctx.isPreview && !RunningTests.now && ctx.settings.hasAPIKey {
+                Task { [weak self] in
+                    await self?.syncFavoritesWithServer(push: false, force: false)
+                }
+            }
         case .becameActive:
             isForeground = true
             setPowerPolicy(snapshot.power)
@@ -779,7 +901,7 @@ extension TwitchStore: LifecycleAware {
             if !activeChannels.isEmpty {
                 syncActiveStreamPresence()
             }
-        case .memoryWarning, .memoryPressureCleared, .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged:
+        case .memoryWarning, .memoryPressureCleared, .lowPowerModeChanged, .thermalChanged, .powerPreferenceChanged, .chatOnlyChanged:
             setPowerPolicy(snapshot.power)
         case .willTerminate:
             ActiveStreamPresence.clear(defaults: ctx.settings.defaults)

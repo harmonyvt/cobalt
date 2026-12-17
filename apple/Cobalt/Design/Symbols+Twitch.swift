@@ -26,6 +26,8 @@ extension Symbol {
         static let recent = "clock"
         static let jumpToLive = "forward.end.fill"
         static let chat = "bubble.left.and.bubble.right"
+        static let chatOnly = "text.bubble.fill"
+        static let watchVideo = "play.tv.fill"
         static let channels = "list.bullet"
         // the stream on a TV (70.5) & Apple TV handoff
         static let tv = "tv"

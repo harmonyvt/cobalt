@@ -23,6 +23,8 @@ public struct FavoriteStream: Codable, Sendable, Equatable, Identifiable {
     /// Active 7TV emote set name at the last sync.
     public var emoteSetName: String?
     public var addedAt: Date
+    /// Last explicit favourite mutation timestamp (used for cross-device LWW sync).
+    public var updatedAt: Date
     public var lastSyncedAt: Date?
     /// Total 7TV emotes in the saved channel set.
     public var emoteCount: Int
@@ -41,6 +43,7 @@ public struct FavoriteStream: Codable, Sendable, Equatable, Identifiable {
         emoteSetID: String? = nil,
         emoteSetName: String? = nil,
         addedAt: Date = Date(),
+        updatedAt: Date? = nil,
         lastSyncedAt: Date? = nil,
         emoteCount: Int = 0,
         cachedEmoteCount: Int = 0,
@@ -54,11 +57,46 @@ public struct FavoriteStream: Codable, Sendable, Equatable, Identifiable {
         self.emoteSetID = emoteSetID
         self.emoteSetName = emoteSetName
         self.addedAt = addedAt
+        self.updatedAt = updatedAt ?? addedAt
         self.lastSyncedAt = lastSyncedAt
         self.emoteCount = emoteCount
         self.cachedEmoteCount = cachedEmoteCount
         self.animatedEmoteCount = animatedEmoteCount
         self.diskBytes = diskBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case channel
+        case displayName
+        case platform
+        case platformUserID
+        case emoteSetID
+        case emoteSetName
+        case addedAt
+        case updatedAt
+        case lastSyncedAt
+        case emoteCount
+        case cachedEmoteCount
+        case animatedEmoteCount
+        case diskBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        channel = try c.decode(String.self, forKey: .channel)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        platform = try c.decode(StreamPlatform.self, forKey: .platform)
+        platformUserID = try c.decodeIfPresent(String.self, forKey: .platformUserID)
+        emoteSetID = try c.decodeIfPresent(String.self, forKey: .emoteSetID)
+        emoteSetName = try c.decodeIfPresent(String.self, forKey: .emoteSetName)
+        let added = try c.decode(Date.self, forKey: .addedAt)
+        addedAt = added
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? added
+        lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        emoteCount = try c.decodeIfPresent(Int.self, forKey: .emoteCount) ?? 0
+        cachedEmoteCount = try c.decodeIfPresent(Int.self, forKey: .cachedEmoteCount) ?? 0
+        animatedEmoteCount = try c.decodeIfPresent(Int.self, forKey: .animatedEmoteCount) ?? 0
+        diskBytes = try c.decodeIfPresent(Int64.self, forKey: .diskBytes) ?? 0
     }
 
     /// True when the channel supports 7TV emote sets.
@@ -69,6 +107,55 @@ public struct FavoriteStream: Codable, Sendable, Equatable, Identifiable {
     /// True when all known emotes in the channel's 7TV set are saved locally on disk.
     public var isFullyCached: Bool {
         lastSyncedAt != nil && (emoteCount == 0 || cachedEmoteCount >= emoteCount)
+    }
+}
+
+/// Wire record for cross-device favourite stream sync (`GET/PUT /twitch/favorites`).
+public struct SyncedTwitchFavorite: Codable, Sendable, Equatable {
+    public var channel: String
+    public var displayName: String
+    public var platform: StreamPlatform
+    public var platformUserID: String?
+    public var addedAtMs: Int64
+    public var updatedAtMs: Int64
+    public var removed: Bool
+
+    public init(
+        channel: String,
+        displayName: String,
+        platform: StreamPlatform,
+        platformUserID: String? = nil,
+        addedAtMs: Int64,
+        updatedAtMs: Int64,
+        removed: Bool = false
+    ) {
+        self.channel = channel
+        self.displayName = displayName
+        self.platform = platform
+        self.platformUserID = platformUserID
+        self.addedAtMs = addedAtMs
+        self.updatedAtMs = updatedAtMs
+        self.removed = removed
+    }
+}
+
+/// Outcome of merging server-synced favourite channels into local `OfflineEmoteSetEngine` state.
+public struct FavoritesSyncMergeResult: Sendable, Equatable {
+    public var snapshot: OfflineEmoteSetsSnapshot
+    public var localHadNewer: Bool
+    public var addedChannels: [String]
+    public var removedChannels: [String]
+
+    public init(
+        snapshot: OfflineEmoteSetsSnapshot,
+        localHadNewer: Bool,
+        addedChannels: [String],
+        removedChannels: [String]
+    ) {
+        self.snapshot = snapshot
+        self.localHadNewer = localHadNewer
+        self.addedChannels = addedChannels
+        self.removedChannels = removedChannels
     }
 }
 
@@ -336,10 +423,13 @@ public actor OfflineEmoteSetEngine {
 
     /// Automatic background refresh interval for favourite streams and 7TV global emotes (6 hours).
     public static let defaultStaleInterval: TimeInterval = 6 * 3600
+    /// Retention window for cross-device unfavourite tombstones (30 days, matching `/twitch/favorites`).
+    public static let tombstoneTTL: TimeInterval = 30 * 24 * 3600
 
     private struct Manifest: Codable {
         var version: Int = 1
         var favorites: [FavoriteStream] = []
+        var tombstones: [String: Date] = [:]
         var globalSetName: String? = nil
         var globalEmoteCount: Int = 0
         var globalCachedEmoteCount: Int = 0
@@ -353,6 +443,7 @@ public actor OfflineEmoteSetEngine {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
             favorites = try c.decodeIfPresent([FavoriteStream].self, forKey: .favorites) ?? []
+            tombstones = try c.decodeIfPresent([String: Date].self, forKey: .tombstones) ?? [:]
             globalSetName = try c.decodeIfPresent(String.self, forKey: .globalSetName)
             globalEmoteCount = try c.decodeIfPresent(Int.self, forKey: .globalEmoteCount) ?? 0
             globalCachedEmoteCount = try c.decodeIfPresent(Int.self, forKey: .globalCachedEmoteCount) ?? 0
@@ -466,6 +557,8 @@ public actor OfflineEmoteSetEngine {
         let resolvedName = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? StreamAddress.displayLabel(for: key)
 
+        let stamped = now()
+        manifest.tombstones.removeValue(forKey: key)
         if let idx = manifest.favorites.firstIndex(where: { $0.channel == key }) {
             if let displayName, !displayName.isEmpty {
                 manifest.favorites[idx].displayName = displayName
@@ -473,13 +566,15 @@ public actor OfflineEmoteSetEngine {
             if let platformUserID, !platformUserID.isEmpty {
                 manifest.favorites[idx].platformUserID = platformUserID
             }
+            manifest.favorites[idx].updatedAt = stamped
         } else {
             let entry = FavoriteStream(
                 channel: key,
                 displayName: resolvedName,
                 platform: platform,
                 platformUserID: platformUserID,
-                addedAt: now()
+                addedAt: stamped,
+                updatedAt: stamped
             )
             manifest.favorites.append(entry)
         }
@@ -499,6 +594,7 @@ public actor OfflineEmoteSetEngine {
         MainThreadGuard.assertOffMain()
         await ensureLoaded()
         let key = StreamAddress.canonicalKey(for: rawChannel)
+        let stamped = now()
         syncGeneration[key, default: 0] += 1
         syncTasks[key]?.cancel()
         syncTasks[key] = nil
@@ -507,6 +603,10 @@ public actor OfflineEmoteSetEngine {
         syncJobsByChannel[key] = nil
 
         manifest.favorites.removeAll { $0.channel == key }
+        if !key.isEmpty {
+            manifest.tombstones[key] = stamped
+        }
+        pruneExpiredTombstones(at: stamped)
         cachedSets.removeValue(forKey: key)
         try? FileManager.default.removeItem(at: setFileURL(for: key))
         saveManifest()
@@ -515,6 +615,242 @@ public actor OfflineEmoteSetEngine {
         totalDiskBytes = await emoteCache.prunePinned(keeping: keep)
         publish()
         return makeSnapshot()
+    }
+
+    // MARK: - cross-device sync
+
+    private static func epochMs(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+    }
+
+    private static func date(fromEpochMs ms: Int64) -> Date {
+        Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+
+    private func pruneExpiredTombstones(at reference: Date) {
+        manifest.tombstones = manifest.tombstones.filter { _, removedAt in
+            reference.timeIntervalSince(removedAt) <= Self.tombstoneTTL
+        }
+    }
+
+    /// Exports all local favourite streams and active unfavourite tombstones for `PUT /twitch/favorites`.
+    public func exportSyncRecords() async -> [SyncedTwitchFavorite] {
+        MainThreadGuard.assertOffMain()
+        await ensureLoaded()
+        let current = now()
+        pruneExpiredTombstones(at: current)
+
+        var out: [SyncedTwitchFavorite] = []
+        out.reserveCapacity(manifest.favorites.count + manifest.tombstones.count)
+        var activeKeys = Set<String>()
+        for fav in manifest.favorites {
+            activeKeys.insert(fav.channel)
+            out.append(
+                SyncedTwitchFavorite(
+                    channel: fav.channel,
+                    displayName: fav.displayName,
+                    platform: fav.platform,
+                    platformUserID: fav.platformUserID,
+                    addedAtMs: Self.epochMs(fav.addedAt),
+                    updatedAtMs: Self.epochMs(fav.updatedAt),
+                    removed: false
+                )
+            )
+        }
+        for (channel, removedAt) in manifest.tombstones where !activeKeys.contains(channel) {
+            out.append(
+                SyncedTwitchFavorite(
+                    channel: channel,
+                    displayName: StreamAddress.displayLabel(for: channel),
+                    platform: StreamAddress.platform(for: channel),
+                    platformUserID: nil,
+                    addedAtMs: 0,
+                    updatedAtMs: Self.epochMs(removedAt),
+                    removed: true
+                )
+            )
+        }
+        return out
+    }
+
+    /// Merges server-synced favourite records into local state using per-channel LWW timestamps.
+    /// Newly arrived favourites trigger offline 7TV emote syncing when `syncNew` and the current `PowerPolicy` allow.
+    @discardableResult
+    public func mergeRemoteFavorites(
+        _ remote: [SyncedTwitchFavorite],
+        credentials: TwitchCredentials? = nil,
+        syncNew: Bool = true
+    ) async -> FavoritesSyncMergeResult {
+        MainThreadGuard.assertOffMain()
+        await ensureLoaded()
+        let current = now()
+        pruneExpiredTombstones(at: current)
+
+        var remoteByChannel: [String: SyncedTwitchFavorite] = [:]
+        remoteByChannel.reserveCapacity(remote.count)
+        for item in remote {
+            let key = StreamAddress.canonicalKey(for: item.channel)
+            guard !key.isEmpty else { continue }
+            var normalized = item
+            normalized.channel = key
+            if let existing = remoteByChannel[key] {
+                if normalized.updatedAtMs >= existing.updatedAtMs {
+                    remoteByChannel[key] = normalized
+                }
+            } else {
+                remoteByChannel[key] = normalized
+            }
+        }
+
+        var changed = false
+        var localHadNewer = false
+        var addedChannels: [String] = []
+        var removedChannels: [String] = []
+
+        // Any local active favourite or non-expired tombstone missing on the server must be pushed.
+        for fav in manifest.favorites where remoteByChannel[fav.channel] == nil {
+            localHadNewer = true
+        }
+        for (key, _) in manifest.tombstones where remoteByChannel[key] == nil {
+            localHadNewer = true
+        }
+
+        for (key, rem) in remoteByChannel {
+            let remoteUpdatedDate = Self.date(fromEpochMs: rem.updatedAtMs)
+            if rem.removed, current.timeIntervalSince(remoteUpdatedDate) > Self.tombstoneTTL {
+                continue
+            }
+
+            let localIdx = manifest.favorites.firstIndex(where: { $0.channel == key })
+            let localTomb = manifest.tombstones[key]
+
+            if rem.removed {
+                if let idx = localIdx {
+                    let localMs = Self.epochMs(manifest.favorites[idx].updatedAt)
+                    if rem.updatedAtMs >= localMs {
+                        syncGeneration[key, default: 0] += 1
+                        syncTasks[key]?.cancel()
+                        syncTasks[key] = nil
+                        syncingChannels.remove(key)
+                        progressByChannel[key] = nil
+                        syncJobsByChannel[key] = nil
+                        manifest.favorites.remove(at: idx)
+                        cachedSets.removeValue(forKey: key)
+                        try? FileManager.default.removeItem(at: setFileURL(for: key))
+                        manifest.tombstones[key] = remoteUpdatedDate
+                        removedChannels.append(key)
+                        changed = true
+                    } else {
+                        localHadNewer = true
+                    }
+                } else if let tomb = localTomb {
+                    let tombMs = Self.epochMs(tomb)
+                    if rem.updatedAtMs > tombMs {
+                        manifest.tombstones[key] = remoteUpdatedDate
+                        changed = true
+                    } else if tombMs > rem.updatedAtMs {
+                        localHadNewer = true
+                    }
+                } else {
+                    manifest.tombstones[key] = remoteUpdatedDate
+                    changed = true
+                }
+            } else {
+                let remoteAddedDate = rem.addedAtMs > 0 ? Self.date(fromEpochMs: rem.addedAtMs) : remoteUpdatedDate
+                let resolvedName = rem.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? StreamAddress.displayLabel(for: key)
+                    : rem.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if let idx = localIdx {
+                    let localMs = Self.epochMs(manifest.favorites[idx].updatedAt)
+                    if rem.updatedAtMs > localMs {
+                        manifest.favorites[idx].updatedAt = remoteUpdatedDate
+                        if !resolvedName.isEmpty, manifest.favorites[idx].displayName != resolvedName {
+                            manifest.favorites[idx].displayName = resolvedName
+                        }
+                        if let uid = rem.platformUserID, !uid.isEmpty, manifest.favorites[idx].platformUserID != uid {
+                            manifest.favorites[idx].platformUserID = uid
+                        }
+                        if rem.addedAtMs > 0, rem.addedAtMs < Self.epochMs(manifest.favorites[idx].addedAt) {
+                            manifest.favorites[idx].addedAt = remoteAddedDate
+                        }
+                        changed = true
+                    } else {
+                        if localMs > rem.updatedAtMs {
+                            localHadNewer = true
+                        }
+                        if manifest.favorites[idx].platformUserID == nil, let uid = rem.platformUserID, !uid.isEmpty {
+                            manifest.favorites[idx].platformUserID = uid
+                            changed = true
+                        }
+                        if rem.addedAtMs > 0, rem.addedAtMs < Self.epochMs(manifest.favorites[idx].addedAt) {
+                            manifest.favorites[idx].addedAt = remoteAddedDate
+                            changed = true
+                        }
+                    }
+                } else if let tomb = localTomb {
+                    let tombMs = Self.epochMs(tomb)
+                    if rem.updatedAtMs > tombMs {
+                        manifest.tombstones.removeValue(forKey: key)
+                        let entry = FavoriteStream(
+                            channel: key,
+                            displayName: resolvedName,
+                            platform: StreamAddress.platform(for: key),
+                            platformUserID: rem.platformUserID,
+                            addedAt: remoteAddedDate,
+                            updatedAt: remoteUpdatedDate
+                        )
+                        manifest.favorites.append(entry)
+                        addedChannels.append(key)
+                        changed = true
+                    } else if tombMs > rem.updatedAtMs {
+                        localHadNewer = true
+                    }
+                } else {
+                    let entry = FavoriteStream(
+                        channel: key,
+                        displayName: resolvedName,
+                        platform: StreamAddress.platform(for: key),
+                        platformUserID: rem.platformUserID,
+                        addedAt: remoteAddedDate,
+                        updatedAt: remoteUpdatedDate
+                    )
+                    manifest.favorites.append(entry)
+                    addedChannels.append(key)
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            manifest.favorites.sort { lhs, rhs in
+                let lm = Self.epochMs(lhs.addedAt)
+                let rm = Self.epochMs(rhs.addedAt)
+                if lm != rm { return lm < rm }
+                return lhs.channel < rhs.channel
+            }
+            saveManifest()
+            if !removedChannels.isEmpty {
+                let keep = allReferencedURLs()
+                totalDiskBytes = await emoteCache.prunePinned(keeping: keep)
+            }
+            publish()
+        }
+
+        if syncNew, !addedChannels.isEmpty, powerPolicy.allowBackgroundEmoteSync {
+            for key in addedChannels {
+                if manifest.favorites.first(where: { $0.channel == key })?.supportsSevenTv == true {
+                    startSyncTask(for: key, credentials: credentials, force: false)
+                }
+            }
+        }
+
+        return FavoritesSyncMergeResult(
+            snapshot: makeSnapshot(),
+            localHadNewer: localHadNewer,
+            addedChannels: addedChannels,
+            removedChannels: removedChannels
+        )
     }
 
     /// Updates cached display name / platform user ID for a favourited stream when learned during live browsing/watching.

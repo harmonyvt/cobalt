@@ -258,6 +258,22 @@ struct TwitchWatchLayoutTests {
         #expect(!TwitchWatchLayout.shouldHideSystemOverlays(isFullscreen: false, buttonsVisible: false))
     }
 
+    @Test("chat only mode disables video players, bypasses tabletop deck, and keeps chat active")
+    func chatOnlyLayoutAndPlayerRules() {
+        #expect(!TwitchWatchLayout.shouldRunVideoPlayer(isChatOnly: true))
+        #expect(TwitchWatchLayout.shouldRunVideoPlayer(isChatOnly: false))
+
+        // Tabletop bottom control deck is only needed when video occupies the upper display half.
+        #expect(!TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: true, isVerticalFold: true, isChatOnly: true))
+        #expect(TwitchWatchLayout.usesTabletopBottomControlDeck(ownsGlassHUD: true, isVerticalFold: true, isChatOnly: false))
+
+        // Chat stays visible whenever the pane is open in Chat Only mode, and still suspends in bar / hidden states.
+        #expect(TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: false, isChatOnly: true))
+        #expect(TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: false, isFullscreen: true, isChatOnly: true))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: true, isPaneHidden: false, isFullscreen: false, isChatOnly: true))
+        #expect(!TwitchWatchLayout.shouldShowChat(isBar: false, isPaneHidden: true, isFullscreen: false, isChatOnly: true))
+    }
+
     @MainActor
     @Test("twitchFullscreenShowButtons defaults to true and persists across toggles")
     func fullscreenShowButtonsSettingPersists() {

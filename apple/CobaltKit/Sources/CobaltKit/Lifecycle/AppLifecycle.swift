@@ -40,6 +40,8 @@ public enum LifecycleEvent: Sendable, Equatable {
     case thermalChanged(ProcessInfo.ThermalState)
     case lowPowerModeChanged(Bool)
     case powerPreferenceChanged(PowerPreference)
+    /// Twitch watch entered or exited zero-video Chat Only mode (allows animated emotes during `.serious` thermal).
+    case chatOnlyChanged(Bool)
     /// Mac: Cmd-H / the app was hidden, and shown again.
     case hidden
     case unhidden
@@ -55,6 +57,8 @@ public struct LifecycleSnapshot: Sendable, Equatable {
     public var isLowPowerMode: Bool
     /// User-selected power preference from Settings (`Auto`, `Standard`, `Low Power`, `Extreme Low Power`).
     public var powerPreference: PowerPreference
+    /// True when the active Twitch session is in zero-video Chat Only mode.
+    public var isChatOnly: Bool
     /// Resolved power/thermal policy derived from `powerPreference`, `thermal`, `isLowPowerMode`, and `memoryPressure`.
     public var power: PowerPolicy
 
@@ -63,18 +67,21 @@ public struct LifecycleSnapshot: Sendable, Equatable {
         memoryPressure: Bool = false,
         thermal: ProcessInfo.ThermalState = .nominal,
         isLowPowerMode: Bool = false,
-        powerPreference: PowerPreference = .auto
+        powerPreference: PowerPreference = .auto,
+        isChatOnly: Bool = false
     ) {
         self.phase = phase
         self.memoryPressure = memoryPressure
         self.thermal = thermal
         self.isLowPowerMode = isLowPowerMode
         self.powerPreference = powerPreference
+        self.isChatOnly = isChatOnly
         self.power = PowerPolicy.resolve(
             preference: powerPreference,
             thermal: thermal,
             isLowPowerMode: isLowPowerMode,
-            memoryPressure: memoryPressure
+            memoryPressure: memoryPressure,
+            chatOnlyActive: isChatOnly
         )
     }
 
@@ -159,12 +166,15 @@ public enum LifecycleRules {
             next.isLowPowerMode = enabled
         case .powerPreferenceChanged(let preference):
             next.powerPreference = preference
+        case .chatOnlyChanged(let active):
+            next.isChatOnly = active
         }
         next.power = PowerPolicy.resolve(
             preference: next.powerPreference,
             thermal: next.thermal,
             isLowPowerMode: next.isLowPowerMode,
-            memoryPressure: next.memoryPressure
+            memoryPressure: next.memoryPressure,
+            chatOnlyActive: next.isChatOnly
         )
         // Repeats (a second "did become active", the same thermal state) are not delivered, but a memory warning always is.
         let deliver = next != s || event == .memoryWarning || event == .willTerminate
@@ -243,7 +253,7 @@ public final class AppLifecycle {
         let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
         let storedPref = (AppGroup.defaults().string(forKey: Settings.powerPreferenceKey)
             ?? UserDefaults.standard.string(forKey: Settings.powerPreferenceKey))
-            .flatMap(PowerPreference.init(rawValue:)) ?? .auto
+            .flatMap(PowerPreference.init(rawValue:)) ?? Settings.defaultPowerPreference
         var seeded = snapshot
         seeded.thermal = state
         seeded.isLowPowerMode = lpm
@@ -252,7 +262,8 @@ public final class AppLifecycle {
             preference: seeded.powerPreference,
             thermal: seeded.thermal,
             isLowPowerMode: seeded.isLowPowerMode,
-            memoryPressure: seeded.memoryPressure
+            memoryPressure: seeded.memoryPressure,
+            chatOnlyActive: seeded.isChatOnly
         )
         if seeded != snapshot {
             snapshot = seeded

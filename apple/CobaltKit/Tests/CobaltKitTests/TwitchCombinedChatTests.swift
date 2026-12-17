@@ -521,6 +521,56 @@ struct TwitchDualComposerTargetAndLimiterTests {
         #expect(model.isTargetOutOfFocus)
     }
 
+    @Test func focusChangeCanPreserveAllMergedFilterForAppleTV() {
+        let model = TwitchCombinedChatModel(
+            assetCache: TwitchChatAssetCache(),
+            sendLimiter: TwitchChatSendLimiter(minimumGap: .zero))
+        model.configureChannelsWithoutEngines(["nyaphelia", "yawn"], focusedChannel: "nyaphelia")
+
+        #expect(model.filter == .all)
+        #expect(model.focusedChannel == "nyaphelia")
+
+        // Apple TV in merged All mode shifts spotlight focus without switching the chat filter away from All.
+        model.setFocusedChannel("yawn", followFilter: false)
+        #expect(model.focusedChannel == "yawn")
+        #expect(model.filter == .all)
+        #expect(model.composerTarget == .channel("yawn"))
+    }
+
+    @Test func seedInitialSnapshotKeepsLinesPopulatedAcrossSingleToMultiPromotionWithoutDuplicates() {
+        let model = TwitchCombinedChatModel(
+            assetCache: TwitchChatAssetCache(),
+            sendLimiter: TwitchChatSendLimiter(minimumGap: .zero))
+        model.configureChannelsWithoutEngines(["alpha", "beta"], focusedChannel: "alpha")
+
+        let l1 = TwitchChatLine(
+            id: "m1", channel: "alpha", kind: .message, login: "alice", displayName: "Alice",
+            color: nil, badges: [], fragments: [.text("hello")], timestamp: Date(timeIntervalSince1970: 10),
+            mentionsMe: false, mine: false, replyTo: nil)
+        let l2 = TwitchChatLine(
+            id: "m2", channel: "alpha", kind: .message, login: "bob", displayName: "Bob",
+            color: nil, badges: [], fragments: [.text("world")], timestamp: Date(timeIntervalSince1970: 11),
+            mentionsMe: false, mine: false, replyTo: nil)
+        let seeded = TwitchChatSnapshot(
+            channel: "alpha", status: .joined(canSend: true), lines: [l1, l2], version: 9, linesVersion: 4)
+
+        model.seedInitialSnapshot(seeded)
+        #expect(model.visibleLines.map(\.id) == ["m1", "m2"])
+        #expect(model.channelStatus["alpha"] == .connecting)
+
+        // Fresh multi-stream engine emits version 1 containing existing lines plus a new line m3.
+        let l3 = TwitchChatLine(
+            id: "m3", channel: "alpha", kind: .message, login: "carol", displayName: "Carol",
+            color: nil, badges: [], fragments: [.text("fresh")], timestamp: Date(timeIntervalSince1970: 12),
+            mentionsMe: false, mine: false, replyTo: nil)
+        let liveSnap = TwitchChatSnapshot(
+            channel: "alpha", status: .joined(canSend: true), lines: [l1, l2, l3], version: 1, linesVersion: 1)
+        model.ingest(liveSnap)
+
+        #expect(model.visibleLines.map(\.id) == ["m1", "m2", "m3"])
+        #expect(model.channelStatus["alpha"] == .joined(canSend: true))
+    }
+
     @Test func sendingToBothStaggersViaSharedLimiterAndRespectsWindowLimits() async {
         let clock = LockedClock()
         let recordedWaits = LockedRecorder<Duration>()
