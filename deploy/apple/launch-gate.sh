@@ -190,10 +190,14 @@ XML
         echo "launch-gate.sh: no Developer ID identity; unsigned, the launch may wait on the keychain prompt" >&2
     fi
 
-    # Unsandboxed the caches folder is ~/Library/Caches itself (no bundle id folder); sandboxed it is in the container.
+    # Unsandboxed (Developer ID signed above), the caches folder is ~/Library/Caches itself (no bundle id folder).
+    # Only touch the sandbox container when the build was left sandboxed, since macOS App Data TCC blocks touching
+    # the installed sandboxed app's container from an unsandboxed shell.
     local markers=("$HOME/Library/Caches/$MARKER"
-                   "$HOME/Library/Caches/$BUNDLE_ID/$MARKER"
-                   "$HOME/Library/Containers/$BUNDLE_ID/Data/Library/Caches/$MARKER")
+                   "$HOME/Library/Caches/$BUNDLE_ID/$MARKER")
+    if [ -z "$id" ]; then
+        markers+=("$HOME/Library/Containers/$BUNDLE_ID/Data/Library/Caches/$MARKER")
+    fi
     rm -f "${markers[@]}"
     pkill -f "$bin" 2>/dev/null || true
 
