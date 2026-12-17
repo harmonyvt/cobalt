@@ -195,6 +195,8 @@ export const PATHS: string[] = [
     "/live/other",
     // Apple TV multi-stream handoff (pending queue fallback)
     "/tv/handoff",
+    // Cross-device favourite live streams sync
+    "/twitch/favorites",
     // added with the MCP server (section 35): the JSON-RPC endpoint and its upload links (a forged one, a malformed one)
     "/mcp",
     `/mcp/upload/eyJrIjoia2V5LTEiLCJ0IjoiQUFBQUFBQUFBQUFBQUFBQSIsImUiOjF9.${"A".repeat(43)}`,

@@ -1006,6 +1006,16 @@ enum Endpoints {
         APIEndpoint(op: "tv.handoff.delete", method: "DELETE", path: "/tv/handoff", auth: .key)
     }
 
+    /// `GET /twitch/favorites` (op `twitch.favorites.get`, auth key): Read synced favourite live channels (and recent removal tombstones) for cross-device sync.
+    static func twitchFavoritesGet() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "twitch.favorites.get", method: "GET", path: "/twitch/favorites", auth: .key)
+    }
+
+    /// `PUT /twitch/favorites` (op `twitch.favorites.put`, auth key): Merge local favourite live channels and tombstones into cross-device synced favourites.
+    static func twitchFavoritesPut() -> APIEndpoint<APIUntyped> {
+        APIEndpoint(op: "twitch.favorites.put", method: "PUT", path: "/twitch/favorites", auth: .key)
+    }
+
     /// `GET /capabilities` (op `capabilities`, auth open): What this server can do (GET /capabilities).
     static func capabilities() -> APIEndpoint<APIUntyped> {
         APIEndpoint(op: "capabilities", method: "GET", path: "/capabilities", auth: .open)

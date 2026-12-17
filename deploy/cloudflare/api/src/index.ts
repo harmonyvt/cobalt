@@ -43,6 +43,7 @@ import { editsRecover, kickRenderers, type RendererNamespace } from "./edits";
 import { handleChatBudgetRoute, isChatBudgetRoute } from "./registry/budget";
 import { handleChatPendingRoute, isChatPendingRoute } from "./registry/pending";
 import { handleTVHandoffRoute, isTVHandoffRoute } from "./tv-handoff";
+import { handleTwitchFavoritesRoute, isTwitchFavoritesRoute } from "./twitch-favorites";
 export { ModelRelay } from "./model-relay";
 export { EditRenderer } from "./edit-renderer";
 // The yt-dlp box (APP-API-CONTRACT.md section 49): the studio save's second downloader.
@@ -422,6 +423,10 @@ export class CobaltContainer extends Container<Env> {
         // Pending Apple TV multi-stream handoff (10-minute TTL): DO storage only, never the container.
         if (isTVHandoffRoute(new URL(request.url).pathname)) {
             return handleTVHandoffRoute(this.ctx.storage, request, Date.now());
+        }
+        // Cross-device favourite live streams sync: DO storage only, never the container.
+        if (isTwitchFavoritesRoute(new URL(request.url).pathname)) {
+            return handleTwitchFavoritesRoute(this.ctx.storage, request, Date.now());
         }
         // The chat AI's daily caps (section 33.8): DO storage only.
         if (isChatBudgetRoute(new URL(request.url).pathname)) {

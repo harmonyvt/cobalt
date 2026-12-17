@@ -13177,6 +13177,56 @@
         }
       }
     },
+    "/twitch/favorites": {
+      "get": {
+        "operationId": "twitch.favorites.get",
+        "summary": "Read synced favourite live channels (and recent removal tombstones) for cross-device sync.",
+        "tags": [
+          "twitch"
+        ],
+        "responses": {
+          "default": {
+            "description": "JSON, as the contract describes"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "durable_object",
+          "cors": true,
+          "no_store": true,
+          "ai": "hidden"
+        }
+      },
+      "put": {
+        "operationId": "twitch.favorites.put",
+        "summary": "Merge local favourite live channels and tombstones into cross-device synced favourites.",
+        "tags": [
+          "twitch"
+        ],
+        "responses": {
+          "default": {
+            "description": "JSON, as the contract describes"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "durable_object",
+          "cors": true,
+          "no_store": true,
+          "ai": "hidden"
+        }
+      }
+    },
     "/unkernel/assets/{name}": {
       "get": {
         "operationId": "unkernel.asset",
