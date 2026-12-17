@@ -551,8 +551,11 @@ struct TwitchDualComposerTargetAndLimiterTests {
             id: "m2", channel: "alpha", kind: .message, login: "bob", displayName: "Bob",
             color: nil, badges: [], fragments: [.text("world")], timestamp: Date(timeIntervalSince1970: 11),
             mentionsMe: false, mine: false, replyTo: nil)
-        let seeded = TwitchChatSnapshot(
-            channel: "alpha", status: .joined(canSend: true), lines: [l1, l2], version: 9, linesVersion: 4)
+        var seeded = TwitchChatSnapshot(channel: "alpha")
+        seeded.status = .joined(canSend: true)
+        seeded.lines = [l1, l2]
+        seeded.version = 9
+        seeded.linesVersion = 4
 
         model.seedInitialSnapshot(seeded)
         #expect(model.visibleLines.map(\.id) == ["m1", "m2"])
@@ -563,8 +566,11 @@ struct TwitchDualComposerTargetAndLimiterTests {
             id: "m3", channel: "alpha", kind: .message, login: "carol", displayName: "Carol",
             color: nil, badges: [], fragments: [.text("fresh")], timestamp: Date(timeIntervalSince1970: 12),
             mentionsMe: false, mine: false, replyTo: nil)
-        let liveSnap = TwitchChatSnapshot(
-            channel: "alpha", status: .joined(canSend: true), lines: [l1, l2, l3], version: 1, linesVersion: 1)
+        var liveSnap = TwitchChatSnapshot(channel: "alpha")
+        liveSnap.status = .joined(canSend: true)
+        liveSnap.lines = [l1, l2, l3]
+        liveSnap.version = 1
+        liveSnap.linesVersion = 1
         model.ingest(liveSnap)
 
         #expect(model.visibleLines.map(\.id) == ["m1", "m2", "m3"])

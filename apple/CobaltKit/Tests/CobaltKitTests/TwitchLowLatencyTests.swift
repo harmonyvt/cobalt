@@ -1421,9 +1421,9 @@ struct TwitchNativeEngineTests {
         #expect(!events.contains(where: { if case .failed = $0 { return true } else { return false } }))
     }
 
-    @Test func videoRendererTransfersSafelyBetweenEnginesWithoutSynchronizerException() async {
-        let layer = await MainActor.run { AVSampleBufferDisplayLayer() }
-        let box = await MainActor.run { TwitchVideoRendererBox(layer.sampleBufferRenderer) }
+    @Test @MainActor func videoRendererTransfersSafelyBetweenEnginesWithoutSynchronizerException() async {
+        let layer = AVSampleBufferDisplayLayer()
+        let box = TwitchVideoRendererBox(layer.sampleBufferRenderer)
 
         let engine1 = TwitchNativeEngine()
         let engine2 = TwitchNativeEngine()

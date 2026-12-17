@@ -748,60 +748,65 @@ struct TwitchStreamPage: View {
             }
             .duoVisibilityPriority(isDualStream ? .low : .automatic)
 
+            watchSecondaryToolbarItems
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var watchSecondaryToolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .automatic) {
+            DuoToolbarButton(
+                title: Copy.Twitch.fullscreenEnter,
+                systemImage: Symbol.Twitch.fullscreenEnter
+            ) {
+                enterFullscreen()
+            }
+            .accessibilityIdentifier("twitch.toolbar.fullscreen")
+        }
+        .duoVisibilityPriority(.low)
+
+        if !isDualStream {
             ToolbarItem(placement: .automatic) {
+                let fav = store.isFavorite(login)
                 DuoToolbarButton(
-                    title: Copy.Twitch.fullscreenEnter,
-                    systemImage: Symbol.Twitch.fullscreenEnter
+                    title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
+                    systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
                 ) {
-                    enterFullscreen()
+                    toggleFavorite(login)
                 }
-                .accessibilityIdentifier("twitch.toolbar.fullscreen")
+                .accessibilityIdentifier("twitch.toolbar.favourite")
             }
             .duoVisibilityPriority(.low)
+        }
 
-            if !isDualStream {
-                ToolbarItem(placement: .automatic) {
-                    let fav = store.isFavorite(login)
-                    DuoToolbarButton(
-                        title: fav ? Copy.Twitch.unfavourite : Copy.Twitch.favourite,
-                        systemImage: fav ? Symbol.Twitch.favouriteFilled : Symbol.Twitch.favourite
-                    ) {
-                        toggleFavorite(login)
-                    }
-                    .accessibilityIdentifier("twitch.toolbar.favourite")
-                }
-                .duoVisibilityPriority(.low)
+        ToolbarItem(placement: .automatic) {
+            let draftsTitle = clipStore.drafts.isEmpty
+                ? Copy.Twitch.drafts
+                : "\(Copy.Twitch.drafts) (\(clipStore.drafts.count))"
+            DuoToolbarButton(
+                title: draftsTitle,
+                systemImage: Symbol.Twitch.drafts
+            ) {
+                showingDrafts = true
             }
+            .badge(clipStore.unreadCount > 0 ? clipStore.unreadCount : clipStore.drafts.count)
+            .accessibilityIdentifier("twitch.toolbar.drafts")
+        }
+        .duoVisibilityPriority(.low)
 
+        if (isDualStream || !host.canCaptureLocally) && store.canClip {
             ToolbarItem(placement: .automatic) {
-                let draftsTitle = clipStore.drafts.isEmpty
-                    ? Copy.Twitch.drafts
-                    : "\(Copy.Twitch.drafts) (\(clipStore.drafts.count))"
-                DuoToolbarButton(
-                    title: draftsTitle,
-                    systemImage: Symbol.Twitch.drafts
-                ) {
-                    showingDrafts = true
+                DuoToolbarButton(title: Copy.Twitch.clip, systemImage: Symbol.Twitch.clip) {
+                    makeClip()
                 }
-                .badge(clipStore.unreadCount > 0 ? clipStore.unreadCount : clipStore.drafts.count)
-                .accessibilityIdentifier("twitch.toolbar.drafts")
+                .disabled(offline || store.clipState == .making)
+                .accessibilityIdentifier("twitch.toolbar.clip")
             }
             .duoVisibilityPriority(.low)
+        }
 
-            if (isDualStream || !host.canCaptureLocally) && store.canClip {
-                ToolbarItem(placement: .automatic) {
-                    DuoToolbarButton(title: Copy.Twitch.clip, systemImage: Symbol.Twitch.clip) {
-                        makeClip()
-                    }
-                    .disabled(offline || store.clipState == .making)
-                    .accessibilityIdentifier("twitch.toolbar.clip")
-                }
-                .duoVisibilityPriority(.low)
-            }
-
-            DuoOverflowToolbarMenu(Copy.Media.more) {
-                watchOverflowMenuContent(includeDrafts: false)
-            }
+        DuoOverflowToolbarMenu(Copy.Media.more) {
+            watchOverflowMenuContent(includeDrafts: false)
         }
     }
 
