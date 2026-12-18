@@ -10,8 +10,11 @@ extension Copy {
         // MARK: search
 
         static let searchPrompt = "tags, like hatsune_miku umbrella"
-        static func tagsUsed(_ n: Int) -> String { "tags \(n) of \(BooruQuery.maxTags)" }
+        static let popularSearchPrompt = "one tag, like hatsune_miku"
+        static func tagsUsed(_ n: Int) -> String { tagsUsed(n, max: BooruQuery.maxTags) }
+        static func tagsUsed(_ n: Int, max: Int) -> String { "tags \(n) of \(max)" }
         static let tooManyTags = "danbooru takes 2 tags per search. take one out."
+        static let tooManyPopularTags = "popular takes 1 tag with a sort. take one out."
         static func hidden(_ n: Int) -> String { n == 1 ? "1 hidden by your filters" : "\(n) hidden by your filters" }
         static let loading = "loading…"
         static let empty = "nothing here"
@@ -22,14 +25,56 @@ extension Copy {
         static let tapToShow = "tap to show"
         static let more = "load more"
         static let dropped = "danbooru's 2-tag limit left out the order; filters still apply."
-        static func failure(_ code: String) -> String {
+        static func failure(_ code: String, feed: BooruFeed = .browse) -> String {
             switch code {
-            case "error.booru.too_many_tags": return tooManyTags
+            case "error.booru.too_many_tags": return feed == .popular ? tooManyPopularTags : tooManyTags
             case "error.booru.busy": return busy
             case "error.network": return "you're offline"
             default: return failed
             }
         }
+
+        // MARK: feeds, periods and daily viewed (72.13)
+
+        static func feed(_ f: BooruFeed) -> String {
+            switch f {
+            case .browse: return "browse"
+            case .popular: return "popular"
+            case .viewed: return "viewed"
+            }
+        }
+        static let period = "time"
+        static let allTime = "all time"
+        static func period(_ p: BooruPeriod) -> String {
+            switch p {
+            case .day: return "today"
+            case .week: return "week"
+            case .month: return "month"
+            }
+        }
+        static func metric(_ m: BooruPopularMetric) -> String {
+            switch m {
+            case .score: return "score"
+            case .favs: return "favourites"
+            }
+        }
+        static let prevDay = "previous day"
+        static let nextDay = "next day"
+        static let viewedSiteWide = "site-wide · general only"
+        static func viewedDateTitle(daysAgo: Int) -> String {
+            let short = BooruViewedDate.shortLabel(daysAgo: daysAgo)
+            if daysAgo == 0 { return "\(short) · today" }
+            if daysAgo == 1 { return "\(short) · yesterday" }
+            return short
+        }
+        static func viewedSummary(kept: Int, total: Int) -> String {
+            let hidden = max(0, total - kept)
+            return "\(kept) general in top \(total) · \(hidden) hidden"
+        }
+        static let viewedEmpty = "no general posts in this day's top 100"
+        static let viewedEmptyHint = "step back a day, or check popular today below."
+        static let popularToday = "popular today"
+        static func rank(_ n: Int) -> String { "#\(n)" }
 
         // MARK: filters
 

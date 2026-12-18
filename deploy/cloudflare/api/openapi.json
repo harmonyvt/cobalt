@@ -3442,6 +3442,110 @@
         }
       }
     },
+    "/booru/viewed": {
+      "get": {
+        "operationId": "booru.viewed",
+        "summary": "Danbooru's single-day most viewed posts under this key's filters (GET /booru/viewed).",
+        "tags": [
+          "booru"
+        ],
+        "responses": {
+          "200": {
+            "description": "success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "const": "success"
+                    },
+                    "level": {
+                      "type": "string",
+                      "const": "g",
+                      "description": "g general, the only level there is"
+                    },
+                    "date": {
+                      "type": "string",
+                      "description": "YYYY-MM-DD in Danbooru's America/New_York timezone"
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "how many posts Danbooru's daily viewed list held before filtering"
+                    },
+                    "posts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BooruPost"
+                      }
+                    },
+                    "ranks": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "description": "1-based position of each kept post in Danbooru's daily top-100 viewed list"
+                    },
+                    "hidden": {
+                      "type": "object",
+                      "properties": {
+                        "level": {
+                          "type": "integer"
+                        },
+                        "theme": {
+                          "type": "integer"
+                        },
+                        "blacklist": {
+                          "type": "integer"
+                        },
+                        "refine": {
+                          "type": "integer"
+                        },
+                        "blocked": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "level",
+                        "theme",
+                        "blacklist",
+                        "refine",
+                        "blocked"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "level",
+                    "date",
+                    "total",
+                    "posts",
+                    "ranks",
+                    "hidden"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-cobalt": {
+          "auth": "key",
+          "runs": "worker",
+          "cors": true,
+          "no_store": true,
+          "input": "read by the handler",
+          "ai": "hidden"
+        }
+      }
+    },
     "/capabilities": {
       "get": {
         "operationId": "capabilities",

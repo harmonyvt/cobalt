@@ -14,10 +14,13 @@ import {
     BooruError,
     LEVELS,
     ORDERS,
+    PERIODS,
     readSettings,
     searchPosts,
     THEME_MODES,
     THEMES,
+    VIEWED_DATE_RE,
+    viewedPosts,
     writeSettings,
     type BooruSettings,
 } from "../../booru";
@@ -87,7 +90,15 @@ const SearchQuery = z.object({
     tags: z.string().max(200).optional().default(""),
     page: z.coerce.number().int().min(1).max(1000).optional().default(1),
     order: z.enum(ORDERS as unknown as ["new", "popular", "score", "favs", "random"]).optional().default("new"),
+    period: z.enum(PERIODS as unknown as ["day", "week", "month"]).optional(),
     level: LegacyLevel.optional(),
+    min_score: z.coerce.number().int().min(-100).max(100000).optional(),
+    media: z.enum(["image", "animated", "video"]).optional(),
+    shape: z.enum(["tall", "square", "wide"]).optional(),
+});
+
+const ViewedQuery = z.object({
+    date: z.string().regex(VIEWED_DATE_RE).optional(),
     min_score: z.coerce.number().int().min(-100).max(100000).optional(),
     media: z.enum(["image", "animated", "video"]).optional(),
     shape: z.enum(["tall", "square", "wide"]).optional(),
@@ -134,6 +145,28 @@ export const BOORU_OPS = [
             guard(async () => {
                 const settings = await readSettings(ctx.db, ctx.keyId!);
                 return ok(await searchPosts(fetchFn, settings, input));
+            }),
+    }),
+    defineOp({
+        ...base,
+        name: "booru.viewed",
+        route: { method: "GET", path: "/booru/viewed" },
+        input: ViewedQuery,
+        http: (ctx: OpContext) => Object.fromEntries(ctx.query),
+        output: z.object({
+            status: Status,
+            level: Level,
+            date: z.string().describe("YYYY-MM-DD in Danbooru's America/New_York timezone"),
+            total: z.number().int().describe("how many posts Danbooru's daily viewed list held before filtering"),
+            posts: z.array(PostShape),
+            ranks: z.array(z.number().int()).describe("1-based position of each kept post in Danbooru's daily top-100 viewed list"),
+            hidden: z.object({ level: z.number().int(), theme: z.number().int(), blacklist: z.number().int(), refine: z.number().int(), blocked: z.number().int() }),
+        }),
+        ai: { tier: "hidden", summary: "Danbooru's single-day most viewed posts under this key's filters (GET /booru/viewed)." },
+        handler: (ctx, input) =>
+            guard(async () => {
+                const settings = await readSettings(ctx.db, ctx.keyId!);
+                return ok(await viewedPosts(fetchFn, settings, input, ctx.now()));
             }),
     }),
     defineOp({

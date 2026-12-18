@@ -21,10 +21,23 @@ struct BooruScreen: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                searchField
-                if searchFocused, !store.suggestions.isEmpty { suggestions }
-                chips
-                if !store.dropped.isEmpty, store.query.order != .new { notice(Copy.Booru.dropped, symbol: Symbol.Booru.filters) }
+                feedSwitcher
+                switch store.feed {
+                case .browse:
+                    searchField(prompt: Copy.Booru.searchPrompt, maxTags: BooruQuery.maxTags(for: .browse))
+                    if searchFocused, !store.suggestions.isEmpty { suggestions }
+                    browseChips
+                    if !store.dropped.isEmpty, store.query.order != .new { notice(Copy.Booru.dropped, symbol: Symbol.Booru.filters) }
+                case .popular:
+                    searchField(prompt: Copy.Booru.popularSearchPrompt, maxTags: BooruQuery.maxTags(for: .popular))
+                    if searchFocused, !store.suggestions.isEmpty { suggestions }
+                    popularChips
+                    if !store.dropped.isEmpty { notice(Copy.Booru.dropped, symbol: Symbol.Booru.filters) }
+                case .viewed:
+                    viewedDateBar
+                    mediaChipsRow
+                    viewedMeta
+                }
                 content
             }
             .padding(.horizontal, 12)
@@ -45,20 +58,64 @@ struct BooruScreen: View {
             }
         }
         .task {
-            text = store.query.tags
+            syncText()
             await store.load()
         }
-        // a tag picked on a post's page searches from there: the field follows the store's search
-        .onChange(of: store.query.tags) { _, tags in text = tags }
+        // a tag picked on a post's page searches from there: the field follows the store's active feed
+        .onChange(of: store.query.tags) { _, tags in
+            if store.feed == .browse { text = tags }
+        }
+        .onChange(of: store.popularTags) { _, tags in
+            if store.feed == .popular { text = tags }
+        }
+        .onChange(of: store.feed) { _, _ in
+            store.clearSuggestions()
+            searchFocused = false
+            syncText()
+        }
+    }
+
+    private func syncText() {
+        switch store.feed {
+        case .browse: text = store.query.tags
+        case .popular: text = store.popularTags
+        case .viewed: text = ""
+        }
+    }
+
+    // MARK: feed switcher (72.13)
+
+    private var feedSwitcher: some View {
+        HStack(spacing: 3) {
+            ForEach(BooruFeed.allCases, id: \.self) { f in
+                let on = store.feed == f
+                Button {
+                    Task { await store.selectFeed(f) }
+                } label: {
+                    Text(Copy.Booru.feed(f))
+                        .font(CobaltType.caption)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 34)
+                        .foregroundStyle(on ? CobaltColor.onText : CobaltColor.caption)
+                        .background(on ? CobaltColor.text : Color.clear, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("booru.feed.\(f.rawValue)")
+            }
+        }
+        .padding(3)
+        .background(CobaltColor.surface, in: Capsule())
     }
 
     // MARK: search
 
-    private var searchField: some View {
+    private func searchField(prompt: String, maxTags: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: Symbol.Booru.search).foregroundStyle(CobaltColor.caption)
-                TextField(Copy.Booru.searchPrompt, text: $text)
+                TextField(prompt, text: $text)
                     .textFieldStyle(.plain)
                     .font(CobaltType.body)
                     .autocorrectionDisabled()
@@ -68,7 +125,9 @@ struct BooruScreen: View {
                     .submitLabel(.search)
                     #endif
                     .onSubmit(runSearch)
-                    .onChange(of: text) { _, now in Task { await store.suggest(now) } }
+                    .onChange(of: text) { _, now in
+                        if searchFocused { Task { await store.suggest(now) } }
+                    }
                 if !text.isEmpty {
                     Button(Copy.Booru.close, systemImage: Symbol.Booru.clear) {
                         text = ""
@@ -83,9 +142,11 @@ struct BooruScreen: View {
             .frame(minHeight: Metrics.hit)
             .background(CobaltColor.surface, in: Capsule())
             let n = BooruQuery(tags: text).tagList.count
-            Text(n > BooruQuery.maxTags ? Copy.Booru.tooManyTags : Copy.Booru.tagsUsed(n))
+            let over = n > maxTags
+            let overCopy = store.feed == .popular ? Copy.Booru.tooManyPopularTags : Copy.Booru.tooManyTags
+            Text(over ? overCopy : Copy.Booru.tagsUsed(n, max: maxTags))
                 .font(CobaltType.captionSmall)
-                .foregroundStyle(n > BooruQuery.maxTags ? CobaltColor.errorText : CobaltColor.caption)
+                .foregroundStyle(over ? CobaltColor.errorText : CobaltColor.caption)
                 .padding(.leading, 14)
         }
     }
@@ -118,14 +179,19 @@ struct BooruScreen: View {
     private func runSearch() {
         store.clearSuggestions()
         searchFocused = false
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if store.feed == .popular {
+            Task { await store.setPopular(tags: trimmed) }
+            return
+        }
         var q = store.query
-        q.tags = text.trimmingCharacters(in: .whitespaces)
+        q.tags = trimmed
         Task { await store.search(q) }
     }
 
-    // MARK: chips
+    // MARK: chips & viewed controls
 
-    private var chips: some View {
+    private var browseChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 Menu {
@@ -137,18 +203,127 @@ struct BooruScreen: View {
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
-                ForEach(BooruMedia.allCases, id: \.self) { m in
-                    Button {
-                        var q = store.query
-                        q.media = q.media == m ? nil : m
-                        Task { await store.search(q) }
+                if let period = store.query.period {
+                    Menu {
+                        Picker(Copy.Booru.period, selection: periodBinding) {
+                            Text(Copy.Booru.allTime).tag(BooruPeriod?.none)
+                            ForEach(BooruPeriod.allCases, id: \.self) { Text(Copy.Booru.period($0)).tag(BooruPeriod?.some($0)) }
+                        }
                     } label: {
-                        BooruChip(text: Copy.Booru.media(m), dot: nil, on: store.query.media == m)
+                        BooruChip(text: Copy.Booru.period(period), dot: nil, on: true)
                     }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                }
+                mediaChipButtons
+            }
+        }
+    }
+
+    private var popularChips: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(BooruPeriod.allCases, id: \.self) { p in
+                        Button {
+                            Task { await store.setPopular(period: p) }
+                        } label: {
+                            BooruChip(text: Copy.Booru.period(p), dot: nil, on: store.popularPeriod == p)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("booru.period.\(p.rawValue)")
+                    }
+                    Menu {
+                        Picker(Copy.Booru.order, selection: popularMetricBinding) {
+                            ForEach(BooruPopularMetric.allCases, id: \.self) { Text(Copy.Booru.metric($0)).tag($0) }
+                        }
+                    } label: {
+                        BooruChip(text: Copy.Booru.metric(store.popularMetric), dot: CobaltColor.focus, on: false)
+                    }
+                    .menuStyle(.button)
                     .buttonStyle(.plain)
                 }
             }
+            mediaChipsRow
         }
+    }
+
+    private var mediaChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                mediaChipButtons
+            }
+        }
+    }
+
+    private var mediaChipButtons: some View {
+        ForEach(BooruMedia.allCases, id: \.self) { m in
+            Button {
+                var q = store.query
+                q.media = q.media == m ? nil : m
+                Task { await store.search(q) }
+            } label: {
+                BooruChip(text: Copy.Booru.media(m), dot: nil, on: store.query.media == m)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var viewedDateBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                Task { await store.stepViewedDay(1) }
+            } label: {
+                Image(systemName: Symbol.Booru.prev)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(CobaltColor.text)
+            .accessibilityLabel(Copy.Booru.prevDay)
+            .accessibilityIdentifier("booru.viewed.prev")
+
+            Spacer(minLength: 4)
+
+            Text(Copy.Booru.viewedDateTitle(daysAgo: store.viewedDaysAgo))
+                .font(CobaltType.caption)
+                .foregroundStyle(CobaltColor.text)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await store.stepViewedDay(-1) }
+            } label: {
+                Image(systemName: Symbol.Booru.next)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(store.viewedDaysAgo == 0 ? CobaltColor.disabledInk.opacity(0.45) : CobaltColor.text)
+            .disabled(store.viewedDaysAgo == 0)
+            .accessibilityLabel(Copy.Booru.nextDay)
+            .accessibilityIdentifier("booru.viewed.next")
+        }
+        .padding(.horizontal, 6)
+        .frame(minHeight: Metrics.hit)
+        .background(CobaltColor.surface, in: Capsule())
+    }
+
+    private var viewedMeta: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(Copy.Booru.viewedSiteWide)
+                .font(CobaltType.captionSmall)
+                .foregroundStyle(CobaltColor.caption)
+            if store.phase == .loaded, store.viewedTotal > 0 {
+                Text(Copy.Booru.viewedSummary(kept: store.posts.count, total: store.viewedTotal))
+                    .font(CobaltType.captionSmall)
+                    .foregroundStyle(CobaltColor.caption)
+            }
+        }
+        .padding(.leading, 4)
     }
 
     private var orderBinding: Binding<BooruOrder> {
@@ -156,6 +331,20 @@ struct BooruScreen: View {
             var q = store.query
             q.order = o
             Task { await store.search(q) }
+        })
+    }
+
+    private var periodBinding: Binding<BooruPeriod?> {
+        Binding(get: { store.query.period }, set: { p in
+            var q = store.query
+            q.period = p
+            Task { await store.search(q) }
+        })
+    }
+
+    private var popularMetricBinding: Binding<BooruPopularMetric> {
+        Binding(get: { store.popularMetric }, set: { m in
+            Task { await store.setPopular(metric: m) }
         })
     }
 
@@ -179,11 +368,11 @@ struct BooruScreen: View {
         switch store.phase {
         case .idle:
             loadingLine
-        case .loading where store.posts.isEmpty:
+        case .loading where store.posts.isEmpty && store.viewedFallbackPosts.isEmpty:
             loadingLine
         case .failed(let code):
             VStack(spacing: 10) {
-                Text(Copy.Booru.failure(code)).font(CobaltType.body).foregroundStyle(CobaltColor.caption)
+                Text(Copy.Booru.failure(code, feed: store.feed)).font(CobaltType.body).foregroundStyle(CobaltColor.caption)
                     .multilineTextAlignment(.center)
                 if code != "error.booru.too_many_tags" {
                     Button(Copy.Booru.retry, systemImage: Symbol.Booru.retry) { Task { await store.reload() } }
@@ -193,7 +382,9 @@ struct BooruScreen: View {
             .padding(.top, 30)
             .frame(maxWidth: .infinity)
         default:
-            if store.posts.isEmpty {
+            if store.feed == .viewed {
+                viewedContent
+            } else if store.posts.isEmpty {
                 VStack(spacing: 4) {
                     Text(Copy.Booru.empty).font(CobaltType.bodyMedium)
                     Text(Copy.Booru.emptyHint).font(CobaltType.caption).foregroundStyle(CobaltColor.caption)
@@ -206,20 +397,64 @@ struct BooruScreen: View {
         }
     }
 
+    private var viewedContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if store.posts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Copy.Booru.viewedEmpty).font(CobaltType.bodyMedium)
+                    Text(Copy.Booru.viewedEmptyHint).font(CobaltType.caption).foregroundStyle(CobaltColor.caption)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: Metrics.radius))
+            } else {
+                DuoAdaptiveGrid(minItemWidth: tier == .compact ? 108 : 150, spacing: 4) {
+                    ForEach(store.posts) { post in
+                        tile(for: post, rank: store.viewedRanks[post.id], stat: nil)
+                    }
+                }
+            }
+            if !store.viewedFallbackPosts.isEmpty {
+                Divider().overlay(CobaltColor.hairline).padding(.top, 2)
+                Button {
+                    Task { await store.jumpToPopularToday() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: Symbol.Booru.popularJump)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CobaltColor.caption)
+                        Text(Copy.Booru.popularToday)
+                            .font(CobaltType.caption)
+                            .foregroundStyle(CobaltColor.text)
+                        Spacer(minLength: 4)
+                        Image(systemName: Symbol.Booru.next)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CobaltColor.caption)
+                    }
+                    .padding(.horizontal, 2)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("booru.viewed.popularToday")
+
+                DuoAdaptiveGrid(minItemWidth: tier == .compact ? 108 : 150, spacing: 4) {
+                    ForEach(store.viewedFallbackPosts) { post in
+                        tile(for: post, rank: nil, stat: (symbol: Symbol.Booru.score, text: Copy.Booru.score(post.score)))
+                    }
+                }
+            }
+        }
+    }
+
     private var grid: some View {
         VStack(spacing: 12) {
             DuoAdaptiveGrid(minItemWidth: tier == .compact ? 108 : 150, spacing: 4) {
                 ForEach(store.posts) { post in
-                    BooruTile(post: post, covered: post.blur && !store.revealed.contains(post.id)) {
-                        if post.blur && !store.revealed.contains(post.id) {
-                            store.reveal(post.id)
-                        } else {
-                            pane?.open(.booruPost(post.id))
+                    tile(for: post, rank: nil, stat: popularStat(for: post))
+                        .onAppear {
+                            if post.id == store.posts.last?.id { Task { await store.loadMore() } }
                         }
-                    }
-                    .onAppear {
-                        if post.id == store.posts.last?.id { Task { await store.loadMore() } }
-                    }
                 }
             }
             if store.hidden.byFilters > 0 {
@@ -230,6 +465,24 @@ struct BooruScreen: View {
             } else if store.nextPage != nil {
                 Button(Copy.Booru.more) { Task { await store.loadMore() } }
                     .buttonStyle(.cobaltSecondary(fullWidth: false, compact: true))
+            }
+        }
+    }
+
+    private func popularStat(for post: BooruPost) -> (symbol: String, text: String)? {
+        guard store.feed == .popular else { return nil }
+        switch store.popularMetric {
+        case .score: return (symbol: Symbol.Booru.score, text: Copy.Booru.score(post.score))
+        case .favs: return (symbol: Symbol.Booru.favs, text: Copy.Booru.favs(post.favs))
+        }
+    }
+
+    private func tile(for post: BooruPost, rank: Int?, stat: (symbol: String, text: String)?) -> some View {
+        BooruTile(post: post, covered: post.blur && !store.revealed.contains(post.id), rank: rank, stat: stat) {
+            if post.blur && !store.revealed.contains(post.id) {
+                store.reveal(post.id)
+            } else {
+                pane?.open(.booruPost(post.id))
             }
         }
     }
@@ -271,6 +524,8 @@ enum BooruTagColor {
 struct BooruTile: View {
     let post: BooruPost
     let covered: Bool
+    var rank: Int? = nil
+    var stat: (symbol: String, text: String)? = nil
     let tap: () -> Void
 
     var body: some View {
@@ -296,6 +551,30 @@ struct BooruTile: View {
                                 .font(CobaltType.captionSmall)
                                 .foregroundStyle(CobaltColor.badgeInk)
                         }
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if let rank {
+                        Text(Copy.Booru.rank(rank))
+                            .font(CobaltType.badge)
+                            .foregroundStyle(CobaltColor.badgeInk)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(CobaltColor.badgeBack, in: Capsule())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if let stat {
+                        HStack(spacing: 3) {
+                            Image(systemName: stat.symbol).font(.system(size: 9, weight: .semibold))
+                            Text(stat.text).font(CobaltType.badge)
+                        }
+                        .foregroundStyle(CobaltColor.badgeInk)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(CobaltColor.badgeBack, in: Capsule())
+                        .padding(6)
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {

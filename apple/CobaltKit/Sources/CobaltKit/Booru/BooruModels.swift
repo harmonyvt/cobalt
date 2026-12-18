@@ -24,6 +24,37 @@ public enum BooruThemeMode: String, Sendable, Codable, CaseIterable {
     case show, blur, hide
 }
 
+/// Which feed the booru screen is showing (APP-API-CONTRACT 72.13).
+public enum BooruFeed: String, Sendable, Codable, CaseIterable {
+    case browse, popular, viewed
+}
+
+/// Time window for popular / score / favourites searches (`age:<1d|1w|1mo>`).
+public enum BooruPeriod: String, Sendable, Codable, CaseIterable {
+    case day, week, month
+
+    /// Danbooru's `age:` metatag (unlimited: does not count against the 2-tag anonymous limit).
+    public var danbooruTag: String {
+        switch self {
+        case .day: return "age:<1d"
+        case .week: return "age:<1w"
+        case .month: return "age:<1mo"
+        }
+    }
+}
+
+/// How the popular feed ranks posts within a period.
+public enum BooruPopularMetric: String, Sendable, Codable, CaseIterable {
+    case score, favs
+
+    public var order: BooruOrder {
+        switch self {
+        case .score: return .score
+        case .favs: return .favs
+        }
+    }
+}
+
 public enum BooruOrder: String, Sendable, Codable, CaseIterable {
     case new, popular, score, favs, random
 
@@ -36,6 +67,12 @@ public enum BooruOrder: String, Sendable, Codable, CaseIterable {
         case .favs: return "order:favcount"
         case .random: return "order:random"
         }
+    }
+
+    /// Danbooru's `order:rank` hardcodes `created_at >= 2.days.ago`; over an explicit period, `order:score` ranks the full window.
+    func danbooruTag(for period: BooruPeriod?) -> String? {
+        if self == .popular, period != nil { return "order:score" }
+        return danbooruTag
     }
 }
 
@@ -261,7 +298,7 @@ public struct BooruPage: Sendable, Equatable, Decodable {
     public var posts: [BooruPost]
     public var hidden: BooruHidden
     public var nextPage: Int?
-    /// Extras Danbooru's 2-tag limit did not take ("order", "rating"); the server filtered anyway.
+    /// Extras Danbooru's 2-tag limit did not take ("order", "period", "rating"); the server filtered anyway.
     public var dropped: [String]
 
     public init(level: BooruLevel, posts: [BooruPost], hidden: BooruHidden = BooruHidden(), nextPage: Int? = nil, dropped: [String] = []) {
@@ -270,6 +307,65 @@ public struct BooruPage: Sendable, Equatable, Decodable {
         self.hidden = hidden
         self.nextPage = nextPage
         self.dropped = dropped
+    }
+}
+
+/// One single-day slice of Danbooru's most viewed posts (`/explore/posts/viewed.json`, APP-API-CONTRACT 72.13).
+public struct BooruViewedPage: Sendable, Equatable {
+    public var level: BooruLevel
+    /// Calendar day in Danbooru's timezone (`YYYY-MM-DD`, America/New_York).
+    public var date: String
+    /// How many posts Danbooru returned before Cobalt's general-only filter (typically 100).
+    public var total: Int
+    public var posts: [BooruPost]
+    /// 1-based position of each surviving post in Danbooru's daily top-100 viewed list, keyed by post id.
+    public var ranks: [Int: Int]
+    public var hidden: BooruHidden
+
+    public init(
+        level: BooruLevel, date: String, total: Int, posts: [BooruPost],
+        ranks: [Int: Int] = [:], hidden: BooruHidden = BooruHidden()
+    ) {
+        self.level = level
+        self.date = date
+        self.total = total
+        self.posts = posts
+        self.ranks = ranks
+        self.hidden = hidden
+    }
+}
+
+/// Date helpers in Danbooru's site timezone (`America/New_York`), which Reportbooru uses for daily view rankings.
+public enum BooruViewedDate {
+    private static let monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+    public static var calendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York") ?? TimeZone(secondsFromGMT: 0)!
+        return cal
+    }
+
+    /// `YYYY-MM-DD` for `daysAgo` (0 = today on Danbooru, 1 = yesterday).
+    public static func dateString(daysAgo: Int, now: Date = Date()) -> String {
+        let cal = calendar
+        let target = cal.date(byAdding: .day, value: -max(0, daysAgo), to: now) ?? now
+        let c = cal.dateComponents([.year, .month, .day], from: target)
+        let y = c.year ?? 2026
+        let m = c.month ?? 1
+        let d = c.day ?? 1
+        let mm = m < 10 ? "0\(m)" : "\(m)"
+        let dd = d < 10 ? "0\(d)" : "\(d)"
+        return "\(y)-\(mm)-\(dd)"
+    }
+
+    /// Lowercase short label like `"dec 17"` for `daysAgo`.
+    public static func shortLabel(daysAgo: Int, now: Date = Date()) -> String {
+        let cal = calendar
+        let target = cal.date(byAdding: .day, value: -max(0, daysAgo), to: now) ?? now
+        let c = cal.dateComponents([.month, .day], from: target)
+        let m = max(1, min(12, c.month ?? 1))
+        let d = c.day ?? 1
+        return "\(monthNames[m - 1]) \(d)"
     }
 }
 
@@ -292,19 +388,29 @@ public struct BooruSuggestion: Sendable, Equatable, Decodable, Identifiable {
     static func isBlocked(_ name: String) -> Bool { blocked.contains { name == $0 || name.hasPrefix($0 + "_") } }
 }
 
-/// One search: the owner's tags (at most 2), the order and the refinements.
+/// One search: the owner's tags (at most 2), the order, optional period and refinements.
 public struct BooruQuery: Sendable, Equatable {
     public static let maxTags = 2
 
+    public static func maxTags(for feed: BooruFeed) -> Int {
+        switch feed {
+        case .browse: return maxTags
+        case .popular: return 1
+        case .viewed: return 0
+        }
+    }
+
     public var tags: String
     public var order: BooruOrder
+    public var period: BooruPeriod?
     public var minScore: Int?
     public var media: BooruMedia?
     public var shape: BooruShape?
 
-    public init(tags: String = "", order: BooruOrder = .new, minScore: Int? = nil, media: BooruMedia? = nil, shape: BooruShape? = nil) {
+    public init(tags: String = "", order: BooruOrder = .new, period: BooruPeriod? = nil, minScore: Int? = nil, media: BooruMedia? = nil, shape: BooruShape? = nil) {
         self.tags = tags
         self.order = order
+        self.period = period
         self.minScore = minScore
         self.media = media
         self.shape = shape
@@ -325,6 +431,7 @@ public struct BooruQuery: Sendable, Equatable {
 
     func items(page: Int, level: BooruLevel?) -> [(String, String)] {
         var q: [(String, String)] = [("tags", tagList.joined(separator: " ")), ("page", String(page)), ("order", order.rawValue)]
+        if let period { q.append(("period", period.rawValue)) }
         if let level { q.append(("level", level.rawValue)) }
         if let minScore { q.append(("min_score", String(minScore))) }
         if let media { q.append(("media", media.rawValue)) }
@@ -337,6 +444,8 @@ public struct BooruQuery: Sendable, Equatable {
 /// `HTTPCobaltClient` conforms; any other client has no booru tab.
 public protocol BooruClient: Sendable {
     func booruPosts(_ query: BooruQuery, page: Int, level: BooruLevel?) async throws -> BooruPage
+    /// Single-day most viewed posts (`/explore/posts/viewed.json`), filtered server-side to general only (72.13).
+    func booruViewed(date: String?, refine: BooruQuery, level: BooruLevel?) async throws -> BooruViewedPage
     func booruAutocomplete(_ q: String) async throws -> [BooruSuggestion]
     func booruSettings() async throws -> BooruSettings
     func updateBooruSettings(_ patch: BooruSettingsPatch) async throws -> BooruSettings
@@ -378,12 +487,13 @@ extension HTTPCobaltClient: BooruClient {
     }
 
     public func booruPosts(_ query: BooruQuery, page: Int, level: BooruLevel?) async throws -> BooruPage {
-        // the owner's tags first; the order and the rating clause are extras, given up in that order when Danbooru refuses
-        // the tag count (anonymous searches take 2 tags). The server filters the page again either way.
+        // the owner's tags first; order, period and rating are extras, given up in that order when Danbooru refuses
+        // the tag count (anonymous searches take 2 tags; age: and rating: are unlimited). The server filters again either way.
         let clause = level ?? .general
         let ratings = BooruLevel.allCases.filter { $0 <= clause }.map(\.rawValue).joined(separator: ",")
         var extras: [(String, String)] = []
-        if let order = query.order.danbooruTag { extras.append(("order", order)) }
+        if let order = query.order.danbooruTag(for: query.period) { extras.append(("order", order)) }
+        if let period = query.period { extras.append(("period", period.danbooruTag)) }
         extras.append(("rating", "rating:\(ratings)"))
         var dropped: [String] = []
         var raw: [Any] = []
@@ -418,6 +528,38 @@ extension HTTPCobaltClient: BooruClient {
         let w = try await decodeBooru(Wire.self, req, body: try JSONSerialization.data(withJSONObject: json))
         let next = raw.count >= Self.danbooruPageLimit && page < 1000 ? page + 1 : nil
         return BooruPage(level: w.level, posts: w.posts, hidden: w.hidden, nextPage: next, dropped: dropped)
+    }
+
+    public func booruViewed(date: String?, refine: BooruQuery, level: BooruLevel?) async throws -> BooruViewedPage {
+        var items: [URLQueryItem] = []
+        if let date, !date.isEmpty { items.append(URLQueryItem(name: "date", value: date)) }
+        let (body, status) = try await Self.danbooruGet("explore/posts/viewed.json", items)
+        if status == 429 { throw CobaltError.api(code: "error.booru.busy", httpStatus: 429) }
+        guard (200..<300).contains(status), let raw = body as? [Any] else {
+            throw CobaltError.api(code: "error.booru.upstream", httpStatus: status == 0 ? 502 : status)
+        }
+        var rawRanks: [Int: Int] = [:]
+        var trimmed: [Any] = []
+        trimmed.reserveCapacity(raw.count)
+        for (idx, item) in raw.enumerated() {
+            guard let dict = item as? [String: Any] else { continue }
+            if let id = dict["id"] as? Int, rawRanks[id] == nil { rawRanks[id] = idx + 1 }
+            trimmed.append(dict.filter { Self.danbooruKeys.contains($0.key) })
+        }
+        var json: [String: Any] = ["posts": trimmed]
+        if let level { json["level"] = level.rawValue }
+        if let s = refine.minScore { json["min_score"] = s }
+        if let m = refine.media { json["media"] = m.rawValue }
+        if let s = refine.shape { json["shape"] = s.rawValue }
+        struct Wire: Decodable { var level: BooruLevel; var posts: [BooruPost]; var hidden: BooruHidden }
+        let req = try makeRequest("POST", "/booru/filter", keyed: true, timeout: 25)
+        let w = try await decodeBooru(Wire.self, req, body: try JSONSerialization.data(withJSONObject: json))
+        var keptRanks: [Int: Int] = [:]
+        for post in w.posts {
+            if let r = rawRanks[post.id] { keptRanks[post.id] = r }
+        }
+        let resolvedDate = (date?.isEmpty == false ? date! : BooruViewedDate.dateString(daysAgo: 0))
+        return BooruViewedPage(level: w.level, date: resolvedDate, total: raw.count, posts: w.posts, ranks: keptRanks, hidden: w.hidden)
     }
 
     public func booruAutocomplete(_ q: String) async throws -> [BooruSuggestion] {

@@ -141,4 +141,67 @@ import Testing
         sensitive.rating = .sensitive
         #expect(!store.allows(sensitive))
     }
+
+    @Test func periodAndViewedDateHelpers() {
+        #expect(BooruPeriod.day.danbooruTag == "age:<1d")
+        #expect(BooruPeriod.week.danbooruTag == "age:<1w")
+        #expect(BooruPeriod.month.danbooruTag == "age:<1mo")
+        #expect(BooruOrder.popular.danbooruTag(for: nil) == "order:rank")
+        #expect(BooruOrder.popular.danbooruTag(for: .week) == "order:score")
+        #expect(BooruOrder.favs.danbooruTag(for: .month) == "order:favcount")
+        #expect(BooruQuery.maxTags(for: .browse) == 2)
+        #expect(BooruQuery.maxTags(for: .popular) == 1)
+        #expect(BooruQuery.maxTags(for: .viewed) == 0)
+
+        let items = BooruQuery(tags: "miku", order: .score, period: .week).items(page: 1, level: .general)
+        #expect(items.contains { $0.0 == "period" && $0.1 == "week" })
+
+        // 2026-12-18T00:15:00Z is 2026-12-17 19:15 EST in Danbooru's America/New_York timezone
+        let instant = Date(timeIntervalSince1970: 1_797_552_900)
+        #expect(BooruViewedDate.dateString(daysAgo: 0, now: instant) == "2026-12-17")
+        #expect(BooruViewedDate.dateString(daysAgo: 1, now: instant) == "2026-12-16")
+        #expect(BooruViewedDate.shortLabel(daysAgo: 0, now: instant) == "dec 17")
+        #expect(BooruViewedDate.shortLabel(daysAgo: 1, now: instant) == "dec 16")
+    }
+
+    @MainActor @Test func storeSwitchesPopularAndViewedFeeds() async throws {
+        let model = AppModel.preview(.happy)
+        let store = model.booru
+        await store.load()
+        #expect(store.feed == .browse)
+
+        // Popular feed: 1 tag allowed, 2 tags rejected
+        await store.setPopular(period: .week, metric: .favs, tags: "hatsune_miku")
+        #expect(store.feed == .popular)
+        #expect(store.activeQuery.order == .favs)
+        #expect(store.activeQuery.period == .week)
+        #expect(store.phase == .loaded && !store.posts.isEmpty)
+
+        await store.setPopular(tags: "a b")
+        #expect(store.phase == .failed("error.booru.too_many_tags"))
+
+        // Viewed feed: single-day slice with original ranks + popular today fallback
+        await store.selectFeed(.viewed)
+        #expect(store.feed == .viewed)
+        #expect(store.phase == .loaded)
+        #expect(store.viewedTotal == 100)
+        #expect(store.posts.count == 2)
+        #expect(store.viewedRanks[store.posts[0].id] == 14)
+        #expect(store.viewedRanks[store.posts[1].id] == 63)
+        #expect(!store.viewedFallbackPosts.isEmpty)
+        let fallback = try #require(store.viewedFallbackPosts.first)
+        #expect(store.post(id: fallback.id) == fallback)
+
+        // Stepping back a day updates offset and keeps bounds
+        await store.stepViewedDay(1)
+        #expect(store.viewedDaysAgo == 1)
+        await store.stepViewedDay(-5)
+        #expect(store.viewedDaysAgo == 0)
+
+        // Jump to popular today switches cleanly
+        await store.jumpToPopularToday()
+        #expect(store.feed == .popular)
+        #expect(store.popularPeriod == .day)
+        #expect(store.popularTags.isEmpty)
+    }
 }

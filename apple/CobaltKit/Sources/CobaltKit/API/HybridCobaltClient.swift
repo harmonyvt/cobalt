@@ -1839,6 +1839,11 @@ public final class HybridCobaltClient: CobaltClient, EditorClient, RemoteFileReq
         return try await booru.booruPosts(query, page: page, level: level)
     }
 
+    public func booruViewed(date: String?, refine: BooruQuery, level: BooruLevel?) async throws -> BooruViewedPage {
+        guard let booru = remote as? any BooruClient else { throw PipelineFailure.unsupported }
+        return try await booru.booruViewed(date: date, refine: refine, level: level)
+    }
+
     public func booruAutocomplete(_ q: String) async throws -> [BooruSuggestion] {
         guard let booru = remote as? any BooruClient else { throw PipelineFailure.unsupported }
         return try await booru.booruAutocomplete(q)
