@@ -385,6 +385,8 @@ public struct TwitchChatLine: Sendable, Hashable, Identifiable {
     public var replyTo: Reply?
     /// Removed by a moderator (CLEARMSG / CLEARCHAT): drawn struck through.
     public var deleted: Bool = false
+    /// Non-nil for VOD chat replay messages: seconds elapsed from the start of the VOD.
+    public var vodOffsetSeconds: Double? = nil
 
     public struct Reply: Sendable, Hashable {
         public var login: String
@@ -411,7 +413,8 @@ public struct TwitchChatLine: Sendable, Hashable, Identifiable {
         mentionsMe: Bool,
         mine: Bool,
         replyTo: Reply?,
-        deleted: Bool = false
+        deleted: Bool = false,
+        vodOffsetSeconds: Double? = nil
     ) {
         self.id = id
         self.channel = channel.isEmpty ? "" : StreamAddress.canonicalKey(for: channel)
@@ -427,6 +430,7 @@ public struct TwitchChatLine: Sendable, Hashable, Identifiable {
         self.mine = mine
         self.replyTo = replyTo
         self.deleted = deleted
+        self.vodOffsetSeconds = vodOffsetSeconds
     }
 
     /// Splits `.text` fragments into word tokens once when constructing or updating a line.

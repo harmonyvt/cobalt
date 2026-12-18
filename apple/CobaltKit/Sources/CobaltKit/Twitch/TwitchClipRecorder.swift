@@ -1112,7 +1112,11 @@ public actor TwitchClipRecorder {
         let mins = secs / 60
         let rem = secs % 60
         let clock = String(format: "%d:%02d", mins, rem)
-        return kind == .clip ? "\(channel) · \(secs) s clip" : "\(channel) · \(clock) recording"
+        switch kind {
+        case .clip: return "\(channel) · \(secs) s clip"
+        case .recording: return "\(channel) · \(clock) recording"
+        case .vodClip: return "\(channel) · \(secs) s vod clip"
+        }
     }
 
     private static func mintDraftID() -> String {

@@ -52,6 +52,8 @@ struct AppShell: View {
     @State private var dropTargeted = false
     /// Two or more links pasted or dropped: the review sheet (CONTRACT-PARALLEL 4.5).
     @State private var review: PasteReviewRequest?
+    /// A single Twitch VOD link pasted or dropped: two-choice sheet (`watch vod` vs `save to library`).
+    @State private var pendingVODChoice: PendingVODChoice?
     @State private var width: CGFloat = 0
     /// The window's screen pane (apple/CONTRACT-PANE.md): one per scene, drawn by `PaneHost` around the tabs.
     @State private var pane = Pane()
@@ -119,7 +121,7 @@ struct AppShell: View {
             .overlay { if dropTargeted { dropHighlight } }
             #if os(iOS)
             .background { KeyboardShelfPublisher(store: model.store) }
-            .modifier(AlertsPromptPresenter(model: model, blocked: review != nil))
+            .modifier(AlertsPromptPresenter(model: model, blocked: review != nil || pendingVODChoice != nil))
             #endif
             .overlay(alignment: noticeAlignment) {
                 if let note {
@@ -193,6 +195,27 @@ struct AppShell: View {
                 } save: { urls in
                     finishReview(request, saving: urls)
                 }
+                .cobaltRoot(model: model)
+                .coversPane(pane)
+            }
+            .sheet(item: $pendingVODChoice) { choice in
+                TwitchVODLinkChooserSheet(
+                    vod: choice.vod,
+                    onWatch: {
+                        pendingVODChoice = nil
+                        model.openVOD(choice.vod)
+                    },
+                    onSave: {
+                        pendingVODChoice = nil
+                        PasteRouter.log(via: choice.via, found: 1, kept: 1, duplicates: 0, model: model)
+                        apply(PasteRouter.commitLinks([choice.url], via: choice.via, model: model), via: choice.via)
+                    },
+                    onClose: { pendingVODChoice = nil }
+                )
+                #if os(iOS)
+                .presentationDetents([.height(250), .medium])
+                .presentationDragIndicator(.visible)
+                #endif
                 .cobaltRoot(model: model)
                 .coversPane(pane)
             }
@@ -298,6 +321,8 @@ struct AppShell: View {
             review = request
         case .openedStream:
             break
+        case .chooseVOD(let url, let vod):
+            pendingVODChoice = PendingVODChoice(url: url, vod: vod, via: via)
         }
     }
 
@@ -650,6 +675,84 @@ struct AppShell: View {
         .opacity(0)
         .accessibilityHidden(true)
         #endif
+    }
+}
+
+private struct PendingVODChoice: Identifiable {
+    let id = UUID()
+    let url: URL
+    let vod: TwitchVODAddress
+    let via: JobVia
+}
+
+/// Compact Liquid Glass two-choice chooser presented when a Twitch VOD link is pasted or dropped into Capystore:
+/// honors `?t=` timestamps for `watch vod`, while keeping `save to library` one tap away.
+private struct TwitchVODLinkChooserSheet: View {
+    let vod: TwitchVODAddress
+    let onWatch: () -> Void
+    let onSave: () -> Void
+    let onClose: () -> Void
+
+    private var watchTitle: String {
+        if let start = vod.startSeconds, start > 0 {
+            return Copy.TwitchVOD.watchVODFrom(TwitchVODAddress.formatClock(start))
+        }
+        return Copy.TwitchVOD.watchVOD
+    }
+
+    private var subtitle: String {
+        if let start = vod.startSeconds, start > 0 {
+            return Copy.TwitchVOD.vodChooserSubtitleAt(TwitchVODAddress.formatClock(start))
+        }
+        return Copy.TwitchVOD.vodChooserSubtitle
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                Text(StreamPlatform.twitch.badgeMark)
+                    .font(CobaltType.badge)
+                    .fontWeight(.bold)
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(TwitchChatPalette.twitch, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityLabel(StreamPlatform.twitch.displayName)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vod.fallbackLabel)
+                        .font(CobaltType.bodySemibold)
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(CobaltType.captionSmall)
+                        .foregroundStyle(CobaltColor.caption)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                CloseButton(action: onClose)
+            }
+
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    Button(watchTitle, systemImage: Symbol.Twitch.vodPlay, action: onWatch)
+                        .buttonStyle(.cobaltPrimary(compact: true))
+                        .accessibilityIdentifier("twitch.vodChooser.watch")
+
+                    Button(Copy.TwitchVOD.saveToLibrary, systemImage: Symbol.save, action: onSave)
+                        .buttonStyle(.cobaltSecondary(compact: true))
+                        .accessibilityIdentifier("twitch.vodChooser.save")
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        #if os(macOS)
+        .frame(width: 360)
+        #endif
+        .background(CobaltColor.bg.ignoresSafeArea())
     }
 }
 

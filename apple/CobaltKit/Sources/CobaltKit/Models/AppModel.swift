@@ -141,6 +141,8 @@ public final class AppModel {
     public let sevenTv: SevenTvStore
     /// The twitch tab (APP-API-CONTRACT 70): live streams and their chat. Idle until `load()`.
     public let twitch: TwitchStore
+    /// Twitch VOD playback metadata, Continue Watching progress, synchronized 7TV chat replay, and VOD clip extraction.
+    public let twitchVOD: TwitchVODStore
     /// On-device Twitch stream clips, recordings, synced chat sidecars, and split-frame Studio drafts.
     public let twitchClips: TwitchClipDraftStore
     /// The booru tab (APP-API-CONTRACT 72): Danbooru under this device's level and filters. Idle until `load()`.
@@ -321,6 +323,7 @@ public final class AppModel {
         self.account = AccountStore(context: context)
         self.sevenTv = SevenTvStore(context: context)
         self.twitch = TwitchStore(context: context)
+        self.twitchVOD = TwitchVODStore(isPreview: context.isPreview)
         self.twitchClips = TwitchClipDraftStore(context: context)
         self.booru = BooruStore(context: context)
         self.capabilities = context.capabilities

@@ -110,6 +110,55 @@ public actor TwitchDirectory {
             id: u.id, login: u.login, displayName: u.displayName ?? u.login, avatar: u.profileImageUrl.flatMap(URL.init(string:)))
     }
 
+    /// Lists a broadcaster's videos (`archive`, `highlight`, or `upload`) via Helix `/videos` (no extra OAuth scopes).
+    public func videos(
+        userID: String,
+        type: TwitchVODBroadcastType = .archive,
+        first: Int = 24
+    ) async -> [TwitchVODInfo] {
+        let count = String(max(1, min(100, first)))
+        let page: HelixWire.Page<HelixWire.Video>? = await helix(
+            "videos",
+            query: [("user_id", userID), ("type", type.helixValue), ("first", count)]
+        )
+        return (page?.data ?? []).map { v in
+            let thumb = v.thumbnailUrl?
+                .replacingOccurrences(of: "%{width}", with: "640")
+                .replacingOccurrences(of: "%{height}", with: "360")
+                .replacingOccurrences(of: "{width}", with: "640")
+                .replacingOccurrences(of: "{height}", with: "360")
+            let muted = (v.mutedSegments ?? []).compactMap { seg -> TwitchVODMutedSegment? in
+                guard let offset = seg.offset, let dur = seg.duration, dur > 0 else { return nil }
+                return TwitchVODMutedSegment(offset: offset, duration: dur)
+            }
+            let login = (v.userLogin ?? "").lowercased()
+            return TwitchVODInfo(
+                id: v.id,
+                title: v.title ?? "vod #\(v.id)",
+                description: v.description,
+                channelID: v.userId ?? userID,
+                channelLogin: login,
+                channelDisplayName: v.userName ?? login,
+                broadcastType: TwitchVODBroadcastType(wireValue: v.type ?? type.rawValue),
+                durationSeconds: v.duration.flatMap(TwitchVODAddress.parseTimestamp) ?? 0,
+                viewCount: v.viewCount ?? 0,
+                createdAt: (v.createdAt ?? v.publishedAt).flatMap(TwitchHLSParser.parseISO8601),
+                thumbnailURL: thumb.flatMap(URL.init(string:)),
+                mutedSegments: muted
+            )
+        }
+    }
+
+    /// Resolves `login` to a broadcaster ID and fetches their videos via Helix.
+    public func videos(
+        login: String,
+        type: TwitchVODBroadcastType = .archive,
+        first: Int = 24
+    ) async -> [TwitchVODInfo] {
+        guard let info = await channel(login: login) else { return [] }
+        return await videos(userID: info.id, type: type, first: first)
+    }
+
     /// Makes a clip of the last seconds of `broadcasterID`'s stream (`clips:edit`) and waits until Twitch has it (up to
     /// about 20 s). The clip's page, ready to save; nil when Twitch refused or it never appeared.
     public func makeClip(broadcasterID: String) async -> URL? {

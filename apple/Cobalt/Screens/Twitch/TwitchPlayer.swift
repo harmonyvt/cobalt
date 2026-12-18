@@ -1662,6 +1662,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     func play(_ channel: String) {
+        TwitchVODPlayerHost.shared.stop()
         let c = TwitchEmbed.safe(channel)
         guard !c.isEmpty else { return }
         if isDualStream || activeChannels.count > 1 {
@@ -1841,6 +1842,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             demoteToSingle(keeping: normalized[0])
             return
         }
+        TwitchVODPlayerHost.shared.stop()
         if normalized.count == 2 {
             // If coming down from 3–4 streams where one of the 2 survivors lives in Slot C or D,
             // reconcile via zero-flash slot relocation before handing off to dual-stream mode.
@@ -2165,6 +2167,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             resumeChannels = [p, s]
             return
         }
+
+        TwitchVODPlayerHost.shared.stop()
 
         // Stop any extra slots (C/D) if transitioning down to 2 streams.
         stopExtraNative(slot: .c)
@@ -3623,6 +3627,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         secondaryHasPlaybackError = false
         secondaryVariants = []
         secondarySelectedVariantID = nil
+    }
+
+    /// Exposes the cached Twitch `auth-token` cookie for VOD resolution without duplicating WebKit XPC lookups.
+    func currentTwitchAuthToken() async -> String? {
+        await twitchAuthToken()
     }
 
     /// Reads Twitch's `auth-token` cookie from WebKit's persistent store without instantiating a `WKWebView`.

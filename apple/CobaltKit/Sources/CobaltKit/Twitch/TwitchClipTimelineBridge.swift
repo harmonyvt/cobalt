@@ -598,7 +598,10 @@ public enum TwitchClipTimelineBridge {
     ) -> EditTimeline {
         let shape: EditCanvas.Shape = draft.edit.orientation == .landscape ? .wide : .story
         let canvas = EditCanvas(shape: shape, resolution: .p1080, fps: fps)
-        let clipOut = max(EditValidation.minClipSeconds, min(EditValidation.maxSeconds, EditJSON.time(draft.duration)))
+        let trim = draft.edit.resolvedTrimRange(sourceDuration: draft.duration)
+        let clipIn = EditJSON.time(trim.start)
+        let clipDuration = max(EditValidation.minClipSeconds, min(EditValidation.maxSeconds, EditJSON.time(trim.end - trim.start)))
+        let clipOut = EditJSON.time(clipIn + clipDuration)
         let currentSlots = slots(for: draft.edit)
         let slotByRegion = Dictionary(uniqueKeysWithValues: currentSlots.map { ($0.region, $0) })
 
@@ -612,7 +615,7 @@ public enum TwitchClipTimelineBridge {
                 item: videoItemID,
                 lane: 0,
                 at: 0,
-                in: 0,
+                in: clipIn,
                 out: clipOut,
                 speed: 1,
                 crop: makeEditCrop(cropB),
@@ -636,7 +639,7 @@ public enum TwitchClipTimelineBridge {
                 item: videoItemID,
                 lane: 1,
                 at: 0,
-                in: 0,
+                in: clipIn,
                 out: clipOut,
                 speed: 1,
                 crop: makeEditCrop(cropA),
@@ -661,7 +664,7 @@ public enum TwitchClipTimelineBridge {
                 lane: 2,
                 at: 0,
                 in: 0,
-                out: clipOut,
+                out: clipDuration,
                 speed: 1,
                 crop: nil,
                 fit: .fit,

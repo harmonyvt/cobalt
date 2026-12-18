@@ -25,10 +25,13 @@ struct TwitchChatRow: View, Equatable {
     var tapToReply: Bool = false
     /// When true (e.g. chat scroll gesture in flight), pauses animated emotes without recreating row view state.
     var paused: Bool = false
+    /// Optional VOD timestamp label (`1:14:19`) drawn as a tappable seek chip before the chatter's badges/name.
+    var vodTimestamp: String? = nil
 
     var onReply: ((TwitchChatLine) -> Void)?
     var onAddEmote: ((ChatEmote) -> Void)?
     var onTapEmote: ((ChatEmote, [ChatEmote]) -> Void)?
+    var onTapTimestamp: (() -> Void)?
 
     nonisolated static func == (a: TwitchChatRow, b: TwitchChatRow) -> Bool {
         a.line == b.line
@@ -39,7 +42,9 @@ struct TwitchChatRow: View, Equatable {
             && a.avoidAccentHues == b.avoidAccentHues
             && a.tapToReply == b.tapToReply
             && a.paused == b.paused
+            && a.vodTimestamp == b.vodTimestamp
             && (a.onTapEmote != nil) == (b.onTapEmote != nil)
+            && (a.onTapTimestamp != nil) == (b.onTapTimestamp != nil)
     }
 
     @Environment(\.colorScheme) private var scheme
@@ -102,7 +107,25 @@ struct TwitchChatRow: View, Equatable {
                     .font(.system(size: 11))
                     .foregroundStyle(CobaltColor.caption)
                 }
-                message
+                if let vodTimestamp {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Button {
+                            onTapTimestamp?()
+                        } label: {
+                            Text(vodTimestamp)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(CobaltColor.caption)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("seek to \(vodTimestamp)")
+                        message
+                    }
+                } else {
+                    message
+                }
             }
             .padding(.leading, hasLeadingRail ? 11 : 8)
             .padding(.trailing, 8)

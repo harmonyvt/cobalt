@@ -76,6 +76,9 @@ enum ShareCopy {
     static let streamSaveToLibrary = "Save to Library"
     static let streamOpenRetry = "Tap below to open in Capystore"
     static let streamYouTubeSubtitle = "Watch live or save to your library"
+    static let streamWatchVOD = "Watch VOD"
+    static let streamVODSubtitle = "Watch with 7TV chat replay or save to your library"
+    static func streamVODSubtitleAt(_ clock: String) -> String { "Starts at \(clock) · watch with 7TV chat or save" }
 
     static func streamActiveSubtitle(platform: StreamPlatform, activeChannels: [String]) -> String {
         guard !activeChannels.isEmpty else { return "Live on \(platform.displayName)" }

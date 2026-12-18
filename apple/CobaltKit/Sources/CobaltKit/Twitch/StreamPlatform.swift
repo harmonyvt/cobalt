@@ -66,23 +66,47 @@ public enum YouTubeLiveTarget: Sendable, Hashable, Codable {
     case channelID(String)
 }
 
-/// Classification of a shared or pasted URL for live-stream handling vs normal media saving.
+/// Classification of a shared or pasted URL for live-stream / Twitch VOD handling vs normal media saving.
 public enum SharedStreamKind: Sendable, Hashable {
     /// Unambiguous live stream URL (Twitch channel, Kick channel, YouTube `/live/...`, `/@handle/live`, `/channel/UC.../live`).
     case live(StreamAddress)
     /// YouTube URL that could be either a live stream or a regular video to save
     /// (`youtube.com/watch?v=...`, `youtu.be/...`, `youtube.com/@handle`, `youtube.com/channel/UC...`).
     case ambiguousYouTube(StreamAddress)
+    /// Twitch VOD URL (`twitch.tv/videos/<id>`, `/<channel>/video/<id>`, `/<channel>/v/<id>`) that can either be
+    /// watched in Capystore with 7TV chat replay or saved to the library.
+    case twitchVOD(TwitchVODAddress)
 
     public var address: StreamAddress {
         switch self {
         case .live(let address), .ambiguousYouTube(let address):
             return address
+        case .twitchVOD(let vod):
+            return StreamAddress(platform: .twitch, identifier: vod.channelHint ?? vod.videoID)
         }
+    }
+
+    public var streamAddress: StreamAddress? {
+        switch self {
+        case .live(let address), .ambiguousYouTube(let address):
+            return address
+        case .twitchVOD:
+            return nil
+        }
+    }
+
+    public var vodAddress: TwitchVODAddress? {
+        if case .twitchVOD(let vod) = self { return vod }
+        return nil
     }
 
     public var isLive: Bool {
         if case .live = self { return true }
+        return false
+    }
+
+    public var isVOD: Bool {
+        if case .twitchVOD = self { return true }
         return false
     }
 }
@@ -351,15 +375,18 @@ public struct StreamAddress: Sendable, Hashable {
         }
 
         guard let comps = URLComponents(string: candidateString) else { return nil }
-        return classifyURLComponents(comps)?.address
+        return classifyURLComponents(comps)?.streamAddress
     }
 
     private static func classifyURLComponents(_ comps: URLComponents) -> SharedStreamKind? {
         guard let host = comps.host?.lowercased(), !host.isEmpty else { return nil }
         let pathParts = comps.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
 
-        // Twitch URLs (excludes clips.twitch.tv, VODs /videos/..., /<user>/clip/..., /<user>/videos, etc.)
+        // Twitch URLs (live channels + VODs; excludes clips.twitch.tv, /<user>/clip/..., /<user>/videos tab, collections)
         if twitchLiveHosts.contains(host) {
+            if let url = comps.url, let vod = TwitchVODAddress.parse(url: url) {
+                return .twitchVOD(vod)
+            }
             guard let first = pathParts.first?.lowercased() else { return nil }
             if first == "popout" {
                 guard pathParts.count >= 2 else { return nil }
@@ -369,8 +396,7 @@ public struct StreamAddress: Sendable, Hashable {
             }
             guard !twitchReservedPaths.contains(first), isValidTwitchLogin(first) else { return nil }
             // Only bare `/<channel>` or `/<channel>/home` are live channel pages; subpaths like
-            // `/<channel>/clip/...`, `/<channel>/videos`, `/<channel>/video/...`, `/<channel>/v/...`
-            // are VODs/clips/tabs that should not hijack normal media saving.
+            // `/<channel>/clip/...` or `/<channel>/videos` should not hijack normal media saving.
             if pathParts.count > 1 {
                 guard pathParts.count == 2, pathParts[1].lowercased() == "home" else { return nil }
             }

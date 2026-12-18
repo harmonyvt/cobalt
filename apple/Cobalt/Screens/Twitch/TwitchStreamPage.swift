@@ -59,6 +59,7 @@ struct TwitchStreamPage: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var choosingTV = false
+    @State private var browsingChannelVODs = false
     @State private var streamPickerMode: StreamPickerMode?
     @State private var showingDrafts = false
     @State private var editingDraftID: String?
@@ -380,6 +381,21 @@ struct TwitchStreamPage: View {
             TwitchTVSheet(context: makeTVHandoffContext())
             #if os(iOS)
                 .presentationDetents([.medium, .large])
+            #endif
+        }
+        .sheet(isPresented: $browsingChannelVODs) {
+            TwitchChannelVODsSheet(
+                model: model,
+                channelLogin: StreamAddress.parse(login)?.identifier ?? login,
+                channelDisplayName: primaryDisplayName
+            ) { info in
+                browsingChannelVODs = false
+                let resume = model.twitchVOD.savedPosition(for: info.id)
+                model.twitchVOD.prepareOpen(TwitchVODAddress(videoID: info.id, startSeconds: resume))
+                pane.open(.twitchVOD(info.id))
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
             #endif
         }
     }
@@ -878,6 +894,11 @@ struct TwitchStreamPage: View {
                 }
                 .disabled(store.offlineEmotes.isSyncing(login))
             }
+            if StreamAddress.platform(for: login) == .twitch {
+                Button(Copy.TwitchVOD.pastBroadcasts, systemImage: Symbol.Twitch.vod) {
+                    browsingChannelVODs = true
+                }
+            }
             Divider()
             Button(Copy.Twitch.putOnTV, systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.appleTV : Symbol.Twitch.tv) {
                 choosingTV = true
@@ -1038,6 +1059,11 @@ struct TwitchStreamPage: View {
                     store.syncFavoriteEmotes(channel: login, force: true)
                 }
                 .disabled(store.offlineEmotes.isSyncing(login))
+            }
+            if StreamAddress.platform(for: login) == .twitch {
+                Button(Copy.TwitchVOD.pastBroadcasts, systemImage: Symbol.Twitch.vod) {
+                    browsingChannelVODs = true
+                }
             }
             Divider()
             Button(Copy.Twitch.putOnTV, systemImage: tvHandoff.hasOnlineTV ? Symbol.Twitch.appleTV : Symbol.Twitch.tv) {
@@ -2816,6 +2842,11 @@ struct TwitchStreamPage: View {
             if fav {
                 out.append(PaneAction(Copy.Twitch.syncEmotes, systemImage: Symbol.Twitch.syncEmotes) {
                     store.syncFavoriteEmotes(channel: login, force: true)
+                })
+            }
+            if StreamAddress.platform(for: login) == .twitch {
+                out.append(PaneAction(Copy.TwitchVOD.pastBroadcasts, systemImage: Symbol.Twitch.vod) {
+                    browsingChannelVODs = true
                 })
             }
             out.append(PaneAction(isChatOnly ? Copy.Twitch.addChannel : Copy.Twitch.addSecondStream, systemImage: Symbol.Twitch.addStream) {

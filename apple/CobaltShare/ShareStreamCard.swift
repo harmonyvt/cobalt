@@ -18,8 +18,21 @@ struct ShareStreamCard: View {
 
     private var platform: StreamPlatform { match.address.platform }
 
+    private var titleText: String {
+        if let vod = match.vodAddress {
+            return vod.fallbackLabel
+        }
+        return match.address.displayLabel
+    }
+
     private var subtitle: String {
         if openFailed { return ShareCopy.streamOpenRetry }
+        if let vod = match.vodAddress {
+            if let start = vod.startSeconds, start > 0 {
+                return ShareCopy.streamVODSubtitleAt(TwitchVODAddress.formatClock(start))
+            }
+            return ShareCopy.streamVODSubtitle
+        }
         if match.canAddToStream {
             return ShareCopy.streamActiveSubtitle(platform: platform, activeChannels: match.activeChannels)
         }
@@ -30,7 +43,12 @@ struct ShareStreamCard: View {
     }
 
     private var primaryTitle: String {
-        match.kind.isLive ? ShareCopy.streamWatchNow : ShareCopy.streamWatchLive
+        if match.isVOD { return ShareCopy.streamWatchVOD }
+        return match.kind.isLive ? ShareCopy.streamWatchNow : ShareCopy.streamWatchLive
+    }
+
+    private var primaryIcon: String {
+        match.isVOD ? Symbol.Twitch.vodPlay : Symbol.Twitch.live
     }
 
     var body: some View {
@@ -38,7 +56,7 @@ struct ShareStreamCard: View {
             HStack(alignment: .center, spacing: 12) {
                 platformBadge
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(match.address.displayLabel)
+                    Text(titleText)
                         .font(CobaltType.bodySemibold)
                         .foregroundStyle(CobaltColor.text)
                         .lineLimit(1)
@@ -56,7 +74,7 @@ struct ShareStreamCard: View {
                 VStack(spacing: 10) {
                     if match.canAddToStream {
                         ButtonRow {
-                            Button(primaryTitle, systemImage: Symbol.Twitch.live) {
+                            Button(primaryTitle, systemImage: primaryIcon) {
                                 onWatch(.open)
                             }
                             .buttonStyle(.cobaltPrimary(compact: true))
@@ -67,7 +85,7 @@ struct ShareStreamCard: View {
                             .buttonStyle(.cobaltSecondary(compact: true))
                         }
                     } else {
-                        Button(primaryTitle, systemImage: Symbol.Twitch.live) {
+                        Button(primaryTitle, systemImage: primaryIcon) {
                             onWatch(.open)
                         }
                         .buttonStyle(.cobaltPrimary(compact: true))
@@ -155,6 +173,19 @@ struct ShareStreamCard: View {
             activeChannels: []
         ),
         openFailed: true,
+        onWatch: { _ in },
+        onSaveInstead: {},
+        close: {}
+    )
+}
+
+#Preview("stream · twitch vod") {
+    ShareStreamCard(
+        match: SharedStreamMatch(
+            url: URL(string: "https://www.twitch.tv/videos/2198765432?t=1h14m19s")!,
+            kind: .twitchVOD(TwitchVODAddress(videoID: "2198765432", startSeconds: 4459)),
+            activeChannels: []
+        ),
         onWatch: { _ in },
         onSaveInstead: {},
         close: {}

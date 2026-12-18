@@ -11,6 +11,7 @@ enum PasteRouter {
         case queued(message: String?, ids: [Job.ID])
         case review(PasteReviewRequest)
         case openedStream(StreamAddress)
+        case chooseVOD(url: URL, vod: TwitchVODAddress)
     }
 
     /// Returns an unambiguous live stream address when `items` contains no files and a single live-stream URL.
@@ -33,6 +34,26 @@ enum PasteRouter {
         return nil
     }
 
+    /// Returns a Twitch VOD URL + parsed address when `items` contains no files and a single Twitch VOD URL.
+    /// Triggers the two-choice glass sheet (`watch vod` vs `save to library`) so saving VODs stays accessible.
+    static func twitchVOD(in items: [PastedContent]) -> (url: URL, vod: TwitchVODAddress)? {
+        guard items.allSatisfy({ $0.fileURL == nil }) else { return nil }
+        let raw = text(of: items)
+        let links = LinkInfo.allLinks(in: raw, limit: 2)
+        if links.count == 1 {
+            if case .twitchVOD(let vod) = StreamAddress.classifySharedURL(links[0]) {
+                return (links[0], vod)
+            }
+            return nil
+        }
+        if links.isEmpty,
+           let bare = StreamAddress.extractSharedURL(from: raw),
+           case .twitchVOD(let vod) = StreamAddress.classifySharedURL(bare) {
+            return (bare, vod)
+        }
+        return nil
+    }
+
     static func plan(for items: [PastedContent], model: AppModel) -> MenuBarPastePlan {
         let files = items.compactMap(\.fileURL)
         let links = files.isEmpty ? LinkInfo.allLinks(in: text(of: items), limit: 1000) : []
@@ -43,6 +64,9 @@ enum PasteRouter {
         if let stream = liveStream(in: items) {
             model.openStream(stream, mode: .open)
             return .openedStream(stream)
+        }
+        if let (url, vod) = twitchVOD(in: items) {
+            return .chooseVOD(url: url, vod: vod)
         }
         let files = items.compactMap(\.fileURL)
         let source: PasteReviewRequest.Source = dropped ? .dropped : .clipboard

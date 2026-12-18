@@ -219,7 +219,7 @@ struct TwitchClipDraftsSheet: View {
                             .frame(width: 112, height: 64)
                             .clipShape(.rect(cornerRadius: 8))
 
-                        Text(Self.clock(draft.duration))
+                        Text(Self.clock(draft.effectiveDuration))
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
@@ -264,8 +264,8 @@ struct TwitchClipDraftsSheet: View {
                             .foregroundStyle(CobaltColor.caption)
                         Text("·")
                             .foregroundStyle(CobaltColor.caption.opacity(0.5))
-                        Text(draft.kind == .recording ? Copy.Twitch.draftKindRecording : Copy.Twitch.draftKindClip)
-                            .foregroundStyle(draft.kind == .recording ? TwitchClipPalette.recRed : CobaltColor.caption)
+                        Text(Self.kindLabel(for: draft.kind))
+                            .foregroundStyle(Self.kindColor(for: draft.kind))
                         if draft.chatLineCount > 0 {
                             Text("·")
                                 .foregroundStyle(CobaltColor.caption.opacity(0.5))
@@ -398,6 +398,22 @@ struct TwitchClipDraftsSheet: View {
             return "done"
         case .failed:
             return "failed"
+        }
+    }
+
+    static func kindLabel(for kind: TwitchClipKind) -> String {
+        switch kind {
+        case .clip: Copy.Twitch.draftKindClip
+        case .recording: Copy.Twitch.draftKindRecording
+        case .vodClip: Copy.TwitchVOD.draftKindVODClip
+        }
+    }
+
+    static func kindColor(for kind: TwitchClipKind) -> Color {
+        switch kind {
+        case .clip: CobaltColor.caption
+        case .recording: TwitchClipPalette.recRed
+        case .vodClip: TwitchChatPalette.twitch
         }
     }
 

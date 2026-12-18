@@ -400,4 +400,70 @@ extension Copy {
         }
         static let powerOverrideDetail = "ignoring battery and thermal limits so emotes and stream quality stay uncapped."
     }
+
+    /// Lowercase copy for Twitch VOD watching, synchronized 7TV chat replay, and Watch-First VOD clipping.
+    enum TwitchVOD {
+        static let vodBadge = "vod"
+        static let watchVOD = "watch vod"
+        static func watchVODFrom(_ clock: String) -> String { "watch vod · \(clock)" }
+        static let saveToLibrary = "save to library"
+        static let vodChooserSubtitle = "watch with 7tv chat replay or save to your library"
+        static func vodChooserSubtitleAt(_ clock: String) -> String { "starts at \(clock) · watch with 7tv chat or save" }
+        static let continueWatching = "continue watching"
+        static let removeContinue = "remove from continue watching"
+        static func resumeAt(_ clock: String) -> String { "resume · \(clock)" }
+        static let pastBroadcasts = "past broadcasts"
+        static let highlights = "highlights"
+        static let uploads = "uploads"
+        static let browseVODs = "past broadcasts"
+        static func channelVODsTitle(_ channel: String) -> String { "\(channel) · vods" }
+        static let noVODs = "no videos found"
+        static let loadingVOD = "loading vod…"
+        static let loadingVODs = "loading videos…"
+        static let audioMuted = "audio muted"
+        static let includesMutedAudio = "includes muted audio"
+        static let mutedAudioMenu = "muted audio"
+        static let chatReplay = "chat replay"
+        static let sevenTvBadge = "7tv"
+        static let synced = "synced"
+        static let jumpToPlayhead = "jump to playhead"
+        static let noChatReplay = "no chat replay for this vod"
+        static let currentCosmeticsNote = "emotes, badges, and paints reflect current 7tv settings."
+        static let clip30s = "clip 30s"
+        static let range = "range"
+        static let clipRange = "clip range"
+        static let markIn = "in"
+        static let markOut = "out"
+        static let preview = "preview"
+        static let stopPreview = "stop preview"
+        static func editClip(_ seconds: Int) -> String { "edit clip (\(seconds)s)" }
+        static let adjustRange = "adjust range"
+        static let chatPeaks = "chat peaks"
+        static let hypeLegend = "solid bars show replayed chat · dotted bars show samples · coral marks muted audio."
+        static let draftKindVODClip = "vod clip"
+        static let saveToPhotos = "save to photos"
+        static let shareClip = "share mp4…"
+        static let saveToFiles = "save to files…"
+        static let exportingLocal = "rendering clip…"
+        static let savedToPhotos = "saved to photos"
+        static let expandChat = "expand chat"
+        static let showControls = "show controls"
+        static let speed = "speed"
+        static let skipBack10 = "back 10s"
+        static let skipForward10 = "forward 10s"
+        static func broadcastType(_ type: TwitchVODBroadcastType) -> String {
+            switch type {
+            case .archive: return pastBroadcasts
+            case .highlight: return highlights
+            case .upload: return uploads
+            }
+        }
+        static func speedLabel(_ rate: Double) -> String {
+            if abs(rate - 1.0) < 0.01 { return "1×" }
+            if abs(rate - 2.0) < 0.01 { return "2×" }
+            if abs(rate - 0.5) < 0.01 { return "0.5×" }
+            if abs(rate - 1.5) < 0.01 { return "1.5×" }
+            return String(format: "%.2g×", rate)
+        }
+    }
 }

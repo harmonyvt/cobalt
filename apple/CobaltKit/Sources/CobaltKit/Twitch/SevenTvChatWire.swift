@@ -562,6 +562,26 @@ enum HelixWire {
         var editUrl: String?
     }
 
+    struct Video: Decodable {
+        struct MutedSegment: Decodable {
+            var duration: Double?
+            var offset: Double?
+        }
+        var id: String
+        var userId: String?
+        var userLogin: String?
+        var userName: String?
+        var title: String?
+        var description: String?
+        var createdAt: String?
+        var publishedAt: String?
+        var thumbnailUrl: String?
+        var viewCount: Int?
+        var type: String?
+        var duration: String?
+        var mutedSegments: [MutedSegment]?
+    }
+
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase

@@ -10,15 +10,25 @@ public enum WatchDeepLinkMode: String, Sendable, Hashable, Codable {
 
 /// Deep link payload for `cobalt-apple://watch`:
 /// - `cobalt-apple://watch?channel=<canonicalKey>&mode=open|add`
+/// - `cobalt-apple://watch?vod=<videoID>&t=<seconds>`
 /// - `cobalt-apple://watch?url=<percent-encoded-https-url>&mode=open|add`
 /// - `cobalt-apple://watch/<canonicalKey>` (optional `?mode=open|add`)
+/// - `cobalt-apple://watch/vod/<videoID>` (optional `?t=<seconds>`)
 public struct WatchDeepLink: Sendable, Hashable {
-    public let address: StreamAddress
+    public let address: StreamAddress?
+    public let vod: TwitchVODAddress?
     public let mode: WatchDeepLinkMode
 
     public init(address: StreamAddress, mode: WatchDeepLinkMode = .open) {
         self.address = address
+        self.vod = nil
         self.mode = mode
+    }
+
+    public init(vod: TwitchVODAddress) {
+        self.address = nil
+        self.vod = vod
+        self.mode = .open
     }
 
     public init?(url: URL) {
@@ -30,12 +40,26 @@ public struct WatchDeepLink: Sendable, Hashable {
         let items = comps.queryItems ?? []
         let rawMode = items.first(where: { $0.name.lowercased() == "mode" })?.value?.lowercased()
         let mode: WatchDeepLinkMode = rawMode == WatchDeepLinkMode.add.rawValue ? .add : .open
+        let rawTime = items.first(where: { $0.name.lowercased() == "t" })?.value
+        let startSeconds = rawTime.flatMap(TwitchVODAddress.parseTimestamp)
+
+        if let rawVOD = items.first(where: { $0.name.lowercased() == "vod" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawVOD.isEmpty {
+            guard TwitchVODAddress.isValidVideoID(rawVOD) else { return nil }
+            let hint = items.first(where: { $0.name.lowercased() == "channel" })?.value
+            self.address = nil
+            self.vod = TwitchVODAddress(videoID: rawVOD, startSeconds: startSeconds, channelHint: hint)
+            self.mode = .open
+            return
+        }
 
         if let rawChannel = items.first(where: { $0.name.lowercased() == "channel" })?.value?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !rawChannel.isEmpty {
             guard let parsed = StreamAddress.parse(rawChannel) else { return nil }
             self.address = parsed
+            self.vod = nil
             self.mode = mode
             return
         }
@@ -45,14 +69,36 @@ public struct WatchDeepLink: Sendable, Hashable {
            !rawURL.isEmpty {
             let webURL = URL(string: rawURL) ?? StreamAddress.extractSharedURL(from: rawURL)
             guard let webURL, let kind = StreamAddress.classifySharedURL(webURL) else { return nil }
-            self.address = kind.address
-            self.mode = mode
+            switch kind {
+            case .live(let addr), .ambiguousYouTube(let addr):
+                self.address = addr
+                self.vod = nil
+                self.mode = mode
+                return
+            case .twitchVOD(let vodAddr):
+                self.address = nil
+                self.vod = TwitchVODAddress(
+                    videoID: vodAddr.videoID,
+                    startSeconds: startSeconds ?? vodAddr.startSeconds,
+                    channelHint: vodAddr.channelHint
+                )
+                self.mode = .open
+                return
+            }
+        }
+
+        let pathParts = comps.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if pathParts.count == 2, pathParts[0].lowercased() == "vod", TwitchVODAddress.isValidVideoID(pathParts[1]) {
+            self.address = nil
+            self.vod = TwitchVODAddress(videoID: pathParts[1], startSeconds: startSeconds)
+            self.mode = .open
             return
         }
 
         let pathKey = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !pathKey.isEmpty, let parsed = StreamAddress.parse(pathKey) {
             self.address = parsed
+            self.vod = nil
             self.mode = mode
             return
         }
@@ -60,9 +106,15 @@ public struct WatchDeepLink: Sendable, Hashable {
         return nil
     }
 
-    /// Canonical `cobalt-apple://watch?channel=<canonicalKey>&mode=<open|add>` URL.
+    /// Canonical `cobalt-apple://watch?...` URL.
     public var url: URL {
-        Self.url(for: address, mode: mode)
+        if let vod {
+            return Self.url(for: vod)
+        }
+        if let address {
+            return Self.url(for: address, mode: mode)
+        }
+        return URL(string: "cobalt-apple://watch")!
     }
 
     public static func url(for address: StreamAddress, mode: WatchDeepLinkMode = .open) -> URL {
@@ -73,6 +125,21 @@ public struct WatchDeepLink: Sendable, Hashable {
             URLQueryItem(name: "channel", value: address.canonicalKey),
             URLQueryItem(name: "mode", value: mode.rawValue),
         ]
+        return comps.url ?? URL(string: "cobalt-apple://watch")!
+    }
+
+    public static func url(for vod: TwitchVODAddress) -> URL {
+        var comps = URLComponents()
+        comps.scheme = "cobalt-apple"
+        comps.host = "watch"
+        var items = [URLQueryItem(name: "vod", value: vod.videoID)]
+        if let start = vod.startSeconds, start >= 1 {
+            items.append(URLQueryItem(name: "t", value: String(Int(start.rounded(.down)))))
+        }
+        if let hint = vod.channelHint, !hint.isEmpty {
+            items.append(URLQueryItem(name: "channel", value: hint))
+        }
+        comps.queryItems = items
         return comps.url ?? URL(string: "cobalt-apple://watch")!
     }
 
@@ -90,6 +157,10 @@ public struct WatchDeepLink: Sendable, Hashable {
     /// Resolves this watch deep link into the `PaneItem` the window should open,
     /// appending to `currentStreamItem` when `mode == .add` and a stream is already open.
     public func resolvedPaneItem(currentStreamItem: PaneItem?) -> PaneItem {
+        if let vod {
+            return .twitchVOD(vod.videoID)
+        }
+        guard let address else { return .stream("") }
         let key = address.canonicalKey
         guard mode == .add, let current = currentStreamItem, current.isStream else {
             return .stream(key)
@@ -198,6 +269,11 @@ extension AppModel {
         requestWatch(WatchDeepLink(address: address, mode: mode))
     }
 
+    /// Opens a Twitch VOD directly in the VOD pane (honoring an optional `?t=` start offset).
+    public func openVOD(_ vod: TwitchVODAddress) {
+        requestWatch(WatchDeepLink(vod: vod))
+    }
+
     /// Queues a `WatchDeepLink` for the active window's `Pane` to open on both warm and cold launches.
     public func requestWatch(_ link: WatchDeepLink) {
         queueShown = false
@@ -212,6 +288,10 @@ extension AppModel {
     public func takeWatchRequest(currentPaneItem: PaneItem? = nil) -> PaneItem? {
         guard let request = watchRequest else { return nil }
         watchRequest = nil
+        if let vod = request.link.vod {
+            twitchVOD.prepareOpen(vod)
+            return .twitchVOD(vod.videoID)
+        }
         let activeStream: PaneItem?
         if let currentPaneItem, currentPaneItem.isStream {
             activeStream = currentPaneItem

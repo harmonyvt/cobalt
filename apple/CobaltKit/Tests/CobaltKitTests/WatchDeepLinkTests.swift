@@ -104,17 +104,33 @@ struct WatchDeepLinkTests {
         }
     }
 
-    @Test("Excludes clips, VODs, YouTube Shorts, playlists, and non-stream links so they save normally")
+    @Test("Classifies Twitch VOD URLs as two-choice .twitchVOD while keeping StreamAddress.parse nil")
+    func classifiesTwitchVODURLs() {
+        let vodCases: [(String, TwitchVODAddress)] = [
+            ("https://www.twitch.tv/videos/2198765432", TwitchVODAddress(videoID: "2198765432")),
+            ("https://www.twitch.tv/videos/2198765432?t=1h14m19s", TwitchVODAddress(videoID: "2198765432", startSeconds: 4459)),
+            ("https://m.twitch.tv/videos/2198765432?t=90s", TwitchVODAddress(videoID: "2198765432", startSeconds: 90)),
+            ("https://www.twitch.tv/gigguk/video/2198765432", TwitchVODAddress(videoID: "2198765432", channelHint: "gigguk")),
+            ("https://www.twitch.tv/gigguk/v/2198765432?t=2m5s", TwitchVODAddress(videoID: "2198765432", startSeconds: 125, channelHint: "gigguk")),
+        ]
+        for (raw, expected) in vodCases {
+            let url = URL(string: raw)!
+            let kind = StreamAddress.classifySharedURL(url)
+            #expect(kind == .twitchVOD(expected), "Failed for \(raw)")
+            #expect(kind?.isVOD == true)
+            #expect(kind?.isLive == false)
+            #expect(StreamAddress.parse(raw) == nil, "StreamAddress.parse must remain nil for VOD: \(raw)")
+        }
+    }
+
+    @Test("Excludes clips, channel video tabs, Kick VODs, YouTube Shorts, playlists, and non-stream links")
     func excludesClipsVODsShortsAndNonStreams() {
         let excluded = [
-            // Twitch clips, VODs, collections, directory
+            // Twitch clips, channel /videos tab, collections, directory
             "https://clips.twitch.tv/FunnyClipSlug123",
             "https://www.twitch.tv/gigguk/clip/FunnyClipSlug123",
             "https://www.twitch.tv/gigguk/clips",
-            "https://www.twitch.tv/videos/2198765432",
             "https://www.twitch.tv/gigguk/videos",
-            "https://www.twitch.tv/gigguk/video/2198765432",
-            "https://www.twitch.tv/gigguk/v/2198765432",
             "https://www.twitch.tv/collections/abc123def",
             "https://www.twitch.tv/directory/following",
             // Kick clips & VODs
@@ -235,6 +251,14 @@ struct WatchDeepLinkTests {
             mode: .add
         ))
 
+        // Twitch VOD deep-link round-trip (?vod=..., /vod/..., and ?url=...)
+        let vod = TwitchVODAddress(videoID: "2198765432", startSeconds: 4459)
+        let vodLink = WatchDeepLink(vod: vod)
+        #expect(WatchDeepLink(url: vodLink.url) == vodLink)
+        #expect(WatchDeepLink(url: URL(string: "cobalt-apple://watch/vod/2198765432?t=1h14m19s")!) == vodLink)
+        let encodedVOD = WatchDeepLink.url(forWebURL: URL(string: "https://www.twitch.tv/videos/2198765432?t=1h14m19s")!)
+        #expect(WatchDeepLink(url: encodedVOD) == vodLink)
+
         // Rejects invalid / non-stream watch URLs
         #expect(WatchDeepLink(url: URL(string: "cobalt-apple://watch")!) == nil)
         #expect(WatchDeepLink(url: URL(string: "cobalt-apple://open?channel=gigguk")!) == nil)
@@ -324,6 +348,16 @@ struct WatchDeepLinkTests {
         #expect(ytAlone?.shouldAutoOpen == false)
         #expect(ytAlone?.canAddToStream == false)
 
+        // Twitch VOD URL always presents the two-choice card (never auto-opens, never Add to Stream)
+        let vodURL = URL(string: "https://www.twitch.tv/videos/2198765432?t=1h14m19s")!
+        ActiveStreamPresence.update(channels: ["caedrel"], defaults: defaults, now: now)
+        let vodMatch = InstantShare.matchSharedStream(url: vodURL, defaults: defaults, now: now)
+        #expect(vodMatch?.isVOD == true)
+        #expect(vodMatch?.shouldAutoOpen == false)
+        #expect(vodMatch?.canAddToStream == false)
+        #expect(vodMatch?.watchURL(mode: .open).absoluteString == "cobalt-apple://watch?vod=2198765432&t=4459")
+        ActiveStreamPresence.clear(defaults: defaults)
+
         // End-to-end NSExtensionItem detection from promotional share copy
         let item = NSExtensionItem()
         item.attributedContentText = NSAttributedString(string: "Watch Gigguk with me on Twitch! https://www.twitch.tv/gigguk")
@@ -385,6 +419,14 @@ struct WatchDeepLinkTests {
         // 8. mode=add when nothing is playing opens a single stream
         #expect(model.openWatchLink(addKick) == true)
         #expect(model.takeWatchRequest(currentPaneItem: nil) == .stream("kick:xqc"))
+
+        // 9. Twitch VOD deep link opens .twitchVOD and stages startSeconds on twitchVOD store
+        let vodURL = URL(string: "cobalt-apple://watch?vod=2198765432&t=4459")!
+        #expect(model.openWatchLink(vodURL) == true)
+        #expect(model.selectedTab == .twitch)
+        let vodItem = model.takeWatchRequest(currentPaneItem: item4)
+        #expect(vodItem == .twitchVOD("2198765432"))
+        #expect(model.twitchVOD.consumeInitialStartSeconds(for: "2198765432") == 4459)
     }
 
     @Test("TwitchStore updates and clears ActiveStreamPresence on open, openMulti, and close")

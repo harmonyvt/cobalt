@@ -2,6 +2,9 @@
 import CobaltKit
 import CoreMedia
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 // Fable Station 3: Interactive Split-Frame (Region A / B) + Synced Chat Editor.
 //
@@ -14,6 +17,8 @@ import SwiftUI
 struct TwitchClipEditorView: View {
     let model: AppModel
     let draftID: String
+    /// Optional callback for VOD clips: closes the editor and reopens the VOD Range drawer at `(start, end)`.
+    var onAdjustRange: ((Double, Double) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
@@ -39,9 +44,13 @@ struct TwitchClipEditorView: View {
     @State private var renameText = ""
     @State private var localNotice: String?
     @State private var localError: String?
+    @State private var localExportProgress: Double?
+    @State private var shareFileURLs: [URL] = []
+    @State private var lastExportedURL: URL?
     @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var audioSuppressionToken: UUID?
+    @State private var vodAudioSuppressionToken: UUID?
     @State private var audioSessionClaimID = "twitch.clip.editor.\(UUID().uuidString)"
 
     private var store: TwitchClipDraftStore { model.twitchClips }
@@ -83,6 +92,9 @@ struct TwitchClipEditorView: View {
             if audioSuppressionToken == nil {
                 audioSuppressionToken = TwitchPlayerHost.shared.beginAudioSuppression()
             }
+            if vodAudioSuppressionToken == nil {
+                vodAudioSuppressionToken = TwitchVODPlayerHost.shared.beginAudioSuppression()
+            }
             AudioSessionCoordinator.shared.claim(audioSessionClaimID, kind: .playback(allowsPiP: false))
         }
         .onChange(of: draftID) { _, _ in
@@ -100,6 +112,14 @@ struct TwitchClipEditorView: View {
             if let token = audioSuppressionToken {
                 audioSuppressionToken = nil
                 TwitchPlayerHost.shared.endAudioSuppression(token: token)
+            }
+            if let token = vodAudioSuppressionToken {
+                vodAudioSuppressionToken = nil
+                TwitchVODPlayerHost.shared.endAudioSuppression(token: token)
+            }
+            if let url = lastExportedURL {
+                lastExportedURL = nil
+                store.cleanupExportFile(at: url)
             }
             store.flushPendingSave()
         }
@@ -237,7 +257,7 @@ struct TwitchClipEditorView: View {
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(CobaltColor.caption)
                     }
-                    Text("\(draft.channel) · \(TwitchClipDraftsSheet.clock(draft.duration)) · \(Copy.Twitch.chatLines(draft.chatLineCount))")
+                    Text("\(draft.channel) · \(TwitchClipDraftsSheet.clock(draft.effectiveDuration)) · \(Copy.Twitch.chatLines(draft.chatLineCount))")
                         .font(CobaltType.captionSmall)
                         .foregroundStyle(CobaltColor.caption)
                         .lineLimit(1)
@@ -246,6 +266,34 @@ struct TwitchClipEditorView: View {
             .buttonStyle(.plain)
 
             Spacer(minLength: 8)
+
+            if draft.sourceVodID != nil,
+               let onAdjustRange,
+               let vodStart = draft.vodStartSeconds,
+               let vodEnd = draft.vodEndSeconds {
+                Button {
+                    player?.pause()
+                    isPlaying = false
+                    onAdjustRange(vodStart, vodEnd)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: Symbol.Twitch.adjustRange)
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(Copy.TwitchVOD.adjustRange)
+                            .font(CobaltType.captionSmall)
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(CobaltColor.elevated, in: Capsule())
+                    .foregroundStyle(CobaltColor.text)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isExporting || localExportProgress != nil)
+                .accessibilityIdentifier("twitch.clip.adjustRange")
+            }
 
             if model.editor.isAvailable {
                 Button {
@@ -271,10 +319,39 @@ struct TwitchClipEditorView: View {
                     .foregroundStyle(TwitchClipPalette.chatPurple)
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isExporting)
+                .disabled(store.isExporting || localExportProgress != nil)
                 .help(Copy.Twitch.sendToStudioSub)
                 .accessibilityIdentifier("twitch.clip.sendToStudio")
             }
+
+            Menu {
+                #if os(iOS)
+                Button(Copy.TwitchVOD.saveToPhotos, systemImage: Symbol.Twitch.photos) {
+                    triggerSaveToPhotos(draft)
+                }
+                Button(Copy.TwitchVOD.shareClip, systemImage: Symbol.Twitch.share) {
+                    triggerShareMP4(draft)
+                }
+                #else
+                Button(Copy.TwitchVOD.saveToFiles, systemImage: Symbol.Twitch.photos) {
+                    triggerSaveToFilesMac(draft)
+                }
+                Button(Copy.TwitchVOD.shareClip, systemImage: Symbol.Twitch.share) {
+                    triggerShareMP4(draft)
+                }
+                #endif
+            } label: {
+                Image(systemName: Symbol.Twitch.share)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(CobaltColor.text)
+                    .frame(width: 32, height: 32)
+                    .background(CobaltColor.elevated, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isExporting || localExportProgress != nil)
+            .background(GalleryFileShare(fileURLs: $shareFileURLs))
+            .accessibilityLabel(Copy.TwitchVOD.shareClip)
+            .accessibilityIdentifier("twitch.clip.exportMenu")
 
             Button {
                 triggerRender(draft)
@@ -294,7 +371,7 @@ struct TwitchClipEditorView: View {
                 .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .disabled(store.isExporting)
+            .disabled(store.isExporting || localExportProgress != nil)
             .accessibilityIdentifier("twitch.clip.render")
         }
         .padding(.horizontal, 14)
@@ -382,7 +459,25 @@ struct TwitchClipEditorView: View {
             .background(CobaltColor.success.opacity(0.12))
 
         default:
-            if let localError {
+            if let prog = localExportProgress {
+                VStack(spacing: 4) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(Copy.TwitchVOD.exportingLocal)
+                            .font(CobaltType.captionSmall)
+                            .foregroundStyle(CobaltColor.text)
+                        Spacer()
+                        Text("\(Int((prog * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(CobaltColor.linkBlue)
+                    }
+                    ProgressView(value: prog)
+                        .tint(CobaltColor.linkBlue)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(CobaltColor.linkBlue.opacity(0.10))
+            } else if let localError {
                 HStack(spacing: 8) {
                     Image(systemName: Symbol.Twitch.warn)
                         .foregroundStyle(CobaltColor.errorText)
@@ -1521,14 +1616,18 @@ struct TwitchClipEditorView: View {
     // MARK: - 3-Lane Scrubbable Timeline (Chat + A + B)
 
     private func timelineDock(_ draft: TwitchClipDraft) -> some View {
-        let duration = max(0.5, draft.duration)
-        let frac = min(1, max(0, playhead / duration))
+        let trim = draft.edit.resolvedTrimRange(sourceDuration: draft.duration)
+        let trimStart = trim.start
+        let trimEnd = trim.end
+        let trimDuration = max(0.5, trimEnd - trimStart)
+        let elapsed = min(trimDuration, max(0, playhead - trimStart))
+        let frac = min(1, max(0, elapsed / trimDuration))
 
         return VStack(spacing: 8) {
             // Transport row
             HStack(spacing: 10) {
                 Button {
-                    togglePlayback(duration: duration)
+                    togglePlayback(trimStart: trimStart, trimEnd: trimEnd)
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 13, weight: .semibold))
@@ -1539,18 +1638,18 @@ struct TwitchClipEditorView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(isPlaying ? Copy.Twitch.pause : Copy.Twitch.play)
 
-                Text("\(Self.preciseClock(playhead)) / \(Self.preciseClock(duration))")
+                Text("\(Self.preciseClock(elapsed)) / \(Self.preciseClock(trimDuration))")
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(CobaltColor.text)
 
                 Spacer()
 
-                Button("-5s") { seek(to: max(0, playhead - 5), duration: duration) }
+                Button("-5s") { seek(to: max(trimStart, playhead - 5), trimStart: trimStart, trimEnd: trimEnd) }
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .buttonStyle(.plain)
                     .foregroundStyle(CobaltColor.caption)
 
-                Button("+5s") { seek(to: min(duration, playhead + 5), duration: duration) }
+                Button("+5s") { seek(to: min(trimEnd, playhead + 5), trimStart: trimStart, trimEnd: trimEnd) }
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .buttonStyle(.plain)
                     .foregroundStyle(CobaltColor.caption)
@@ -1577,7 +1676,7 @@ struct TwitchClipEditorView: View {
                             TwitchClipHeatStrip(
                                 density: draft.density,
                                 gaps: draft.chatGaps,
-                                duration: duration,
+                                duration: max(0.5, draft.duration),
                                 height: 16
                             )
                             .opacity(draft.edit.chat.enabled ? 1 : 0.3)
@@ -1614,7 +1713,7 @@ struct TwitchClipEditorView: View {
                             .onChanged { value in
                                 isScrubbing = true
                                 let targetFrac = min(1, max(0, Double(value.location.x) / Double(w)))
-                                seek(to: targetFrac * duration, duration: duration)
+                                seek(to: trimStart + targetFrac * trimDuration, trimStart: trimStart, trimEnd: trimEnd)
                             }
                             .onEnded { _ in
                                 isScrubbing = false
@@ -1641,17 +1740,34 @@ struct TwitchClipEditorView: View {
         chatLog = await store.loadChatLog(for: draft)
 
         tearDownPlayer()
+        let trim = draft.edit.resolvedTrimRange(sourceDuration: draft.duration)
+        let trimStart = trim.start
+        let trimEnd = trim.end
+        let hasCustomEnd = trimEnd < draft.duration - 0.05
+
         let url = store.videoURL(for: draft)
         let item = AVPlayerItem(url: url)
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.actionAtItemEnd = .pause
+        if trimStart > 0.01 {
+            let startCM = CMTime(seconds: trimStart, preferredTimescale: 600)
+            await newPlayer.seek(to: startCM, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        playhead = trimStart
+
         let interval = CMTime(seconds: 1.0 / 20.0, preferredTimescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak newPlayer] time in
             Task { @MainActor in
                 guard !isScrubbing else { return }
                 let sec = time.seconds
                 if sec.isFinite, sec >= 0 {
-                    playhead = sec
+                    if hasCustomEnd, sec >= trimEnd - 0.03, let p = newPlayer, p.rate > 0.01 {
+                        p.pause()
+                        playhead = trimEnd
+                        isPlaying = false
+                        return
+                    }
+                    playhead = min(trimEnd, max(trimStart, sec))
                 }
                 if let p = newPlayer {
                     isPlaying = p.rate > 0.01
@@ -1684,26 +1800,102 @@ struct TwitchClipEditorView: View {
         isPlaying = false
     }
 
-    private func togglePlayback(duration: Double) {
+    private func togglePlayback(trimStart: Double, trimEnd: Double) {
         guard let player else { return }
         if isPlaying {
             player.pause()
             isPlaying = false
         } else {
-            if playhead >= duration - 0.1 {
-                seek(to: 0, duration: duration)
+            if playhead >= trimEnd - 0.1 || playhead < trimStart - 0.05 {
+                seek(to: trimStart, trimStart: trimStart, trimEnd: trimEnd)
             }
             player.play()
             isPlaying = true
         }
     }
 
-    private func seek(to seconds: Double, duration: Double) {
-        let clamped = min(duration, max(0, seconds))
+    private func seek(to seconds: Double, trimStart: Double, trimEnd: Double) {
+        let clamped = min(trimEnd, max(trimStart, seconds))
         playhead = clamped
         let cm = CMTime(seconds: clamped, preferredTimescale: 600)
         player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
     }
+
+    #if os(iOS)
+    private func triggerSaveToPhotos(_ draft: TwitchClipDraft) {
+        localError = nil
+        localNotice = nil
+        localExportProgress = 0.02
+        player?.pause()
+        isPlaying = false
+        Task {
+            do {
+                try await store.saveRenderedClipToPhotos(draft: draft) { frac in
+                    localExportProgress = frac
+                }
+                localExportProgress = nil
+                localNotice = Copy.TwitchVOD.savedToPhotos
+            } catch {
+                localExportProgress = nil
+                localError = error.localizedDescription
+            }
+        }
+    }
+    #endif
+
+    private func triggerShareMP4(_ draft: TwitchClipDraft) {
+        localError = nil
+        localNotice = nil
+        localExportProgress = 0.02
+        player?.pause()
+        isPlaying = false
+        Task {
+            do {
+                let previous = lastExportedURL
+                let outURL = try await store.renderLocalMP4(draft: draft) { frac in
+                    localExportProgress = frac
+                }
+                if let previous, previous != outURL {
+                    store.cleanupExportFile(at: previous)
+                }
+                lastExportedURL = outURL
+                localExportProgress = nil
+                shareFileURLs = [outURL]
+            } catch {
+                localExportProgress = nil
+                localError = error.localizedDescription
+            }
+        }
+    }
+
+    #if os(macOS)
+    private func triggerSaveToFilesMac(_ draft: TwitchClipDraft) {
+        localError = nil
+        localNotice = nil
+        localExportProgress = 0.02
+        player?.pause()
+        isPlaying = false
+        Task {
+            do {
+                let outURL = try await store.renderLocalMP4(draft: draft) { frac in
+                    localExportProgress = frac
+                }
+                localExportProgress = nil
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = outURL.lastPathComponent
+                panel.canCreateDirectories = true
+                if panel.runModal() == .OK, let destination = panel.url {
+                    try await store.copyExportFile(from: outURL, to: destination)
+                    localNotice = "saved \(destination.lastPathComponent)"
+                }
+                store.cleanupExportFile(at: outURL)
+            } catch {
+                localExportProgress = nil
+                localError = error.localizedDescription
+            }
+        }
+    }
+    #endif
 
     private func triggerSendToStudio(_ draft: TwitchClipDraft) {
         localError = nil

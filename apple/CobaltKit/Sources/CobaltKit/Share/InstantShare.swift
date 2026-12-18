@@ -53,22 +53,30 @@ public struct SharedStreamMatch: Sendable, Equatable {
     }
 
     public var address: StreamAddress { kind.address }
+    public var vodAddress: TwitchVODAddress? { kind.vodAddress }
+    public var isVOD: Bool { kind.isVOD }
 
     /// True when 1...(maxSimultaneousStreams - 1) streams are playing in Capystore and don't already include this channel.
+    /// VODs never offer "Add to Stream" (they open in the dedicated VOD player or save to library).
     public var canAddToStream: Bool {
-        !activeChannels.isEmpty
+        guard !kind.isVOD else { return false }
+        return !activeChannels.isEmpty
             && activeChannels.count < PaneItem.maxSimultaneousStreams
             && !activeChannels.contains(address.canonicalKey)
     }
 
     /// Unambiguous live stream with no other stream available to add alongside -> open directly in Capystore.
+    /// Ambiguous YouTube links and Twitch VODs always present the two-choice card ("Watch" vs "Save to Library").
     public var shouldAutoOpen: Bool {
         kind.isLive && !canAddToStream
     }
 
-    /// Deep link opening or adding this stream in Capystore.
+    /// Deep link opening or adding this stream/VOD in Capystore.
     public func watchURL(mode: WatchDeepLinkMode) -> URL {
-        WatchDeepLink.url(for: address, mode: mode)
+        if let vod = kind.vodAddress {
+            return WatchDeepLink.url(for: vod)
+        }
+        return WatchDeepLink.url(for: address, mode: mode)
     }
 }
 

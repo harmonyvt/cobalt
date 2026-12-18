@@ -91,5 +91,18 @@ extension Symbol {
         static let powerMemory = "memorychip"
         static let powerReduceMotion = "figure.walk.motion"
         static let powerGauge = "gauge.with.dots.needle.33percent"
+        // VOD watching, chat replay & range clipping
+        static let vod = "film.stack"
+        static let vodPlay = "play.rectangle.fill"
+        static let skipBack10 = "gobackward.10"
+        static let skipForward10 = "goforward.10"
+        static let speed = "gauge.with.needle"
+        static let range = "timeline.selection"
+        static let hypePeaks = "waveform.path.ecg"
+        static let resetRange = "arrow.counterclockwise"
+        static let previewLoop = "repeat"
+        static let adjustRange = "slider.horizontal.below.rectangle"
+        static let share = "square.and.arrow.up"
+        static let photos = "photo.badge.arrow.down"
     }
 }

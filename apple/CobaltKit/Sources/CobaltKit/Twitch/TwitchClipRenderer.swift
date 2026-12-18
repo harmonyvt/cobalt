@@ -230,16 +230,17 @@ public enum TwitchClipRenderer {
             return PrefetchSummary(assets: [:], emoteCount: 0, animatedEmoteCount: 0, badgeCount: 0)
         }
 
-        // Track URL -> (animated, isBadge)
-        var requested: [URL: (animated: Bool, isBadge: Bool)] = [:]
+        // Track URL -> (animated, isBadge, frequency) so the most-used emotes/badges always make the prefetch cap.
+        var requested: [URL: (animated: Bool, isBadge: Bool, count: Int)] = [:]
         func register(_ url: URL, animated: Bool, isBadge: Bool) {
             if let existing = requested[url] {
                 requested[url] = (
                     animated: existing.animated || animated,
-                    isBadge: existing.isBadge && isBadge
+                    isBadge: existing.isBadge && isBadge,
+                    count: existing.count + 1
                 )
-            } else if requested.count < 96 {
-                requested[url] = (animated: animated, isBadge: isBadge)
+            } else {
+                requested[url] = (animated: animated, isBadge: isBadge, count: 1)
             }
         }
 
@@ -264,14 +265,20 @@ public enum TwitchClipRenderer {
                     }
                 }
             }
-            if requested.count >= 96 { break }
         }
 
         guard !requested.isEmpty else {
             return PrefetchSummary(assets: [:], emoteCount: 0, animatedEmoteCount: 0, badgeCount: 0)
         }
 
-        let work = Array(requested)
+        let maxPrefetchAssets = 128
+        let work = requested
+            .sorted { a, b in
+                if a.value.count != b.value.count { return a.value.count > b.value.count }
+                return a.key.absoluteString < b.key.absoluteString
+            }
+            .prefix(maxPrefetchAssets)
+            .map { (url: $0.key, meta: (animated: $0.value.animated, isBadge: $0.value.isBadge)) }
         var out: [URL: DecodedEmoteAsset] = [:]
         var emoteCount = 0
         var animatedEmoteCount = 0
@@ -332,23 +339,49 @@ public enum TwitchClipRenderer {
         to url: URL
     ) async throws -> PixelSize {
         let resolvedCanvas = canvasSize ?? TwitchClipTimelineBridge.canvasSize(for: config)
-        let clipDuration = max(0.5, duration)
+        let trim = config.resolvedTrimRange(sourceDuration: max(0.5, duration))
+        let trimStart = trim.start
+        let clipDuration = max(0.5, trim.end - trim.start)
+        let effectiveLog: RecordedChatLog
+        if trimStart > 0.001 || trim.end < duration - 0.001 {
+            let shiftedEntries = log.entries.compactMap { entry -> RecordedChatEntry? in
+                let rel = entry.t - trimStart
+                guard rel >= -9.0, rel <= clipDuration else { return nil }
+                var copy = entry
+                copy.t = max(0, rel)
+                return copy
+            }
+            let shiftedGaps = log.gaps.compactMap { g -> RecordedChatGap? in
+                let s = max(0, g.start - trimStart)
+                let e = min(clipDuration, g.end - trimStart)
+                return e - s >= 0.5 ? RecordedChatGap(start: s, end: e) : nil
+            }
+            effectiveLog = RecordedChatLog(
+                version: log.version,
+                channel: log.channel,
+                duration: clipDuration,
+                entries: shiftedEntries,
+                gaps: shiftedGaps
+            )
+        } else {
+            effectiveLog = log
+        }
         let chatRect = TwitchClipTimelineBridge.chatOverlayRect(for: config)
         // Render GIF at half of 1080p so it stays crisp while remaining compact for Studio Lane 2.
         let targetW = max(160, min(540, Int((chatRect.w * Double(resolvedCanvas.w) * 0.5).rounded()) & ~1))
         let targetH = max(80, min(540, Int((chatRect.h * Double(resolvedCanvas.h) * 0.5).rounded()) & ~1))
         let size = CGSize(width: targetW, height: targetH)
 
-        let prefetched = await prefetchAssets(for: log, config: config.chat, maxPixel: 72)
+        let prefetched = await prefetchAssets(for: effectiveLog, config: config.chat, maxPixel: 72)
         let emoteAssets = prefetched.assets
         let maxLines = TwitchClipTimelineBridge.maxVisibleChatLines(for: config)
 
         // Collect key timestamps where visible chat changes, subdividing intervals containing animated emotes
         // so animated 7TV/Twitch emotes also animate inside the Studio Lane 2 chat GIF.
-        let baseKeyframes = buildChatKeyframes(log: log, config: config.chat, duration: clipDuration, maxFrames: 90)
+        let baseKeyframes = buildChatKeyframes(log: effectiveLog, config: config.chat, duration: clipDuration, maxFrames: 90)
         let keyframes = expandKeyframesForAnimation(
             baseKeyframes: baseKeyframes,
-            log: log,
+            log: effectiveLog,
             config: config.chat,
             maxLines: maxLines,
             emoteAssets: emoteAssets,
@@ -382,8 +415,8 @@ public enum TwitchClipRenderer {
             let delay = max(0.05, t1 - t0)
             let sampleTime = t0 + 0.01
             let tt = sampleTime - config.chat.syncOffset
-            let inGap = log.isInGap(at: tt)
-            let lines = inGap ? [] : log.visibleEntries(at: sampleTime, syncOffset: config.chat.syncOffset, maxLines: maxLines)
+            let inGap = effectiveLog.isInGap(at: tt)
+            let lines = inGap ? [] : effectiveLog.visibleEntries(at: sampleTime, syncOffset: config.chat.syncOffset, maxLines: maxLines)
 
             guard let cgImage = rasterizeChatOverlay(
                 entries: lines,
@@ -682,7 +715,10 @@ public enum TwitchClipRenderer {
         let sourceAspect = srcW / srcH
 
         let assetDuration = try await asset.load(.duration).seconds
-        let totalDuration = max(0.5, min(duration > 0 ? duration : assetDuration, assetDuration > 0 ? assetDuration : duration))
+        let sourceDuration = max(0.5, min(duration > 0 ? duration : assetDuration, assetDuration > 0 ? assetDuration : duration))
+        let hasExplicitTrim = (config.trimIn ?? 0) > 0.01 || (config.trimOut.map { $0 < sourceDuration - 0.01 } ?? false)
+        let trimBounds = config.resolvedTrimRange(sourceDuration: sourceDuration)
+        let totalDuration = max(0.5, trimBounds.end - trimBounds.start)
 
         let outSize = TwitchClipTimelineBridge.canvasSize(for: config)
         let targetWidth = outSize.w
@@ -791,7 +827,8 @@ public enum TwitchClipRenderer {
             }
         }
 
-        // Align session start to the earliest track start time (typically .zero).
+        // Align session start to the explicit trim start (when trimming a keyframe-aligned VOD slice)
+        // or the earliest track start time (typically .zero).
         var minStart = CMTime.positiveInfinity
         if let vr = try? await sourceVideo.load(.timeRange), vr.start.isValid, vr.start.seconds.isFinite {
             minStart = min(minStart, vr.start)
@@ -799,12 +836,24 @@ public enum TwitchClipRenderer {
         if let sourceAudio, let ar = try? await sourceAudio.load(.timeRange), ar.start.isValid, ar.start.seconds.isFinite {
             minStart = min(minStart, ar.start)
         }
-        let sessionStart: CMTime
+        let baseTrackStart: CMTime
         if minStart.isValid, minStart.seconds.isFinite, minStart.seconds > 0.001 {
-            sessionStart = minStart
+            baseTrackStart = minStart
         } else {
-            sessionStart = .zero
+            baseTrackStart = .zero
         }
+        let sessionStart: CMTime
+        if hasExplicitTrim {
+            let trimStartCM = CMTime(seconds: baseTrackStart.seconds + trimBounds.start, preferredTimescale: 600)
+            let trimDurCM = CMTime(seconds: totalDuration, preferredTimescale: 600)
+            let range = CMTimeRange(start: trimStartCM, duration: trimDurCM)
+            videoReader.timeRange = range
+            audioReader?.timeRange = range
+            sessionStart = trimStartCM
+        } else {
+            sessionStart = baseTrackStart
+        }
+        let baseTrackStartSeconds = max(0, baseTrackStart.seconds)
         let sessionStartSeconds = max(0, sessionStart.seconds)
 
         guard videoReader.startReading() else {
@@ -936,6 +985,7 @@ public enum TwitchClipRenderer {
                     }
                     let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                     let t = max(0, pts.seconds - sessionStartSeconds)
+                    let chatT = max(0, pts.seconds - baseTrackStartSeconds)
 
                     let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
                     let srcExtent = srcCI.extent
@@ -986,14 +1036,14 @@ public enum TwitchClipRenderer {
 
                     // Composite chat overlay (re-rasterized whenever visible messages OR any visible animated emote frame changes)
                     if config.chat.enabled {
-                        let tt = t - config.chat.syncOffset
+                        let tt = chatT - config.chat.syncOffset
                         let inGap = log.isInGap(at: tt)
-                        let visible = inGap ? [] : log.visibleEntries(at: t, syncOffset: config.chat.syncOffset, maxLines: maxLines)
+                        let visible = inGap ? [] : log.visibleEntries(at: chatT, syncOffset: config.chat.syncOffset, maxLines: maxLines)
                         let key = overlayCacheKey(
                             inGap: inGap,
                             entries: visible,
                             config: config.chat,
-                            at: t,
+                            at: chatT,
                             emoteAssets: emoteAssets
                         )
                         if key != videoBox.cachedChatKey {
@@ -1006,7 +1056,7 @@ public enum TwitchClipRenderer {
                                 config: config.chat,
                                 size: CGSize(width: chatW, height: chatH),
                                 orientation: config.orientation,
-                                at: t,
+                                at: chatT,
                                 emoteAssets: emoteAssets
                             ) {
                                 videoBox.overlayRasterizations += 1

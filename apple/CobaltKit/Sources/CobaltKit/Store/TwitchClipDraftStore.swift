@@ -204,6 +204,23 @@ public actor TwitchClipStorage {
         try? FileManager.default.removeItem(at: url)
     }
 
+    public func makeExportURL(fileName: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TwitchClipExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out = dir.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: out)
+        return out
+    }
+
+    public func copyFile(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
+        }
+        try fm.copyItem(at: source, to: destination)
+    }
+
     public func loadChatLog(fileName: String, channel: String, duration: Double = 0) -> RecordedChatLog {
         let url = directory.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else {
@@ -853,6 +870,69 @@ public final class TwitchClipDraftStore {
             let err = TwitchClipExportError.uploadFailed(error.localizedDescription)
             exportState = .failed(draftID: currentDraft.id, message: err.localizedDescription)
             throw err
+        }
+    }
+
+    // MARK: - Local Device Export (Photos / Share / Files)
+
+    /// Renders the composited MP4 (respecting `trimIn`/`trimOut`, reframing, and baked 7TV chat)
+    /// into a temporary file URL off the main thread for sharing or saving locally.
+    public func renderLocalMP4(
+        draft: TwitchClipDraft,
+        progress: (@MainActor @Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        flushPendingSave()
+        let currentDraft = self.draft(id: draft.id) ?? draft
+        let localVideoURL = videoURL(for: currentDraft)
+        guard await storage.hasAsset(at: localVideoURL) else {
+            throw TwitchClipExportError.missingSourceVideo
+        }
+
+        let log = await loadChatLog(for: currentDraft)
+        let outURL = await storage.makeExportURL(fileName: Self.safeFilename(currentDraft.title, ext: "mp4"))
+        let renderFn = self.renderMP4
+        do {
+            lastRenderStats = try await renderFn(
+                localVideoURL,
+                log,
+                currentDraft.edit,
+                currentDraft.duration,
+                outURL,
+                { frac in
+                    guard let progress else { return }
+                    Task { @MainActor in progress(frac) }
+                }
+            )
+            return outURL
+        } catch {
+            await storage.removeFile(at: outURL)
+            throw error
+        }
+    }
+
+    /// Renders the composited MP4 and saves it directly into the system Photos library.
+    public func saveRenderedClipToPhotos(
+        draft: TwitchClipDraft,
+        progress: (@MainActor @Sendable (Double) -> Void)? = nil
+    ) async throws {
+        let outURL = try await renderLocalMP4(draft: draft, progress: progress)
+        defer {
+            Task { [storage] in
+                await storage.removeFile(at: outURL)
+            }
+        }
+        _ = try await ctx.photos.save(fileURL: outURL, isImage: false)
+    }
+
+    /// Copies a rendered temporary export file to a user-chosen destination off the main thread.
+    public func copyExportFile(from source: URL, to destination: URL) async throws {
+        try await storage.copyFile(from: source, to: destination)
+    }
+
+    /// Removes a temporary export file off the main thread.
+    public func cleanupExportFile(at url: URL) {
+        Task { [storage] in
+            await storage.removeFile(at: url)
         }
     }
 

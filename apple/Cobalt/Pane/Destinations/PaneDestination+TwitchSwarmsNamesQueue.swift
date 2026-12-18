@@ -31,6 +31,11 @@ extension PaneDestination {
     }
 
     @MainActor @ViewBuilder
+    static func twitchVOD(_ id: String, model: AppModel, pane: Pane) -> some View {
+        TwitchVODPage(vodID: id, model: model)
+    }
+
+    @MainActor @ViewBuilder
     static func swarm(_ id: String, model: AppModel, pane: Pane) -> some View {
         SwarmPage(id: id, model: model)
     }

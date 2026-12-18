@@ -225,6 +225,11 @@ struct MenuBarPopover: View {
             reveal()
             return
         }
+        if PasteRouter.twitchVOD(in: items) != nil {
+            MenuBarHandoff.shared.stage(items: items)
+            reveal()
+            return
+        }
         switch PasteRouter.plan(for: items, model: model) {
         case .needsAttention:
             MenuBarHandoff.shared.stage(items: items)
@@ -237,7 +242,7 @@ struct MenuBarPopover: View {
                 watched.formUnion(ids)
                 note = message
                 activityOpen = true
-            case .review:
+            case .review, .chooseVOD:
                 // the plan and the perform disagreed: the window still owns the sheet
                 MenuBarHandoff.shared.stage(items: items)
                 reveal()

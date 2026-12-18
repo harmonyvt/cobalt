@@ -9,6 +9,7 @@ import Foundation
 public enum TwitchClipKind: String, Sendable, Equatable, Codable, CaseIterable {
     case clip
     case recording
+    case vodClip
 }
 
 public struct RecordedChatBadge: Sendable, Equatable, Hashable, Codable {
@@ -522,6 +523,10 @@ public struct TwitchClipEditConfig: Sendable, Equatable, Codable {
     public var regionB: TwitchClipRegionTarget
     public var pip: TwitchClipPiPBox
     public var chat: TwitchClipChatConfig
+    /// Optional exact start trim (seconds from the `.mp4` start) used when passthrough VOD extraction starts at a preceding keyframe.
+    public var trimIn: Double?
+    /// Optional exact end trim (seconds from the `.mp4` start).
+    public var trimOut: Double?
 
     public init(
         orientation: TwitchClipOrientation = .portrait,
@@ -531,7 +536,9 @@ public struct TwitchClipEditConfig: Sendable, Equatable, Codable {
         regionA: TwitchClipRegionTarget = TwitchClipRegionTarget(cx: 0.16, cy: 0.76, w: 0.28),
         regionB: TwitchClipRegionTarget = TwitchClipRegionTarget(cx: 0.62, cy: 0.50, w: 0.50),
         pip: TwitchClipPiPBox = TwitchClipPiPBox(),
-        chat: TwitchClipChatConfig = TwitchClipChatConfig()
+        chat: TwitchClipChatConfig = TwitchClipChatConfig(),
+        trimIn: Double? = nil,
+        trimOut: Double? = nil
     ) {
         self.orientation = orientation
         self.layout = layout
@@ -541,10 +548,12 @@ public struct TwitchClipEditConfig: Sendable, Equatable, Codable {
         self.regionB = regionB
         self.pip = pip
         self.chat = chat
+        self.trimIn = trimIn
+        self.trimOut = trimOut
     }
 
     private enum CodingKeys: String, CodingKey {
-        case orientation, layout, splitRatio, topRegion, regionA, regionB, pip, chat
+        case orientation, layout, splitRatio, topRegion, regionA, regionB, pip, chat, trimIn, trimOut
     }
 
     public init(from decoder: any Decoder) throws {
@@ -557,6 +566,17 @@ public struct TwitchClipEditConfig: Sendable, Equatable, Codable {
         self.regionB = try c.decodeIfPresent(TwitchClipRegionTarget.self, forKey: .regionB) ?? TwitchClipRegionTarget(cx: 0.62, cy: 0.50, w: 0.50)
         self.pip = try c.decodeIfPresent(TwitchClipPiPBox.self, forKey: .pip) ?? TwitchClipPiPBox()
         self.chat = try c.decodeIfPresent(TwitchClipChatConfig.self, forKey: .chat) ?? TwitchClipChatConfig()
+        self.trimIn = try c.decodeIfPresent(Double.self, forKey: .trimIn)
+        self.trimOut = try c.decodeIfPresent(Double.self, forKey: .trimOut)
+    }
+
+    /// Resolved `[start, end]` trim bounds clamped within `[0, sourceDuration]`.
+    public func resolvedTrimRange(sourceDuration: Double) -> (start: Double, end: Double) {
+        let dur = max(0.5, sourceDuration)
+        let start = max(0, min(dur - 0.5, trimIn ?? 0))
+        let rawEnd = trimOut ?? dur
+        let end = max(start + 0.5, min(dur, rawEnd))
+        return (start, end)
     }
 
     public func target(for region: TwitchClipRegionID) -> TwitchClipRegionTarget {
@@ -596,6 +616,10 @@ public struct TwitchClipDraft: Sendable, Equatable, Codable, Identifiable {
     public var uploadedVideoItemID: String?
     /// Set once a Studio project was created from this draft.
     public var studioProjectID: String?
+    /// Optional VOD provenance when clipped from a Twitch VOD.
+    public var sourceVodID: String?
+    public var vodStartSeconds: Double?
+    public var vodEndSeconds: Double?
     public var edit: TwitchClipEditConfig
 
     public init(
@@ -617,6 +641,9 @@ public struct TwitchClipDraft: Sendable, Equatable, Codable, Identifiable {
         isFresh: Bool = true,
         uploadedVideoItemID: String? = nil,
         studioProjectID: String? = nil,
+        sourceVodID: String? = nil,
+        vodStartSeconds: Double? = nil,
+        vodEndSeconds: Double? = nil,
         edit: TwitchClipEditConfig = TwitchClipEditConfig()
     ) {
         self.id = id
@@ -637,7 +664,49 @@ public struct TwitchClipDraft: Sendable, Equatable, Codable, Identifiable {
         self.isFresh = isFresh
         self.uploadedVideoItemID = uploadedVideoItemID
         self.studioProjectID = studioProjectID
+        self.sourceVodID = sourceVodID
+        self.vodStartSeconds = vodStartSeconds
+        self.vodEndSeconds = vodEndSeconds
         self.edit = edit
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, channel, title, kind, createdAt, updatedAt, duration, width, height
+        case videoFileName, chatFileName, thumbnailFileName, chatLineCount, chatGaps
+        case density, isFresh, uploadedVideoItemID, studioProjectID
+        case sourceVodID, vodStartSeconds, vodEndSeconds, edit
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.channel = try c.decode(String.self, forKey: .channel)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.kind = try c.decodeIfPresent(TwitchClipKind.self, forKey: .kind) ?? .clip
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? self.createdAt
+        self.duration = try c.decode(Double.self, forKey: .duration)
+        self.width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 1920
+        self.height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 1080
+        self.videoFileName = try c.decode(String.self, forKey: .videoFileName)
+        self.chatFileName = try c.decode(String.self, forKey: .chatFileName)
+        self.thumbnailFileName = try c.decodeIfPresent(String.self, forKey: .thumbnailFileName)
+        self.chatLineCount = try c.decodeIfPresent(Int.self, forKey: .chatLineCount) ?? 0
+        self.chatGaps = try c.decodeIfPresent([RecordedChatGap].self, forKey: .chatGaps) ?? []
+        self.density = try c.decodeIfPresent([Int].self, forKey: .density) ?? []
+        self.isFresh = try c.decodeIfPresent(Bool.self, forKey: .isFresh) ?? false
+        self.uploadedVideoItemID = try c.decodeIfPresent(String.self, forKey: .uploadedVideoItemID)
+        self.studioProjectID = try c.decodeIfPresent(String.self, forKey: .studioProjectID)
+        self.sourceVodID = try c.decodeIfPresent(String.self, forKey: .sourceVodID)
+        self.vodStartSeconds = try c.decodeIfPresent(Double.self, forKey: .vodStartSeconds)
+        self.vodEndSeconds = try c.decodeIfPresent(Double.self, forKey: .vodEndSeconds)
+        self.edit = try c.decodeIfPresent(TwitchClipEditConfig.self, forKey: .edit) ?? TwitchClipEditConfig()
+    }
+
+    /// Effective playable/exported duration honoring optional `edit.trimIn` / `edit.trimOut`.
+    public var effectiveDuration: Double {
+        let range = edit.resolvedTrimRange(sourceDuration: duration)
+        return max(0.5, range.end - range.start)
     }
 
     public var sourceAspect: Double {

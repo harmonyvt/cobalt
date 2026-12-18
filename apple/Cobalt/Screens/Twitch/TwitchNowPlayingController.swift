@@ -25,11 +25,17 @@ final class TwitchNowPlayingController {
         var artworkURL: URL?
         var isPlaying: Bool
         var isLive: Bool = true
+        var duration: Double? = nil
+        var elapsedTime: Double? = nil
+        var playbackRate: Double? = nil
     }
 
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
+    var onSeekTo: ((Double) -> Void)? { didSet { syncSeekCommandEnablement() } }
+    var onSkipForward: (() -> Void)? { didSet { syncSeekCommandEnablement() } }
+    var onSkipBackward: (() -> Void)? { didSet { syncSeekCommandEnablement() } }
     /// Extensible hooks for Wave 2 dual-stream audio focus swap (enabled automatically when assigned).
     var onNextTrack: (() -> Void)? { didSet { syncTrackCommandEnablement() } }
     var onPreviousTrack: (() -> Void)? { didSet { syncTrackCommandEnablement() } }
@@ -49,6 +55,7 @@ final class TwitchNowPlayingController {
         let urlChanged = metadata.artworkURL != cachedArtworkURL
         let metadataChanged = metadata != currentMetadata
         currentMetadata = metadata
+        syncSeekCommandEnablement()
 
         if metadataChanged {
             applyNowPlayingInfo(metadata)
@@ -111,9 +118,18 @@ final class TwitchNowPlayingController {
         }
 
         info[MPNowPlayingInfoPropertyIsLiveStream] = metadata.isLive
-        info[MPNowPlayingInfoPropertyPlaybackRate] = metadata.isPlaying ? 1.0 : 0.0
+        let activeRate = metadata.playbackRate ?? 1.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = metadata.isPlaying ? activeRate : 0.0
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.video.rawValue
+        if !metadata.isLive {
+            if let duration = metadata.duration, duration.isFinite, duration > 0 {
+                info[MPMediaItemPropertyPlaybackDuration] = duration
+            }
+            if let elapsed = metadata.elapsedTime, elapsed.isFinite, elapsed >= 0 {
+                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            }
+        }
 
         if let artwork = cachedArtwork, cachedArtworkURL == metadata.artworkURL {
             info[MPMediaItemPropertyArtwork] = artwork
@@ -145,11 +161,16 @@ final class TwitchNowPlayingController {
         Self.addRemoteTarget(cc.nextTrackCommand) { [weak self] in self?.onNextTrack?() }
         Self.addRemoteTarget(cc.previousTrackCommand) { [weak self] in self?.onPreviousTrack?() }
 
-        // Live streams do not scrub.
-        cc.changePlaybackPositionCommand.isEnabled = false
+        cc.skipForwardCommand.preferredIntervals = [10]
+        Self.addRemoteTarget(cc.skipForwardCommand) { [weak self] in self?.onSkipForward?() }
+        cc.skipBackwardCommand.preferredIntervals = [10]
+        Self.addRemoteTarget(cc.skipBackwardCommand) { [weak self] in self?.onSkipBackward?() }
+        Self.addSeekTarget(cc.changePlaybackPositionCommand) { [weak self] pos in self?.onSeekTo?(pos) }
+
         cc.seekForwardCommand.isEnabled = false
         cc.seekBackwardCommand.isEnabled = false
         syncTrackCommandEnablement()
+        syncSeekCommandEnablement()
     }
 
     private func unregisterCommandsIfNeeded() {
@@ -162,11 +183,17 @@ final class TwitchNowPlayingController {
         cc.togglePlayPauseCommand.removeTarget(nil)
         cc.nextTrackCommand.removeTarget(nil)
         cc.previousTrackCommand.removeTarget(nil)
+        cc.skipForwardCommand.removeTarget(nil)
+        cc.skipBackwardCommand.removeTarget(nil)
+        cc.changePlaybackPositionCommand.removeTarget(nil)
         cc.playCommand.isEnabled = false
         cc.pauseCommand.isEnabled = false
         cc.togglePlayPauseCommand.isEnabled = false
         cc.nextTrackCommand.isEnabled = false
         cc.previousTrackCommand.isEnabled = false
+        cc.skipForwardCommand.isEnabled = false
+        cc.skipBackwardCommand.isEnabled = false
+        cc.changePlaybackPositionCommand.isEnabled = false
     }
 
     private func syncTrackCommandEnablement() {
@@ -174,6 +201,15 @@ final class TwitchNowPlayingController {
         let cc = MPRemoteCommandCenter.shared()
         cc.nextTrackCommand.isEnabled = onNextTrack != nil
         cc.previousTrackCommand.isEnabled = onPreviousTrack != nil
+    }
+
+    private func syncSeekCommandEnablement() {
+        guard isRegistered else { return }
+        let isVOD = currentMetadata?.isLive == false
+        let cc = MPRemoteCommandCenter.shared()
+        cc.changePlaybackPositionCommand.isEnabled = isVOD && onSeekTo != nil
+        cc.skipForwardCommand.isEnabled = isVOD && onSkipForward != nil
+        cc.skipBackwardCommand.isEnabled = isVOD && onSkipBackward != nil
     }
 
     /// Registers a `MPRemoteCommand` block outside `@MainActor` isolation so MediaRemote invoking the Obj-C block
@@ -184,6 +220,20 @@ final class TwitchNowPlayingController {
     ) {
         command.addTarget { _ in
             Task { @MainActor in action() }
+            return .success
+        }
+    }
+
+    private nonisolated static func addSeekTarget(
+        _ command: MPChangePlaybackPositionCommand,
+        action: @escaping @MainActor @Sendable (Double) -> Void
+    ) {
+        command.addTarget { event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let pos = posEvent.positionTime
+            Task { @MainActor in action(pos) }
             return .success
         }
     }

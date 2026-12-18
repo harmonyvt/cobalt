@@ -71,6 +71,7 @@ struct TwitchScreen: View {
                 }
             }
             .task {
+                await model.twitchVOD.bootProgress()
                 if !store.sessionLoaded || !store.followingLoaded {
                     await store.load()
                 }
@@ -106,8 +107,10 @@ private struct TwitchChannelList: View {
     @Environment(Pane.self) private var pane
     @State private var query = ""
     @State private var pickingAlongsideFor: String?
+    @State private var browsingVODsFor: String?
 
     private var store: TwitchStore { model.twitch }
+    private var vodStore: TwitchVODStore { model.twitchVOD }
 
     private var favoriteKeys: Set<String> {
         store.offlineEmotes.favoriteChannels
@@ -133,6 +136,9 @@ private struct TwitchChannelList: View {
             VStack(alignment: .leading, spacing: 22) {
                 search
                 banner
+                if !vodStore.continueWatching.isEmpty {
+                    continueWatchingSection
+                }
                 if let me = store.session?.credentials?.login {
                     let meKey = canonicalKey(for: me)
                     let meWatching = watchedKeys.contains(meKey)
@@ -207,10 +213,28 @@ private struct TwitchChannelList: View {
             .presentationDetents([.medium, .large])
             #endif
         }
+        .sheet(item: Binding(
+            get: { browsingVODsFor.map(AlongsidePickTarget.init(login:)) },
+            set: { browsingVODsFor = $0?.login }
+        )) { target in
+            TwitchChannelVODsSheet(
+                model: model,
+                channelLogin: target.login,
+                channelDisplayName: store.displayName(for: target.login)
+            ) { info in
+                browsingVODsFor = nil
+                let resume = vodStore.savedPosition(for: info.id)
+                openVOD(TwitchVODAddress(videoID: info.id, startSeconds: resume))
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #endif
+        }
     }
 
     private var search: some View {
-        let parsed = StreamAddress.parse(query)
+        let parsedVOD = TwitchVODAddress.parse(query)
+        let parsed = parsedVOD == nil ? StreamAddress.parse(query) : nil
         return HStack(spacing: 8) {
             Image(systemName: Symbol.Twitch.search).foregroundStyle(CobaltColor.caption)
             TextField(Copy.Twitch.searchPrompt, text: $query)
@@ -222,7 +246,17 @@ private struct TwitchChannelList: View {
                 #endif
                 .onSubmit(openQuery)
                 .accessibilityIdentifier("twitch.search")
-            if let parsed {
+            if parsedVOD != nil {
+                Text(Copy.TwitchVOD.vodBadge)
+                    .font(Font.cobalt(9.5, .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(TwitchChatPalette.twitch, in: Capsule())
+                Button(Copy.TwitchVOD.watchVOD, action: openQuery)
+                    .buttonStyle(.cobaltPrimary(fullWidth: false, compact: true))
+                    .accessibilityIdentifier("twitch.search.watchVOD")
+            } else if let parsed {
                 if parsed.platform != .twitch {
                     StreamPlatformBadge(platform: parsed.platform)
                 }
@@ -247,9 +281,19 @@ private struct TwitchChannelList: View {
     }
 
     private func openQuery() {
+        if let vod = TwitchVODAddress.parse(query) {
+            openVOD(vod)
+            query = ""
+            return
+        }
         guard TwitchStore.login(from: query) != nil else { return }
         watch(query)
         query = ""
+    }
+
+    private func openVOD(_ vod: TwitchVODAddress) {
+        vodStore.prepareOpen(vod)
+        pane.open(.twitchVOD(vod.videoID))
     }
 
     private func openQueryChatOnly() {
@@ -311,6 +355,13 @@ private struct TwitchChannelList: View {
                 watchAlongside(login)
             } label: {
                 Label(alongsideLabel, systemImage: Symbol.Twitch.watchAlongside)
+            }
+        }
+        if StreamAddress.platform(for: login) == .twitch {
+            Button {
+                browsingVODsFor = StreamAddress.parse(login)?.identifier ?? login
+            } label: {
+                Label(Copy.TwitchVOD.pastBroadcasts, systemImage: Symbol.Twitch.vod)
             }
         }
         Divider()
@@ -512,6 +563,38 @@ private struct TwitchChannelList: View {
                                     alongsideLabel: alongsideLabel
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var continueWatchingSection: some View {
+        section(Copy.TwitchVOD.continueWatching) {
+            DuoAdaptiveGrid(minItemWidth: 220, spacing: 12, rowSpacing: 14, alignment: .leading) {
+                ForEach(vodStore.continueWatching.prefix(8)) { record in
+                    TwitchVODContinueCard(record: record) {
+                        openVOD(TwitchVODAddress(videoID: record.id, startSeconds: record.positionSeconds))
+                    }
+                    .contextMenu {
+                        Button {
+                            openVOD(TwitchVODAddress(videoID: record.id, startSeconds: record.positionSeconds))
+                        } label: {
+                            Label(Copy.TwitchVOD.watchVOD, systemImage: Symbol.Twitch.vodPlay)
+                        }
+                        if !record.channelLogin.isEmpty {
+                            Button {
+                                browsingVODsFor = record.channelLogin
+                            } label: {
+                                Label(Copy.TwitchVOD.pastBroadcasts, systemImage: Symbol.Twitch.vod)
+                            }
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            vodStore.removeProgress(vodID: record.id)
+                        } label: {
+                            Label(Copy.TwitchVOD.removeContinue, systemImage: Symbol.delete)
                         }
                     }
                 }
@@ -933,5 +1016,85 @@ private struct TwitchStreamCard: View {
             }
             .buttonStyle(.plain)
         }
+    }
+}
+
+private struct TwitchVODContinueCard: View {
+    let record: TwitchVODProgressRecord
+    let onResume: () -> Void
+
+    var body: some View {
+        Button(action: onResume) {
+            VStack(alignment: .leading, spacing: 7) {
+                ZStack {
+                    Rectangle().fill(CobaltColor.frameBase)
+                    if let url = record.thumbnailURL { StillImage(url: url) }
+
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        MediaEdgeVignette(edge: .bottom, height: 42, intensity: 0.52)
+                    }
+                    .allowsHitTesting(false)
+
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text(Copy.TwitchVOD.resumeAt(TwitchVODAddress.formatClock(record.positionSeconds)))
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .mediaGlassCapsule(interactive: false)
+                            Spacer(minLength: 0)
+                            if record.durationSeconds > 0 {
+                                Text(TwitchVODAddress.formatClock(record.durationSeconds))
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .mediaGlassCapsule(interactive: false)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(7)
+
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(.white.opacity(0.22))
+                                Rectangle()
+                                    .fill(TwitchChatPalette.twitch)
+                                    .frame(width: geo.size.width * CGFloat(record.fraction))
+                            }
+                        }
+                        .frame(height: 3)
+                    }
+                }
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(record.channelDisplayName)
+                        .font(Font.cobalt(13.5, .semibold))
+                        .foregroundStyle(CobaltColor.text)
+                        .lineLimit(1)
+                    if !record.title.isEmpty {
+                        Text(record.title)
+                            .font(Font.cobalt(12.5))
+                            .foregroundStyle(CobaltColor.caption)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("twitch.vod.continue.\(record.id)")
     }
 }

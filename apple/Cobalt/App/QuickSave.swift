@@ -37,6 +37,10 @@ enum QuickSave {
             reveal()
             return
         }
+        if PasteRouter.twitchVOD(in: items) != nil {
+            handOver(items)
+            return
+        }
         if case .needsAttention = PasteRouter.plan(for: items, model: model) {
             handOver(items)
             return
@@ -47,7 +51,7 @@ enum QuickSave {
             NSSound.beep()
         case .queued(_, let ids):
             watch(ids, model: model)
-        case .review:
+        case .review, .chooseVOD:
             handOver(items)
         case .openedStream:
             reveal()

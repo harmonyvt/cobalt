@@ -16,6 +16,8 @@ struct TwitchEmoteInspectorSheet: View {
     let inspected: TwitchInspectedEmote
     let canSend: Bool
     let canAddToSet: Bool
+    /// Optional explanatory footnote (used in VOD chat replay to note that 7TV cosmetics are current).
+    var footnote: String? = nil
     let onInsert: ((ChatEmote) -> Void)?
     let onAddToSet: (ChatEmote) -> Void
 
@@ -166,6 +168,13 @@ struct TwitchEmoteInspectorSheet: View {
                         }
                         .accessibilityIdentifier("twitch.emoteInspector.open7tv")
                     }
+                }
+                if let footnote, !footnote.isEmpty {
+                    Text(footnote)
+                        .font(Font.cobalt(11.5, relativeTo: .caption))
+                        .foregroundStyle(CobaltColor.caption)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 2)
                 }
             }
         }

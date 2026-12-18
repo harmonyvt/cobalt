@@ -49,6 +49,8 @@ public enum PaneItem: Hashable, Codable, Sendable {
     case dualStream(primary: TwitchChannel, secondary: TwitchChannel)
     /// Three or four simultaneous Twitch streams (ordered, distinct channel logins).
     case multiStream(channels: [TwitchChannel])
+    /// A Twitch VOD id (`twitch.tv/videos/<id>`).
+    case twitchVOD(String)
     /// A booru post id.
     case booruPost(Int)
     /// The booru filters page.
@@ -65,7 +67,7 @@ public enum PaneItem: Hashable, Codable, Sendable {
     /// runtime state its page reports (`Pane.setRunning`); this only says the kind can.
     public var keepsRunning: Bool {
         switch self {
-        case .stream, .dualStream, .multiStream, .save, .swarm, .job, .reward, .poolVideo: true
+        case .stream, .dualStream, .multiStream, .twitchVOD, .save, .swarm, .job, .reward, .poolVideo: true
         default: false
         }
     }
@@ -74,7 +76,7 @@ public enum PaneItem: Hashable, Codable, Sendable {
     /// outranks the rest (a job, a save, a swarm or the studio keep running wherever they run; only their bar goes).
     public var barRank: Int {
         switch self {
-        case .stream, .dualStream, .multiStream: 1
+        case .stream, .dualStream, .multiStream, .twitchVOD: 1
         default: 0
         }
     }
@@ -95,6 +97,7 @@ public enum PaneItem: Hashable, Codable, Sendable {
         case .stream: "stream"
         case .dualStream: "dualStream"
         case .multiStream: "multiStream"
+        case .twitchVOD: "twitchVOD"
         case .booruPost: "booruPost"
         case .booruFilters: "booruFilters"
         case .swarm: "swarm"
@@ -112,6 +115,18 @@ public enum PaneItem: Hashable, Codable, Sendable {
         case .stream, .dualStream, .multiStream: true
         default: false
         }
+    }
+
+    /// True for a Twitch VOD pane item.
+    public var isVOD: Bool {
+        if case .twitchVOD = self { return true }
+        return false
+    }
+
+    /// The Twitch VOD ID if this item is `.twitchVOD`.
+    public var vodID: String? {
+        if case .twitchVOD(let id) = self { return id }
+        return nil
     }
 
     /// Ordered active Twitch channel logins held by this pane item (empty for non-stream items).
@@ -250,6 +265,7 @@ public enum PaneItem: Hashable, Codable, Sendable {
             } else {
                 self = .multiStream(channels: cleaned)
             }
+        case "twitchVOD": self = .twitchVOD(try id())
         case "booruPost": self = .booruPost(try c.decode(Int.self, forKey: .n))
         case "booruFilters": self = .booruFilters
         case "swarm": self = .swarm(try id())
@@ -265,8 +281,8 @@ public enum PaneItem: Hashable, Codable, Sendable {
         try c.encode(kind, forKey: .kind)
         switch self {
         case .post(let s), .peek(let s), .save(let s), .link(let s), .collection(let s), .emote(let s),
-             .emoteAddToSet(let s), .reward(let s), .poolVideo(let s), .stream(let s), .swarm(let s), .name(let s),
-             .job(let s):
+             .emoteAddToSet(let s), .reward(let s), .poolVideo(let s), .stream(let s), .twitchVOD(let s),
+             .swarm(let s), .name(let s), .job(let s):
             try c.encode(s, forKey: .id)
         case .dualStream(let primary, let secondary):
             try c.encode(primary, forKey: .id)

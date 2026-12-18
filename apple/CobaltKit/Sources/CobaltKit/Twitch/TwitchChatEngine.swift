@@ -1067,41 +1067,21 @@ public actor TwitchChatEngine {
 
     private func fetchCosmeticBatch(_ batch: [(userID: String, login: String)]) async {
         guard !stopped, !suspended, powerPolicy.allowChatCosmeticGQL else { return }
-        let (cachedHits, missingIDs) = await assetCache.cachedCosmetics(for: batch.map(\.userID))
+        let resolved = await SevenTvCosmeticResolver.resolve(
+            userIDs: batch.map(\.userID),
+            assetCache: assetCache,
+            batchSize: Self.cosmeticBatchSize,
+            post: { [weak self] url, body in
+                guard let self else { return nil }
+                return await self.post(url, body: body)
+            }
+        )
         guard !stopped, !suspended else { return }
 
         var changed = false
         for item in batch {
-            guard let hit = cachedHits[item.userID] else { continue }
+            guard let hit = resolved[item.userID] else { continue }
             if applyCachedCosmetics(hit, login: item.login) { changed = true }
-        }
-
-        let missingSet = Set(missingIDs)
-        let uncached = batch.filter { missingSet.contains($0.userID) }
-        if !uncached.isEmpty, powerPolicy.allowChatCosmeticGQL {
-            if let body = SevenTvChatWire.cosmeticsQueryBody(userIDs: uncached.map(\.userID)),
-               let data = await post(SevenTvChatWire.gqlURL, body: body),
-               let response = try? sevenTvDecoder.decode(SevenTvChatWire.GQLCosmeticsResponse.self, from: data),
-               let users = response.data, !stopped, !suspended {
-                var toCache: [String: TwitchCachedCosmetics] = [:]
-                for (idx, item) in uncached.enumerated() {
-                    let style = users["u\(idx)"]??.style
-                    let paint: SevenTvPaint? = style?.paint.flatMap { pData in
-                        guard let pid = pData.id, !pid.isEmpty else { return nil }
-                        return SevenTvChatWire.paint(pData, id: pid)
-                    }
-                    let badge: ChatBadge? = style?.badge.flatMap { bData in
-                        guard let bid = bData.id, !bid.isEmpty else { return nil }
-                        return SevenTvChatWire.badge(bData, id: bid)
-                    }
-                    let resolved = TwitchCachedCosmetics(paint: paint, badge: badge)
-                    toCache[item.userID] = resolved
-                    if applyCachedCosmetics(resolved, login: item.login) { changed = true }
-                }
-                if !toCache.isEmpty {
-                    await assetCache.storeCosmetics(toCache)
-                }
-            }
         }
         if changed { applyCosmetics() }
     }
