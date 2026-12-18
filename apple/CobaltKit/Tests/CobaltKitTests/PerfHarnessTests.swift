@@ -113,7 +113,9 @@ import Testing
         #expect(decoded.phases[0].name == "tab.library")
         #expect(decoded.framesOverall.frames == 2)
         #expect(decoded.launch.firstContentSource == "preview")
-        #expect(decoded.engineOps.count == 1)
-        #expect(decoded.engineOps[0].name == "store.reconcile")
+        // Other parallel tests in the same process may also record into the global EngineClock.
+        let reconcile = try #require(decoded.engineOps.first(where: { $0.name == "store.reconcile" }))
+        #expect(reconcile.count == 3)
+        #expect(!reconcile.onMain)
     }
 }
