@@ -125,7 +125,8 @@ struct PanePostContent: View {
         return PostActionKit(
             model: model, controller: controller, state: actionState, shell: shell, leave: { pane.close() },
             compactGrid: pane.placement == .compact, leavesForLibrary: pane.placement == .compact, fromAlbum: fromAlbum,
-            isGone: { resolved == nil }, finishGone: finishGone, openLink: { pane.open(.link($0)) })
+            isGone: { resolved == nil }, finishGone: finishGone, openLink: { pane.open(.link($0)) },
+            replacePost: { pane.open(.post($0)) })
     }
 
     // MARK: body
@@ -170,7 +171,7 @@ struct PanePostContent: View {
             }
         }
         .onChange(of: current == nil) { _, vanished in
-            if vanished { finishGone() }
+            if vanished, !actionState.retryingLink { finishGone() }
         }
         .task(id: postID) {
             guard let postID, model.capabilities.transcripts else { return }

@@ -966,6 +966,11 @@ struct AmbientCinemaPostStudio: View {
                 .disabled(edit.isDisabled || (edit.needsServer && offline && !edit.queuesOffline))
         }
 
+        if let retry = kit.retryLinkAction(item) {
+            Button(retry.title, systemImage: retry.systemImage, action: retry.perform)
+                .disabled(retry.isDisabled || (retry.needsServer && offline && !retry.queuesOffline))
+        }
+
         if model.capabilities.chat, item.post != nil, !isHidden {
             Button(Copy.Chat.askAbout, systemImage: Symbol.chatAsk) {
                 kit.askAbout(item)
@@ -2025,6 +2030,18 @@ struct AmbientCinemaPostStudio: View {
                             edit.perform()
                         }
                         .disabled(edit.isDisabled || (edit.needsServer && offline && !edit.queuesOffline))
+                    }
+
+                    if kit.retryLinkAction(item) != nil {
+                        toolTile(
+                            title: kit.state.retryingLink ? (kit.state.retryingLinkStatus ?? "Retrying…") : "Retry Link",
+                            symbol: Symbol.retry,
+                            working: kit.state.retryingLink
+                        ) {
+                            compactSheetOpen = false
+                            kit.state.confirmingRetryLink = true
+                        }
+                        .disabled(offline || controller.isDeleting || kit.state.retryingLink)
                     }
 
                     if model.capabilities.chat, item.post != nil, !isHidden {

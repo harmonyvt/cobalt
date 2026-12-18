@@ -20,6 +20,12 @@ final class PostActionState {
     /// `hide…` / `unhide` waiting on its confirm (`.hidden` or `.off`).
     var statusAsk: PostStatus?
     var creatingEdit = false
+    /// `retry link` confirmation dialog is open.
+    var confirmingRetryLink = false
+    /// `retry link` re-download is currently in progress.
+    var retryingLink = false
+    /// Live step text while `retryingLink` is active (e.g. "Queued…", "Downloading…", "Storing…").
+    var retryingLinkStatus: String?
 }
 
 @MainActor
@@ -43,6 +49,8 @@ struct PostActionKit {
     let finishGone: () -> Void
     /// Opens a link in the pane (`added to <link>`'s `open`); nothing where there is no pane.
     let openLink: (String) -> Void
+    /// Replaces the currently open post in-place after a successful "Retry Link" re-download.
+    var replacePost: (String) -> Void = { _ in }
 
     // MARK: the buttons
 
@@ -61,20 +69,21 @@ struct PostActionKit {
     }
 
     /// The header menu's rows: what the grid left, `open in library` (a page that has no menu of its own for it passes it),
-    /// `hide…` / `unhide`, and `delete everything` when the grid did not take it.
+    /// `retry link`, `hide…` / `unhide`, and `delete everything` when the grid did not take it.
     func moreActions(_ c: DetailContext, rest: [PaneAction], openInLibrary: PaneAction? = nil) -> [PaneAction] {
         var list = rest
         if let openInLibrary { list.append(openInLibrary) }
+        if let retry = retryLinkAction(c.item) { list.append(retry) }
         if let hide = hideAction(c.item) { list.append(hide) }
         if !compactGrid, let delete = deleteAction(c.item) { list.append(delete) }
         return list
     }
 
     /// What `MediaDetail`'s own `more` menu adds to the entries it always had: on a page whose grid is the iPhone's, what
-    /// the grid left, else `add to link`, `edit`; and in both, `hide…` / `unhide`.
+    /// the grid left, else `add to link`, `edit`; and in both, `retry link` and `hide…` / `unhide`.
     func menuExtras(_ c: DetailContext, grid: Bool) -> [PaneAction] {
-        if grid { return arranged(c).rest + [hideAction(c.item)].compactMap { $0 } }
-        return [addToLinkAction(c.item), editAction(c.item), hideAction(c.item)].compactMap { $0 }
+        if grid { return arranged(c).rest + [retryLinkAction(c.item), hideAction(c.item)].compactMap { $0 } }
+        return [addToLinkAction(c.item), editAction(c.item), retryLinkAction(c.item), hideAction(c.item)].compactMap { $0 }
     }
 
     /// `delete everything`, with its confirm.
@@ -125,6 +134,19 @@ struct PostActionKit {
     func openInLibraryAction(_ item: MediaItem) -> PaneAction? {
         guard model.capabilities.library, item.post != nil, model.selectedTab != .library else { return nil }
         return PaneAction(Copy.Media.openInLibrary, systemImage: Symbol.Media.openInLibrary) { openInLibrary(item) }
+    }
+
+    /// `retry link`: re-downloads the original source URL and replaces this item once the new download succeeds.
+    func retryLinkAction(_ item: MediaItem) -> PaneAction? {
+        guard model.retryableLink(for: item) != nil else { return nil }
+        return PaneAction(
+            state.retryingLink ? (state.retryingLinkStatus ?? "Retrying…") : "Retry Link",
+            systemImage: Symbol.retry,
+            needsServer: true,
+            disabled: state.retryingLink || controller.isDeleting,
+            working: state.retryingLink,
+            id: "retry-link"
+        ) { state.confirmingRetryLink = true }
     }
 
     // MARK: what they do
@@ -239,6 +261,48 @@ struct PostActionKit {
             }
         }
     }
+
+    /// Re-downloads the original source URL and replaces the open post in-place only once the new download succeeds.
+    func retryLink(_ item: MediaItem, engine: String? = nil) {
+        guard !state.retryingLink else { return }
+        let state = state
+        let model = model
+        let shell = shell
+        let replacePost = replacePost
+        state.retryingLink = true
+        state.retryingLinkStatus = "Retrying…"
+        Task {
+            defer {
+                state.retryingLink = false
+                state.retryingLinkStatus = nil
+            }
+            do {
+                let result = try await model.retryAndReplaceLink(item, engine: engine) { step in
+                    state.retryingLinkStatus = Self.retryStepLabel(step)
+                }
+                replacePost(result.newPostID)
+                shell.showStatus(result.replacedOld ? "Link re-downloaded & replaced." : "Link re-downloaded.")
+            } catch is CancellationError {
+                return
+            } catch {
+                if let failure = error as? PipelineFailure {
+                    shell.showStatus(Copy.failure(failure))
+                } else {
+                    shell.showStatus(Copy.actionFailed)
+                }
+            }
+        }
+    }
+
+    private static func retryStepLabel(_ step: SaveStep?) -> String {
+        switch step {
+        case .queued: return "Queued…"
+        case .fetching: return "Downloading…"
+        case .reading: return "Reading…"
+        case .storing: return "Storing…"
+        case nil: return "Retrying…"
+        }
+    }
 }
 
 // MARK: - what is presented
@@ -272,6 +336,19 @@ private struct PostActionPresenters: ViewModifier {
                 Button(Copy.Hidden.cancel, role: .cancel) {}
             } message: { ask in
                 Text(ask == .hidden ? Copy.Hidden.hideMessage : Copy.Hidden.unhideMessage)
+            }
+            .confirmationDialog(
+                "Retry & Replace Link?",
+                isPresented: $state.confirmingRetryLink,
+                titleVisibility: .visible
+            ) {
+                Button("Retry Link") { kit.retryLink(item, engine: nil) }
+                if kit.model.capabilities.ytdlp {
+                    Button("Retry with yt-dlp") { kit.retryLink(item, engine: "ytdlp") }
+                }
+                Button(Copy.cancel, role: .cancel) {}
+            } message: {
+                Text("Re-downloads the original link and only replaces this item once the new download succeeds.")
             }
     }
 }

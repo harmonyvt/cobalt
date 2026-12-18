@@ -26,6 +26,8 @@ struct MediaDetail: View {
     @State private var controller: DetailController
     @State private var width: CGFloat = 0
     @State private var gone = false
+    /// Set after "Retry Link" succeeds so the detail seamlessly swaps to the replacement post in-place.
+    @State private var replacedPostID: String?
     /// The rename alert (CONTRACT-LIBRARY2 decision 5), opened by the title menu or the `more` menu.
     @State private var renaming: Bool
     /// The post's timed subtitles (APP-API-CONTRACT 47), handed to the video tab's hero, the strip and the "heard" list.
@@ -93,13 +95,15 @@ struct MediaDetail: View {
 
     // MARK: the media, as it is now
 
+    private var activePostID: String? { replacedPostID ?? postID }
+
     /// The media from the store and the library as they are now; nil once nothing of it is left.
     private var resolved: MediaItem? {
         guard live else { return lastShown }
         // the loaded post, else the one a library search returned (past the loaded pages)
         // a hidden post resolves only for a detail the album opened (the library closes it when the album does)
-        let post = postID.flatMap { id in model.library.post(id: id) ?? (fromAlbum ? model.library.hiddenPost(id: id) : nil) }
-        let local = localID.flatMap { model.store.media(id: $0) }
+        let post = activePostID.flatMap { id in model.library.post(id: id) ?? (fromAlbum ? model.library.hiddenPost(id: id) : nil) }
+        let local = replacedPostID == nil ? localID.flatMap { model.store.media(id: $0) } : nil
         if let post {
             return model.mediaItem(for: post, preferring: local)
         }
@@ -113,7 +117,7 @@ struct MediaDetail: View {
 
     /// A search's "said at" for this post: play from there, subtitles on.
     private func takeMoment() {
-        guard let moment = model.library.pendingMoment, moment.postKey == postID else { return }
+        guard let moment = model.library.pendingMoment, moment.postKey == activePostID else { return }
         model.library.pendingMoment = nil
         subtitles.start(at: moment.seconds)
     }
@@ -138,7 +142,14 @@ struct MediaDetail: View {
         return PostActionKit(
             model: model, controller: controller, state: actionState, shell: shell, leave: { dismiss() },
             compactGrid: true, leavesForLibrary: true, fromAlbum: fromAlbum,
-            isGone: { resolved == nil }, finishGone: finishGone, openLink: { pane?.open(.link($0)) })
+            isGone: { resolved == nil }, finishGone: finishGone, openLink: { pane?.open(.link($0)) },
+            replacePost: { newID in
+                replacedPostID = newID
+                controller.selectedID = nil
+                if let post = model.library.post(id: newID) ?? (fromAlbum ? model.library.hiddenPost(id: newID) : nil) {
+                    lastShown = model.mediaItem(for: post)
+                }
+            })
     }
 
     // MARK: body
@@ -239,14 +250,14 @@ struct MediaDetail: View {
             }
         }
         .onChange(of: current == nil) { _, vanished in
-            if vanished { finishGone() }
+            if vanished, !actionState.retryingLink { finishGone() }
         }
         .task {
             if live, model.library.posts.isEmpty, model.capabilities.library { await model.library.refresh() }
         }
-        .task(id: postID) {
-            guard let postID, model.capabilities.transcripts else { return }
-            await subtitles.load(model.library, postKey: postID)
+        .task(id: activePostID) {
+            guard let activePostID, model.capabilities.transcripts else { return }
+            await subtitles.load(model.library, postKey: activePostID)
         }
         .onChange(of: model.library.pendingMoment, initial: true) { takeMoment() }
         #if DEBUG
