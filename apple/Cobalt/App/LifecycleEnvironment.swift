@@ -41,6 +41,7 @@ enum LaunchMarker {
     @MainActor static func firstWindowAppeared() {
         guard !written else { return }
         written = true
+        PerfHarness.shared.noteFirstFrame()
         let stamp = ISO8601DateFormatter().string(from: .now)
         Task.detached(priority: .utility) {
             guard let caches = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)

@@ -48,6 +48,27 @@ enum TVAnalytics {
     /// Cheap; call whenever capabilities, auth state, or telemetry settings change.
     static func sync(model: AppModel) {
         ensureLifecycle()
+        HangSampler.shared.start { report in
+            Task { @MainActor in
+                let screen = TVAnalytics.currentScreen
+                PerfHarness.shared.recordHang(
+                    stallMs: report.stallMs,
+                    screen: screen,
+                    samples: report.samples.map { PerfHangStack(atMs: $0.atMs, frames: $0.frames) }
+                )
+                if TVAnalytics.isRunning {
+                    var values: [String: TelemetryValue] = [
+                        "ms": .int(report.stallMs),
+                        "screen": .string(screen),
+                        "samples": .int(report.samples.count),
+                    ]
+                    if let top = report.samples.first?.frames.prefix(10) {
+                        values["top"] = .string(top.joined(separator: " | "))
+                    }
+                    TVAnalytics.event("hang_stack", values: values)
+                }
+            }
+        }
         let project = model.isPreview ? nil : model.capabilities.postHog
         let wanted = project != nil && model.settings.sendTelemetry
 
@@ -276,6 +297,7 @@ enum TVAnalytics {
 @MainActor
 private final class TVAnalyticsLifecycle: LifecycleAware {
     func lifecycle(_ event: LifecycleEvent, snapshot: LifecycleSnapshot) {
+        HangSampler.shared.setMode(snapshot.isActive ? snapshot.power.hangSamplerMode : .paused)
         if event == .didEnterBackground || event == .willTerminate {
             TVAnalytics.flushForBackground()
         }

@@ -159,6 +159,11 @@ enum FrameMonitor {
             ]
             Telemetry.log(.info, .ui, "frame hang", data: props)
             Analytics.event("frame_hang", values: props)
+            PerfHarness.shared.recordFrameHang(
+                ms: Int(gap.rounded()),
+                screen: Analytics.currentScreen,
+                breadcrumbs: Breadcrumbs.recent()
+            )
         }
         if !touching, now >= quietAt { finish() }
     }
@@ -188,6 +193,13 @@ enum FrameMonitor {
         }
         if layoutSwaps > 0 { data["layout_swaps"] = .int(layoutSwaps) }
         Analytics.event("frames", values: data)
+        PerfHarness.shared.recordFrameStretch(
+            screen: startScreen,
+            toScreen: end != startScreen ? end : nil,
+            kind: kind.rawValue,
+            layoutSwaps: layoutSwaps,
+            stats: stats
+        )
         // the self-hosted log keeps only the rough ones
         if stats.hitchRatio >= 10 || stats.severe > 0 { Telemetry.log(.info, .ui, "frames", data: data) }
     }

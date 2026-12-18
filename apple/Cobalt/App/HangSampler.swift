@@ -66,8 +66,8 @@ final class HangSampler: @unchecked Sendable {
     private static let activeSampleAtMs = [250, 700, 1500]
     private static let relaxedSampleAtMs = [500, 1000, 2000]
 
-    #if os(iOS)
-    /// iOS user addresses fit in 36 bits; anything above is a pointer-authentication signature on a saved return address.
+    #if os(iOS) || os(tvOS)
+    /// iOS/tvOS user addresses fit in 36 bits; anything above is a pointer-authentication signature on a saved return address.
     private static let addressMask: UInt = 0x0000_000F_FFFF_FFFF
     #else
     private static let addressMask: UInt = 0x0000_7FFF_FFFF_FFFF
@@ -353,6 +353,11 @@ final class HangSampler: @unchecked Sendable {
     private static func alarm(stallMs: Int) {
         Telemetry.log(.warn, .ui, "main thread stall", data: ["ms": .int(stallMs)])
         alarmLog.fault("main thread stall: \(stallMs, privacy: .public) ms (apple/ARCHITECTURE.md)")
+        PerfHarness.shared.recordHang(
+            stallMs: stallMs,
+            screen: "debug-alarm",
+            breadcrumbs: "HangSampler debug alarm (>=100ms)"
+        )
     }
     #endif
 

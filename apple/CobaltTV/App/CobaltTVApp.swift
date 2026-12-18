@@ -24,8 +24,26 @@ struct CobaltTVApp: App {
     @State private var model: AppModel
 
     init() {
+        PerfHarness.shared.noteAppInit()
         TVFont.registerFonts()
-        _model = State(initialValue: AppModel.live())
+        _model = State(initialValue: Self.makeModel())
+    }
+
+    private static func makeModel() -> AppModel {
+        if let perf = PerfHarness.shared.config {
+            if perf.mode == .preview {
+                let scenario = PreviewScenario(rawValue: perf.previewScenarioRaw) ?? .happy
+                return AppModel.preview(scenario)
+            }
+            return AppModel.live()
+        }
+        #if DEBUG
+        if let raw = UserDefaults.standard.string(forKey: "previewScenario"),
+           let scenario = PreviewScenario(rawValue: raw) {
+            return AppModel.preview(scenario)
+        }
+        #endif
+        return AppModel.live()
     }
 
     var body: some Scene {
@@ -36,7 +54,7 @@ struct CobaltTVApp: App {
     }
 }
 
-private enum TVTab: String, Hashable {
+enum TVTab: String, Hashable {
     case wallpaper
     case gallery
     case sevenTv
@@ -74,7 +92,7 @@ private struct TVRootShell: View {
     @State private var didReportLaunch = false
 
     private var isSignedIn: Bool {
-        appModel.settings.apiKey() != nil && appModel.capabilities.key != .invalid
+        appModel.isPreview || (appModel.settings.apiKey() != nil && appModel.capabilities.key != .invalid)
     }
 
     private var shouldKeepScreenAwake: Bool {
@@ -293,7 +311,15 @@ private struct TVRootShell: View {
         .onChange(of: shouldKeepScreenAwake) { _, _ in
             updateIdleTimer()
         }
+        .task {
+            await TVPerfDriver.runIfRequested(
+                selectTab: { selectedTab = $0 },
+                currentScreen: { TVAnalytics.currentScreen }
+            )
+        }
         .onAppear {
+            PerfHarness.shared.noteFirstFrame()
+            TVLaunchMarker.firstWindowAppeared()
             updateIdleTimer()
             syncPresence()
             if !didReportLaunch {

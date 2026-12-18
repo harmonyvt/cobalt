@@ -8,6 +8,15 @@ import SwiftUI
 @MainActor
 private enum LaunchConfig {
     static func makeModel() -> AppModel {
+        if let perf = PerfHarness.shared.config {
+            if perf.mode == .preview {
+                let scenario = PreviewScenario(rawValue: perf.previewScenarioRaw) ?? .happy
+                let model = AppModel.preview(scenario)
+                model.selectedTab = .library
+                return model
+            }
+            return AppModel.live(localModelBackend: LocalModelRuntimeFactory.makeDefault())
+        }
         #if DEBUG
         let defaults = UserDefaults.standard
         // `-previewQueue busy|quiet|localOnly`: the app over `AppModel.previewQueue(<state>)` (work in motion, so the
@@ -94,6 +103,7 @@ struct CobaltApp: App {
     #endif
 
     init() {
+        PerfHarness.shared.noteAppInit()
         #if os(macOS)
         MonochromeAccent.apply()
         #if DEBUG
@@ -266,6 +276,7 @@ struct CobaltWindowRoot: View {
         LaunchConfig.runDebugLiveIfRequested()
         await LaunchConfig.runPreviewScriptIfRequested(model)
         #endif
+        await PerfDriver.runIfRequested(model)
     }
 
     /// The shell; with `-previewPhotosOnly 1` (debug) just the photos section, for one-state screenshots.

@@ -21,6 +21,13 @@ public enum EngineClock {
         set { flushSlot.withLock { $0 = newValue } }
     }
 
+    /// Secondary observer used by `PerfHarness` so benchmark runs capture `engine_ops` even when PostHog is disabled
+    /// (e.g. offline preview mode). `nil` during normal runs.
+    public static var perfObserver: (@Sendable ([String: TelemetryValue]) -> Void)? {
+        get { perfObserverSlot.withLock { $0 } }
+        set { perfObserverSlot.withLock { $0 = newValue } }
+    }
+
     /// Times `body` under `name` (a literal, such as `"store.reconcile"`).
     public static func measure<T>(_ name: StaticString, _ body: () throws -> T) rethrows -> T {
         let id = signposter.makeSignpostID()
@@ -55,7 +62,10 @@ public enum EngineClock {
     /// Hands what was tallied so far to `flush` now (the app going to the background), however long it has been.
     public static func drain() {
         let values = tallies.withLock { $0.drain(now: DispatchTime.now().uptimeNanoseconds) }
-        if let values { flush?(values) }
+        if let values {
+            flush?(values)
+            perfObserver?(values)
+        }
     }
 
     // MARK: internals
@@ -67,6 +77,7 @@ public enum EngineClock {
     nonisolated(unsafe) private static let signposter = OSSignposter(subsystem: "com.capybaraharmony.cobalt", category: "engine")
     private static let tallies = Mutex(EngineTallies(startedAt: DispatchTime.now().uptimeNanoseconds))
     private static let flushSlot = Mutex<(@Sendable ([String: TelemetryValue]) -> Void)?>(nil)
+    private static let perfObserverSlot = Mutex<(@Sendable ([String: TelemetryValue]) -> Void)?>(nil)
 
     static func record(_ name: StaticString, nanos: UInt64, main: Bool) {
         let due = tallies.withLock { window -> [String: TelemetryValue]? in
@@ -77,7 +88,10 @@ public enum EngineClock {
             return window.isDue(now: now, after: windowNanos) ? window.drain(now: now) : nil
         }
         // outside the lock: the app's closure may take its own locks or allocate
-        if let due { flush?(due) }
+        if let due {
+            flush?(due)
+            perfObserver?(due)
+        }
     }
 }
 

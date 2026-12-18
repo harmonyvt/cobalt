@@ -51,6 +51,12 @@ enum Analytics {
         // start() is ignored.
         HangSampler.shared.start { report in
             Task { @MainActor in
+                PerfHarness.shared.recordHang(
+                    stallMs: report.stallMs,
+                    screen: Analytics.currentScreen,
+                    breadcrumbs: Breadcrumbs.recent(),
+                    samples: report.samples.map { PerfHangStack(atMs: $0.atMs, frames: $0.frames) }
+                )
                 if Analytics.isRunning { Analytics.hang(report) }
             }
         }

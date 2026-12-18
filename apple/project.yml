@@ -427,6 +427,7 @@ targets:
         buildPhase: resources
       - path: Cobalt/Screens/Twitch/SevenTvPaintShader.metal
       - path: Cobalt/Shared/LifecycleValue.swift
+      - path: Cobalt/App/HangSampler.swift
     dependencies:
       - package: CobaltKit
       - package: PostHog

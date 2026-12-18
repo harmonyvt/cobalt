@@ -14,6 +14,7 @@ enum LaunchTiming {
 
     /// Once per launch, the first time the library has a post (from the cache or from the network).
     static func noteFirstContent(source: String, now: Date = Date()) {
+        PerfHarness.shared.noteFirstContent(source: source)
         guard let start = armedAt.withLock({ $0 }) else { return }
         let first = notedContent.withLock { flag -> Bool in
             if flag { return false }
