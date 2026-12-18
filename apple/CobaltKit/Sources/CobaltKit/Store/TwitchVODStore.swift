@@ -231,7 +231,14 @@ public final class TwitchVODStore {
         Task { await engine.setPowerPolicy(policy) }
     }
 
-    private func startChatEngine(for resolved: TwitchResolvedVOD) {
+    /// Retries only the synchronized VOD chat replay engine from the current playhead without interrupting video playback.
+    public func retryChat(at playheadSeconds: Double? = nil) {
+        guard let resolved = resolvedVOD, activeVODID == resolved.info.id else { return }
+        chat = TwitchVODChatSnapshot(vodID: resolved.info.id, channel: resolved.info.channelLogin, status: .loading)
+        startChatEngine(for: resolved, initialPlayheadOverride: playheadSeconds)
+    }
+
+    private func startChatEngine(for resolved: TwitchResolvedVOD, initialPlayheadOverride: Double? = nil) {
         stopChatEngine()
         let gen = generation
         let engine = TwitchVODChatEngine(
@@ -243,7 +250,7 @@ public final class TwitchVODStore {
         )
         chatEngine = engine
         chatVersion = 0
-        let initialTime = pendingStartSeconds ?? savedPosition(for: resolved.info.id) ?? 0
+        let initialTime = initialPlayheadOverride ?? pendingStartSeconds ?? savedPosition(for: resolved.info.id) ?? 0
         chatListenTask = Task { [weak self] in
             await engine.start(initialPlayheadSeconds: initialTime, enableBackgroundProbes: !RunningTests.now)
             for await snap in engine.snapshots {

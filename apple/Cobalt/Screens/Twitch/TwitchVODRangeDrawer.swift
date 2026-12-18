@@ -2,15 +2,16 @@ import CobaltKit
 import CoreGraphics
 import SwiftUI
 
-// Watch-First expandable precision Range Drawer (`range` button on `TwitchVODPage`).
+// Direction A · Theater temporary precision Range Drawer (`range` button in Theater dock).
 //
-// Matches Astra's Watch-First mockup:
-//   - Header: `clip range`, `30s` / `60s` presets, reset-to-playhead button, close button.
-//   - Zoomed storyboard filmstrip (8 tiles loaded off-main via `TwitchVODStoryboardLoader`) + gold local hype
-//     waveform + dimmed outside masks + draggable gold In/Out handles + white playhead needle.
-//   - Edge steppers: `−1s` | `in H:MM:SS` (marks at playhead) | `+1s` and `−1s` | `out H:MM:SS` | `+1s`.
-//   - Coral `includes muted audio` warning whenever `[start, end]` overlaps any `mutedSegments`.
-//   - Bottom actions: `preview` loop toggle + prominent `edit clip (Ns)` extraction CTA.
+// Replaces the chat area temporarily while trimming (or occupies the right pane in wide/Book mode):
+//   - Elevated dark cinema card (`#27242F -> #19181E`, 24 pt corners, subtle top specular rim).
+//   - Header: `clip range` + gold duration readout, `30s` / `60s` presets, reset-to-playhead, close (44 pt targets).
+//   - 70 pt zoomed storyboard filmstrip (8 tiles loaded off-main via `TwitchVODStoryboardLoader`) + gold local hype
+//     waveform + coral muted-audio stripe + dimmed outside masks + draggable gold In/Out handles + playhead needle.
+//   - Two balanced pill edge steppers: `−` | `IN H:MM:SS` (marks at playhead) | `+` and `−` | `OUT H:MM:SS` | `+`.
+//   - Coral muted-audio warning whenever `[start, end]` overlaps any `mutedSegments`, or subtle drag hint otherwise.
+//   - Equal-width 46 pt bottom actions: `preview` / `stop loop` + luminous lavender `edit clip (Ns) →` handoff CTA.
 
 struct TwitchVODRangeDrawer: View {
     let duration: Double
@@ -30,8 +31,21 @@ struct TwitchVODRangeDrawer: View {
     let onCancelExtract: () -> Void
     let onClose: () -> Void
 
-    private static let gold = Color(red: 0.96, green: 0.65, blue: 0.14)
-    private static let coral = Color(red: 1.0, green: 0.36, blue: 0.34)
+    private static let gold = Color(hex: 0xFFC25C)
+    private static let goldGrip = Color(hex: 0x483213)
+    private static let coral = Color(hex: 0xFF756C)
+    private static let mutedInk = Color(hex: 0xADAAB9)
+    private static let clipInk = Color(hex: 0x211239)
+    private static let clipGradient = LinearGradient(
+        colors: [Color(hex: 0xE2D1FF), Color(hex: 0xBC98FF)],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    private static let cardGradient = LinearGradient(
+        colors: [Color(hex: 0x27242F), Color(hex: 0x19181E)],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
     private static let minLength: Double = 1.0
     private static let maxLength: Double = EditValidation.maxSeconds
 
@@ -72,26 +86,28 @@ struct TwitchVODRangeDrawer: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             headerRow
             filmstripScrubber
             edgeSteppersRow
-            if includesMutedAudio {
-                mutedAudioBanner
-            }
+            noticeRow
             if case .failed(let message) = extractionState {
                 Text(message)
                     .font(CobaltType.captionSmall)
-                    .foregroundStyle(CobaltColor.errorText)
+                    .foregroundStyle(Self.coral)
                     .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
             bottomActions
         }
-        .padding(12)
-        .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .background(Self.cardGradient, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(CobaltColor.hairline, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                .allowsHitTesting(false)
         }
         .task(id: "\(storyboard?.baseURL.absoluteString ?? "")-\(Int(windowLow / 10))-\(Int(windowSpan / 10))") {
             guard let storyboard else {
@@ -110,20 +126,33 @@ struct TwitchVODRangeDrawer: View {
         }
     }
 
+    // MARK: - Header
+
     private var headerRow: some View {
-        HStack(spacing: 8) {
-            Text(Copy.TwitchVOD.clipRange)
-                .font(Font.cobalt(12.5, .semibold))
-                .foregroundStyle(CobaltColor.text)
+        HStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(Copy.TwitchVOD.clipRange)
+                    .font(Font.cobalt(16, .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("\(clipLengthSeconds)s")
+                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(Self.gold)
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
             Spacer(minLength: 4)
-            presetPill(seconds: 30)
-            presetPill(seconds: 60)
+
+            presetButton(seconds: 30)
+            presetButton(seconds: 60)
+
             Button(action: onResetToPlayhead) {
                 Image(systemName: Symbol.Twitch.resetRange)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(CobaltColor.caption)
-                    .frame(width: 28, height: 28)
-                    .background(CobaltColor.elevated, in: Circle())
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Self.mutedInk)
+                    .frame(width: Metrics.hit, height: Metrics.hit)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("reset range to playhead")
@@ -131,30 +160,41 @@ struct TwitchVODRangeDrawer: View {
 
             Button(action: onClose) {
                 Image(systemName: Symbol.Twitch.close)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(CobaltColor.caption)
-                    .frame(width: 28, height: 28)
-                    .background(CobaltColor.elevated, in: Circle())
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(width: Metrics.hit, height: Metrics.hit)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.trailing, -8)
             .accessibilityLabel(Copy.Twitch.close)
         }
     }
 
-    private func presetPill(seconds: Double) -> some View {
+    private func presetButton(seconds: Double) -> some View {
         let active = abs((rangeEnd - rangeStart) - seconds) < 0.75
         return Button {
             onApplyPreset(seconds)
         } label: {
             Text("\(Int(seconds))s")
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(active ? Color.black : CobaltColor.caption)
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background(active ? Self.gold : CobaltColor.elevated, in: Capsule())
+                .font(.system(size: 13, weight: .semibold, design: .monospaced).monospacedDigit())
+                .foregroundStyle(active ? Self.gold : Self.mutedInk)
+                .padding(.horizontal, 8)
+                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(Self.gold.opacity(0.14))
+                            .padding(.vertical, 8)
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
+
+    // MARK: - Zoomed Storyboard Filmstrip
 
     private var filmstripScrubber: some View {
         GeometryReader { geo in
@@ -173,7 +213,7 @@ struct TwitchVODRangeDrawer: View {
                     if filmstripImages.isEmpty {
                         ForEach(0..<8, id: \.self) { idx in
                             Rectangle()
-                                .fill(Color.white.opacity(idx.isMultiple(of: 2) ? 0.05 : 0.08))
+                                .fill(Color.white.opacity(idx.isMultiple(of: 2) ? 0.05 : 0.09))
                         }
                     } else {
                         ForEach(Array(filmstripImages.enumerated()), id: \.offset) { _, img in
@@ -188,23 +228,32 @@ struct TwitchVODRangeDrawer: View {
                         }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let f = max(0, min(1, Double(value.location.x / w)))
+                            onSeekPlayhead(windowLow + f * span)
+                        }
+                )
 
-                // Gold local hype sparkline inside the zoomed window
+                // Local gold hype waveform inside zoomed window
                 localHypeWaveform(width: w, height: geo.size.height)
 
-                // Muted audio stripes within zoomed window
+                // Independent coral copyright-mute stripes
                 ForEach(Array(mutedSegments.enumerated()), id: \.offset) { _, seg in
                     if seg.overlaps(start: windowLow, end: windowHigh) {
                         let lo = max(windowLow, seg.offset)
                         let hi = min(windowHigh, seg.end)
                         let x = CGFloat((lo - windowLow) / span) * w
-                        let segW = max(2, CGFloat((hi - lo) / span) * w)
+                        let segW = max(3, CGFloat((hi - lo) / span) * w)
                         VStack {
                             Spacer()
-                            Rectangle()
-                                .fill(Self.coral.opacity(0.9))
-                                .frame(width: segW, height: 3.5)
+                            Capsule()
+                                .fill(Self.coral)
+                                .frame(width: segW, height: 5)
+                                .padding(.bottom, 5)
                         }
                         .offset(x: x)
                         .allowsHitTesting(false)
@@ -213,32 +262,34 @@ struct TwitchVODRangeDrawer: View {
 
                 // Dimmed outside masks
                 HStack(spacing: 0) {
-                    Rectangle().fill(Color.black.opacity(0.58)).frame(width: max(0, startX))
+                    Rectangle().fill(Color(hex: 0x090810).opacity(0.56)).frame(width: max(0, startX))
                     Color.clear.frame(width: max(0, endX - startX))
-                    Rectangle().fill(Color.black.opacity(0.58)).frame(maxWidth: .infinity)
+                    Rectangle().fill(Color(hex: 0x090810).opacity(0.56)).frame(maxWidth: .infinity)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .allowsHitTesting(false)
 
                 // Selected gold frame border
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Self.gold, lineWidth: 2)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Self.gold, lineWidth: 3)
                     .frame(width: max(handleW * 2, endX - startX), height: geo.size.height)
                     .offset(x: startX)
                     .allowsHitTesting(false)
 
                 // Playhead needle
-                Rectangle()
-                    .fill(Color.white)
-                    .frame(width: 2, height: geo.size.height)
-                    .shadow(color: .black.opacity(0.6), radius: 2)
-                    .offset(x: CGFloat(headFrac) * max(0, w - 2))
-                    .allowsHitTesting(false)
+                if playhead >= windowLow && playhead <= windowHigh {
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: 2, height: max(0, geo.size.height - 4))
+                        .shadow(color: .black.opacity(0.7), radius: 2)
+                        .offset(x: CGFloat(headFrac) * max(0, w - 2))
+                        .allowsHitTesting(false)
+                }
 
-                // Draggable In handle
+                // Draggable In handle (44 pt touch width)
                 handleKnob(isOut: false)
-                    .frame(width: 44, height: geo.size.height)
-                    .offset(x: max(-15, min(w - 29, startX - 15)))
+                    .frame(width: Metrics.hit, height: geo.size.height)
+                    .offset(x: max(-15, min(w - 29, startX - 22)))
                     .highPriorityGesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
@@ -257,10 +308,10 @@ struct TwitchVODRangeDrawer: View {
                             .onEnded { _ in activeDragHandle = nil }
                     )
 
-                // Draggable Out handle
+                // Draggable Out handle (44 pt touch width)
                 handleKnob(isOut: true)
-                    .frame(width: 44, height: geo.size.height)
-                    .offset(x: max(-15, min(w - 29, endX - 29)))
+                    .frame(width: Metrics.hit, height: geo.size.height)
+                    .offset(x: max(-15, min(w - 29, endX - 22)))
                     .highPriorityGesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
@@ -280,20 +331,21 @@ struct TwitchVODRangeDrawer: View {
                     )
             }
         }
-        .frame(height: 54)
+        .frame(height: 70)
+        .padding(.horizontal, 4)
     }
 
     private func handleKnob(isOut: Bool) -> some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Self.gold)
-                .frame(width: 14, height: 48)
+                .frame(width: 14, height: 70)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color.black.opacity(0.65))
-                        .frame(width: 2, height: 18)
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Self.goldGrip)
+                        .frame(width: 3, height: 22)
                 }
-                .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
         }
         .contentShape(Rectangle())
         .accessibilityLabel(isOut ? "out handle" : "in handle")
@@ -307,19 +359,21 @@ struct TwitchVODRangeDrawer: View {
             for bucket in localBuckets where bucket.coverage != .unknown {
                 let mid = (bucket.startSeconds + bucket.endSeconds) * 0.5
                 let x = CGFloat((mid - windowLow) / span) * size.width
-                let barH = max(3, CGFloat(bucket.normalizedIntensity) * (size.height * 0.65))
+                let barH = max(3, CGFloat(bucket.normalizedIntensity) * (size.height * 0.58))
                 var path = Path()
                 path.move(to: CGPoint(x: x, y: size.height))
                 path.addLine(to: CGPoint(x: x, y: size.height - barH))
                 ctx.stroke(
                     path,
-                    with: .color(Self.gold.opacity(0.75)),
+                    with: .color(Self.gold.opacity(0.70)),
                     style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
                 )
             }
         }
         .allowsHitTesting(false)
     }
+
+    // MARK: - Edge Steppers
 
     private var edgeSteppersRow: some View {
         HStack(spacing: 8) {
@@ -341,7 +395,7 @@ struct TwitchVODRangeDrawer: View {
                     }
                 }
             )
-            Spacer(minLength: 4)
+
             edgeControl(
                 label: Copy.TwitchVOD.markOut,
                 seconds: rangeEnd,
@@ -369,96 +423,115 @@ struct TwitchVODRangeDrawer: View {
         onStep: @escaping (Double) -> Void,
         onMarkAtPlayhead: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             Button { onStep(-1) } label: {
                 Image(systemName: "minus")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(CobaltColor.text)
-                    .frame(width: 28, height: 28)
-                    .background(CobaltColor.elevated, in: Circle())
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: Metrics.hit, height: Metrics.hit)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(label) minus 1 second")
 
             Button(action: onMarkAtPlayhead) {
-                HStack(spacing: 4) {
-                    Text(label)
-                        .font(Font.cobalt(11, .medium))
-                        .foregroundStyle(CobaltColor.caption)
+                VStack(spacing: 1) {
+                    Text(label.uppercased())
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(Color(hex: 0xBEB8CE))
                     Text(TwitchVODAddress.formatClock(seconds))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(CobaltColor.text)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .background(CobaltColor.elevated, in: Capsule())
+                .frame(maxWidth: .infinity, minHeight: Metrics.hit)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("mark \(label) at playhead")
 
             Button { onStep(1) } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(CobaltColor.text)
-                    .frame(width: 28, height: 28)
-                    .background(CobaltColor.elevated, in: Circle())
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: Metrics.hit, height: Metrics.hit)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(label) plus 1 second")
         }
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var mutedAudioBanner: some View {
-        HStack(spacing: 6) {
-            Image(systemName: Symbol.Twitch.muted)
-                .font(.system(size: 11.5, weight: .semibold))
-            Text(Copy.TwitchVOD.includesMutedAudio)
-                .font(Font.cobalt(11.5, .medium))
+    // MARK: - Muted Audio Notice / Hint
+
+    private var noticeRow: some View {
+        Group {
+            if includesMutedAudio {
+                HStack(spacing: 6) {
+                    Image(systemName: Symbol.Twitch.muted)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(Copy.TwitchVOD.includesMutedSentence)
+                        .font(Font.cobalt(12, .medium))
+                        .lineLimit(2)
+                }
+                .foregroundStyle(Self.coral)
+                .accessibilityIdentifier("twitch.vod.range.mutedWarning")
+            } else {
+                Text(Copy.TwitchVOD.rangeDragHint)
+                    .font(Font.cobalt(12))
+                    .foregroundStyle(Color(hex: 0xC7C2D2))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
         }
-        .foregroundStyle(Self.coral)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Self.coral.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .accessibilityIdentifier("twitch.vod.range.mutedWarning")
+        .frame(maxWidth: .infinity, minHeight: 20, alignment: .center)
     }
+
+    // MARK: - Bottom Actions
 
     @ViewBuilder
     private var bottomActions: some View {
         if case .extracting(let frac, let stage) = extractionState {
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
                     Text(stage)
                         .font(CobaltType.captionSmall)
-                        .foregroundStyle(CobaltColor.text)
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer()
                     Text("\(Int((frac * 100).rounded()))%")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(CobaltColor.linkBlue)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(Color(hex: 0xC7A5FF))
                     Button(Copy.Editor.cancel, action: onCancelExtract)
-                        .font(CobaltType.captionSmall)
-                        .foregroundStyle(CobaltColor.caption)
+                        .font(Font.cobalt(12, .semibold))
+                        .foregroundStyle(Self.mutedInk)
                         .buttonStyle(.plain)
                 }
                 ProgressView(value: frac)
-                    .tint(CobaltColor.linkBlue)
+                    .tint(Color(hex: 0xC7A5FF))
             }
             .padding(.top, 2)
         } else {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Button(action: onTogglePreviewLoop) {
                     Label(
                         isPreviewLooping ? Copy.TwitchVOD.stopPreview : Copy.TwitchVOD.preview,
                         systemImage: isPreviewLooping ? "stop.fill" : Symbol.Twitch.previewLoop
                     )
-                    .font(Font.cobalt(12.5, .semibold))
-                    .foregroundStyle(isPreviewLooping ? Self.gold : CobaltColor.text)
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
+                    .font(Font.cobalt(13.5, .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(isPreviewLooping ? Self.gold : .white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
                     .background(
-                        isPreviewLooping ? Self.gold.opacity(0.18) : CobaltColor.elevated,
+                        isPreviewLooping ? Self.gold.opacity(0.18) : Color.white.opacity(0.08),
                         in: Capsule()
                     )
                 }
@@ -468,14 +541,20 @@ struct TwitchVODRangeDrawer: View {
                 Button(action: onEditClip) {
                     HStack(spacing: 6) {
                         Text(Copy.TwitchVOD.editClip(clipLengthSeconds))
-                            .font(Font.cobalt(12.5, .semibold).monospacedDigit())
+                            .font(Font.cobalt(13.5, .semibold).monospacedDigit())
+                            .lineLimit(1)
                         Image(systemName: "arrow.right")
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                     }
-                    .foregroundStyle(CobaltColor.onText)
+                    .foregroundStyle(Self.clipInk)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .background(CobaltColor.text, in: Capsule())
+                    .frame(height: 46)
+                    .background(Self.clipGradient, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.42), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(isExtracting)

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import CobaltKit
@@ -593,5 +594,169 @@ struct TwitchVODTests {
         let data = try JSONEncoder().encode(item)
         let decoded = try JSONDecoder().decode(PaneItem.self, from: data)
         #expect(decoded == item)
+    }
+
+    // MARK: - Direction A · Theater Layout, Duo Rail Clearance & Peak Navigation
+
+    @Test("TwitchVODLayout reserves trailing clearance on iPhone Duo Outer Portrait and stays symmetric on compact iPhone and Duo Inner Portrait")
+    func duoRailClearanceAcrossPostures() {
+        // iPhone Duo Outer Portrait (466 x 678): top-trailing punch-hole occlusion, no division, window trailing safe area 0
+        let duoOuter = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 466, height: 678),
+            localTrailingSafeArea: 0,
+            hostTrailingSafeArea: 0,
+            occlusion: CGRect(x: 416, y: 10, width: 34, height: 34),
+            anyDivision: nil,
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: false,
+            isMac: false
+        )
+        #expect(duoOuter.hasFloatingPortraitRail)
+        #expect(duoOuter.portraitRailTrailing == TwitchVODLayout.floatingRailMinTrailing)
+        #expect(duoOuter.leadingInset == TwitchVODLayout.standardInset)
+
+        // iPhone Duo Inner Portrait (669 x 951): horizontal top navigation bar, anyDivision present -> no floating side rail
+        let duoInnerPortrait = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 669, height: 951),
+            localTrailingSafeArea: 0,
+            hostTrailingSafeArea: 0,
+            occlusion: nil,
+            anyDivision: CGRect(x: 0, y: 470, width: 669, height: 12),
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: false,
+            isMac: false
+        )
+        #expect(!duoInnerPortrait.hasFloatingPortraitRail)
+        #expect(duoInnerPortrait.portraitRailTrailing == TwitchVODLayout.standardInset)
+
+        // Standard Compact iPhone (402 x 874): centered Dynamic Island -> symmetric 16 pt
+        let compactPhone = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 402, height: 874),
+            localTrailingSafeArea: 0,
+            hostTrailingSafeArea: 0,
+            occlusion: CGRect(x: 138, y: 11, width: 126, height: 37),
+            anyDivision: nil,
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: false,
+            isMac: false
+        )
+        #expect(!compactPhone.hasFloatingPortraitRail)
+        #expect(compactPhone.portraitRailTrailing == TwitchVODLayout.standardInset)
+
+        // Duo Inner Landscape (951 x 669, side-by-side): media keeps 16 pt; right pane does not double-inset if localTrailingSafeArea == 0
+        let duoLandscapeClearedByHost = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 893, height: 669),
+            localTrailingSafeArea: 0,
+            hostTrailingSafeArea: 58,
+            occlusion: CGRect(x: 840, y: 20, width: 34, height: 34),
+            anyDivision: CGRect(x: 470, y: 0, width: 12, height: 669),
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: true,
+            isMac: false
+        )
+        #expect(duoLandscapeClearedByHost.portraitRailTrailing == TwitchVODLayout.standardInset)
+        #expect(duoLandscapeClearedByHost.wideTrailingGutter == TwitchVODLayout.standardInset)
+
+        // Duo Inner Landscape when local view extends under the 58 pt trailing rail
+        let duoLandscapeLocalRail = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 951, height: 669),
+            localTrailingSafeArea: 58,
+            hostTrailingSafeArea: 58,
+            occlusion: nil,
+            anyDivision: CGRect(x: 470, y: 0, width: 12, height: 669),
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: true,
+            isMac: false
+        )
+        #expect(duoLandscapeLocalRail.portraitRailTrailing == TwitchVODLayout.standardInset)
+        #expect(duoLandscapeLocalRail.wideTrailingGutter == 72)
+
+        // Fullscreen & macOS stay standard
+        let fullscreen = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 466, height: 678),
+            localTrailingSafeArea: 58,
+            hostTrailingSafeArea: 58,
+            occlusion: CGRect(x: 416, y: 10, width: 34, height: 34),
+            anyDivision: nil,
+            ownsGlassHUD: true,
+            isFullscreen: true,
+            isTabletop: false,
+            isWideSideBySide: false,
+            isMac: false
+        )
+        #expect(fullscreen == .standard)
+
+        let mac = TwitchVODLayout.railClearance(
+            containerSize: CGSize(width: 466, height: 678),
+            localTrailingSafeArea: 58,
+            hostTrailingSafeArea: 58,
+            occlusion: CGRect(x: 416, y: 10, width: 34, height: 34),
+            anyDivision: nil,
+            ownsGlassHUD: true,
+            isFullscreen: false,
+            isTabletop: false,
+            isWideSideBySide: false,
+            isMac: true
+        )
+        #expect(mac == .standard)
+    }
+
+    @Test("TwitchVODLayout thins colliding peak pins by highest count and steps prev/next cleanly")
+    func peakCollisionThinningAndStepping() {
+        let emoteURL = URL(string: "https://cdn.7tv.app/emote/test/2x.webp")!
+        let makePeak: (String, Double, Int) -> TwitchVODHypePeak = { id, sec, count in
+            TwitchVODHypePeak(
+                id: id,
+                offsetSeconds: sec,
+                emote: ChatEmote(id: id, name: id, url: emoteURL, animated: false, source: .sevenTv),
+                count: count,
+                messagesPerMinute: Double(count * 2)
+            )
+        }
+
+        // Peaks at 100s (count 30) and 115s (count 90) collide on a 300 pt wide track for a 3600s VOD (~1.25 pt apart)
+        let peaks = [
+            makePeak("p1", 100, 30),
+            makePeak("p2", 115, 90),
+            makePeak("p3", 1800, 55),
+            makePeak("p4", 3200, 75),
+        ]
+
+        let visible = TwitchVODLayout.visiblePeakIndices(peaks: peaks, duration: 3600, trackWidth: 300, minSpacing: 30)
+        // Keeps p2 (count 90) over p1 (count 30), plus p3 and p4 in chronological order
+        #expect(visible == [1, 2, 3])
+
+        // Next/previous stepping with wraparound and 1.5s tolerance
+        #expect(TwitchVODLayout.adjacentPeak(in: peaks, from: 0, direction: .next)?.id == "p1")
+        #expect(TwitchVODLayout.adjacentPeak(in: peaks, from: 115, direction: .next)?.id == "p3")
+        #expect(TwitchVODLayout.adjacentPeak(in: peaks, from: 3200, direction: .next)?.id == "p1")
+        #expect(TwitchVODLayout.adjacentPeak(in: peaks, from: 116, direction: .previous)?.id == "p1")
+        #expect(TwitchVODLayout.adjacentPeak(in: peaks, from: 100, direction: .previous)?.id == "p4")
+
+        // Nearest peak highlight
+        #expect(TwitchVODLayout.nearestPeakID(in: peaks, to: 1812) == "p3")
+        #expect(TwitchVODLayout.nearestPeakID(in: peaks, to: 900) == nil)
+    }
+
+    @Test("TwitchVODLayout formats compact relative ages")
+    func formatsRelativeAges() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-30), now: now) == "just now")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-600), now: now) == "10m ago")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-5 * 3600), now: now) == "5h ago")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-2 * 86400), now: now) == "2d ago")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-14 * 86400), now: now) == "2w ago")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-90 * 86400), now: now) == "3mo ago")
+        #expect(TwitchVODLayout.formatRelativeAge(from: now.addingTimeInterval(-400 * 86400), now: now) == "1y ago")
     }
 }

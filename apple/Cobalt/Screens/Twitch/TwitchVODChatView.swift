@@ -4,18 +4,24 @@ import SwiftUI
 // Synchronized VOD chat replay pane reusing `TwitchChatRow`, `SevenTvPaintedLabel`, `EmotePicture`,
 // and `TwitchEmoteInspectorSheet` (apple/ARCHITECTURE.md rules 2 & 3).
 //
-// Features:
-//   - Header with `chat replay`, `7tv` badge, `synced` / `paused` indicator, and optional compact chat-expand toggle.
-//   - Tappable timestamp chip (`1:14:19`) on each line to seek the VOD directly.
+// Direction A · Theater styling:
+//   - Transparent over the dark theater canvas (no light/dark seam), with subtle edge fade on the log.
+//   - Compact header (`chat replay` + `7TV` pill + dot-prefixed `synced`/`paused` + 44 pt expand toggle).
+//   - Tappable monospaced timestamp chips (`1:14:19`) on each line to seek directly.
 //   - Scroll-phase follow/pause state machine (`"paused · N new"` / `"jump to playhead"` Clear Liquid Glass capsule).
-//   - Read-only tap-to-inspect on any emote or zero-width combo (Copy name, Add to 7TV set, Open on 7tv.app).
+//   - Distinct recovery states: retryable chat-only failure (keeping playback & clipping usable) vs.
+//     permanently absent chat replay (calm explanation, no misleading retry button).
 
 struct TwitchVODChatView: View {
     let snapshot: TwitchVODChatSnapshot
     let canAddEmotes: Bool
     var showExpandToggle: Bool = false
     var isChatExpanded: Bool = false
+    var leadingInset: CGFloat = 16
+    var trailingInset: CGFloat = 16
+    var headerTrailingInset: CGFloat = 16
     var onToggleExpandChat: (() -> Void)? = nil
+    var onRetryChat: (() -> Void)? = nil
     let onSeekTo: (Double) -> Void
     let onAddEmote: (ChatEmote) -> Void
     let onTapEmote: (ChatEmote, [ChatEmote]) -> Void
@@ -27,6 +33,11 @@ struct TwitchVODChatView: View {
     @State private var pausedAtID: String?
 
     private static let bottomAnchor = "twitch-vod-chat-bottom"
+    private static let syncedDot = Color(hex: 0x6DD9B0)
+    private static let pausedGold = Color(hex: 0xFFC25C)
+    private static let sevenTvRed = Color(hex: 0xFC504B)
+    private static let mutedInk = Color(hex: 0xB6B5BF)
+    private static let iconTint = Color(hex: 0xCEC4E8)
 
     private var lines: [TwitchChatLine] { snapshot.lines }
 
@@ -38,121 +49,207 @@ struct TwitchVODChatView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider().overlay(CobaltColor.border.opacity(0.6))
-            chatBody
+        Group {
+            switch snapshot.status {
+            case .failed:
+                chatFailedState
+            case .unavailable where lines.isEmpty:
+                chatPermanentlyUnavailableState
+            default:
+                VStack(spacing: 0) {
+                    header
+                    chatBody
+                }
+            }
         }
-        .background(CobaltColor.bg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    // MARK: - Header
 
     private var header: some View {
         HStack(spacing: 7) {
-            Image(systemName: Symbol.Twitch.chat)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(CobaltColor.caption)
             Text(Copy.TwitchVOD.chatReplay)
-                .font(Font.cobalt(13, .semibold))
-                .foregroundStyle(CobaltColor.text)
+                .font(Font.cobalt(15, .semibold))
+                .foregroundStyle(.white)
                 .lineLimit(1)
-            Text(Copy.TwitchVOD.sevenTvBadge)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(TwitchChatPalette.twitch)
+
+            Text(Copy.TwitchVOD.sevenTvBadge.uppercased())
+                .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(TwitchChatPalette.twitch.opacity(0.16), in: Capsule())
+                .padding(.vertical, 2.5)
+                .background(Self.sevenTvRed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
 
-            statusBadge
+            statusIndicator
 
             if showExpandToggle, let onToggleExpandChat {
                 Button(action: onToggleExpandChat) {
                     Image(systemName: isChatExpanded ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(CobaltColor.caption)
-                        .frame(width: 30, height: 30)
-                        .background(CobaltColor.surface, in: Circle())
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: Metrics.hit, height: Metrics.hit)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, -10)
                 .accessibilityLabel(isChatExpanded ? Copy.TwitchVOD.showControls : Copy.TwitchVOD.expandChat)
+                .accessibilityIdentifier("twitch.vod.chat.expandToggle")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
+        .padding(.leading, leadingInset)
+        .padding(.trailing, headerTrailingInset)
+        .frame(height: 44)
     }
 
     @ViewBuilder
-    private var statusBadge: some View {
+    private var statusIndicator: some View {
         switch snapshot.status {
         case .loading:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.white.opacity(0.75))
                 Text(Copy.Twitch.connecting)
-                    .font(Font.cobalt(11))
-                    .foregroundStyle(CobaltColor.caption)
+                    .font(Font.cobalt(12, .medium))
+                    .foregroundStyle(Self.mutedInk)
+                    .lineLimit(1)
             }
         case .failed(let msg):
             Text(msg)
-                .font(Font.cobalt(11))
+                .font(Font.cobalt(11.5))
                 .foregroundStyle(CobaltColor.errorText)
                 .lineLimit(1)
         case .unavailable:
-            Text(Copy.TwitchVOD.noChatReplay)
-                .font(Font.cobalt(11))
-                .foregroundStyle(CobaltColor.caption)
+            Text(Copy.TwitchVOD.noChatReplayTitle)
+                .font(Font.cobalt(12))
+                .foregroundStyle(Self.mutedInk)
                 .lineLimit(1)
         case .idle, .ready:
-            Text(following ? Copy.TwitchVOD.synced : Copy.Twitch.paused)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(following ? CobaltColor.caption : Color.orange)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    (following ? CobaltColor.surface : Color.orange.opacity(0.16)),
-                    in: Capsule()
-                )
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(following ? Self.syncedDot : Self.pausedGold)
+                    .frame(width: 6, height: 6)
+                Text(following ? Copy.TwitchVOD.synced : Copy.Twitch.paused)
+                    .font(Font.cobalt(12, .medium))
+                    .foregroundStyle(following ? Self.mutedInk : Self.pausedGold)
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
+
+    // MARK: - Recovery & Empty States
+
+    private var chatFailedState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: Symbol.Twitch.chat)
+                .font(.system(size: 26, weight: .regular))
+                .foregroundStyle(Self.iconTint)
+
+            Text(Copy.TwitchVOD.chatFailedTitle)
+                .font(Font.cobalt(17, .semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+
+            Text(Copy.TwitchVOD.chatFailedBody)
+                .font(Font.cobalt(13.5))
+                .foregroundStyle(Color(hex: 0xC5C0CF))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 280)
+
+            if let onRetryChat {
+                Button(action: onRetryChat) {
+                    Label(Copy.TwitchVOD.tryAgain, systemImage: Symbol.Twitch.retry)
+                        .font(Font.cobalt(13.5, .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: Metrics.hit)
+                        .mediaGlassCapsule()
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityIdentifier("twitch.vod.chat.retry")
+            }
+        }
+        .padding(.leading, leadingInset)
+        .padding(.trailing, trailingInset)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var chatPermanentlyUnavailableState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: Symbol.Twitch.chat)
+                .font(.system(size: 26, weight: .regular))
+                .foregroundStyle(Self.iconTint.opacity(0.85))
+
+            Text(Copy.TwitchVOD.noChatReplayTitle)
+                .font(Font.cobalt(17, .semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+
+            Text(Copy.TwitchVOD.noChatReplayBody)
+                .font(Font.cobalt(13.5))
+                .foregroundStyle(Color(hex: 0xC5C0CF))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 280)
+        }
+        .padding(.leading, leadingInset)
+        .padding(.trailing, trailingInset)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Scrolling Replay Log
 
     private var chatBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    if lines.isEmpty, snapshot.status == .unavailable {
-                        Text(Copy.TwitchVOD.noChatReplay)
-                            .font(Font.cobalt(12.5))
-                            .foregroundStyle(CobaltColor.caption)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 32)
-                    } else {
-                        ForEach(lines) { line in
-                            let stamp = line.vodOffsetSeconds.map { TwitchVODAddress.formatClock($0) }
-                            TwitchChatRow(
-                                line: line,
-                                paint: snapshot.paints[line.login],
-                                sevenTvBadge: snapshot.sevenTvBadges[line.login],
-                                canAddEmotes: canAddEmotes,
-                                paused: isUserDragging,
-                                vodTimestamp: stamp,
-                                onReply: nil,
-                                onAddEmote: onAddEmote,
-                                onTapEmote: onTapEmote,
-                                onTapTimestamp: line.vodOffsetSeconds.map { offset in
-                                    {
-                                        following = true
-                                        pausedAtID = nil
-                                        onSeekTo(offset)
-                                    }
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(lines) { line in
+                        let stamp = line.vodOffsetSeconds.map { TwitchVODAddress.formatClock($0) }
+                        TwitchChatRow(
+                            line: line,
+                            paint: snapshot.paints[line.login],
+                            sevenTvBadge: snapshot.sevenTvBadges[line.login],
+                            canAddEmotes: canAddEmotes,
+                            paused: isUserDragging,
+                            vodTimestamp: stamp,
+                            onReply: nil,
+                            onAddEmote: onAddEmote,
+                            onTapEmote: onTapEmote,
+                            onTapTimestamp: line.vodOffsetSeconds.map { offset in
+                                {
+                                    following = true
+                                    pausedAtID = nil
+                                    onSeekTo(offset)
                                 }
-                            )
-                            .equatable()
-                        }
+                            }
+                        )
+                        .equatable()
                     }
                     Color.clear.frame(height: 1).id(Self.bottomAnchor)
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 6)
+                .padding(.leading, max(4, leadingInset - 8))
+                .padding(.trailing, max(4, trailingInset - 8))
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+            }
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.03),
+                        .init(color: .black, location: 0.97),
+                        .init(color: .clear, location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
             .defaultScrollAnchor(.bottom, for: .alignment)
             .defaultScrollAnchor(.top, for: .sizeChanges)
@@ -205,14 +302,15 @@ struct TwitchVODChatView: View {
                             systemImage: Symbol.Twitch.down
                         )
                         .font(Font.cobalt(12.5, .semibold).monospacedDigit())
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 34)
+                        .lineLimit(1)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 38)
                         .foregroundStyle(.white)
                         .mediaGlassCapsule(tint: TwitchChatPalette.twitch)
-                        .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+                        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
                     }
                     .buttonStyle(.plain)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 8)
                     .transition(.opacity)
                     .accessibilityIdentifier("twitch.vod.chat.jumpToPlayhead")
                 }

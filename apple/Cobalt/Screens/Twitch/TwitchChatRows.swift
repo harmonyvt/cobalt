@@ -108,16 +108,18 @@ struct TwitchChatRow: View, Equatable {
                     .foregroundStyle(CobaltColor.caption)
                 }
                 if let vodTimestamp {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Button {
                             onTapTimestamp?()
                         } label: {
                             Text(vodTimestamp)
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(CobaltColor.caption)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(Color(hex: 0xA19DAE))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(CobaltColor.surface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .background(Color.white.opacity(scheme == .dark ? 0.06 : 0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("seek to \(vodTimestamp)")
