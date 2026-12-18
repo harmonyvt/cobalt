@@ -47,7 +47,17 @@ public actor TwitchVODResolver {
     video(id: $vodID) { \
       id title description lengthSeconds broadcastType createdAt viewCount seekPreviewsURL \
       previewThumbnailURL(width: 640, height: 360) \
-      mutedSegments { offset duration } \
+      muteInfo { mutedSegmentConnection { nodes { offset duration } } } \
+      game { name } \
+      owner { id login displayName profileImageURL(width: 150) } \
+    } }
+    """
+
+    private static let vodInfoMinimalQuery = """
+    query VideoMetadataMinimal($vodID: ID!) { \
+    video(id: $vodID) { \
+      id title description lengthSeconds broadcastType createdAt viewCount seekPreviewsURL \
+      previewThumbnailURL(width: 640, height: 360) \
       game { name } \
       owner { id login displayName profileImageURL(width: 150) } \
     } }
@@ -149,23 +159,54 @@ public actor TwitchVODResolver {
 
     // MARK: - Metadata & Storyboards
 
-    /// Fetches VOD metadata (`title`, `lengthSeconds`, `owner`, `mutedSegments`, `seekPreviewsURL`).
+    /// Fetches VOD metadata (`title`, `lengthSeconds`, `owner`, `muteInfo`, `seekPreviewsURL`).
+    /// Falls back to a minimal query if Twitch rejects optional fields (e.g. `muteInfo` schema drift),
+    /// and retries anonymously if a stale OAuth token is rejected.
     public func fetchVODInfo(vodID: String, authToken: String? = nil) async throws -> TwitchVODInfo {
         MainThreadGuard.assertOffMain("TwitchVODResolver.fetchVODInfo")
         let clean = vodID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TwitchVODAddress.isValidVideoID(clean) else { throw TwitchVODError.invalidVODID }
 
+        let trimmedAuth = authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authToUse = (trimmedAuth?.isEmpty == false) ? trimmedAuth : nil
+
+        do {
+            return try await requestVODInfo(
+                vodID: clean,
+                operationName: "VideoMetadata",
+                query: Self.vodInfoQuery,
+                authToken: authToUse
+            )
+        } catch TwitchVODError.unavailable {
+            throw TwitchVODError.unavailable
+        } catch {
+            // If Twitch rejected an optional field (schema drift) or stale auth, fall back to minimal anonymous query.
+            return try await requestVODInfo(
+                vodID: clean,
+                operationName: "VideoMetadataMinimal",
+                query: Self.vodInfoMinimalQuery,
+                authToken: nil
+            )
+        }
+    }
+
+    private func requestVODInfo(
+        vodID: String,
+        operationName: String,
+        query: String,
+        authToken: String?
+    ) async throws -> TwitchVODInfo {
         let payload = InfoRequest(
-            operationName: "VideoMetadata",
-            query: Self.vodInfoQuery,
-            variables: .init(vodID: clean)
+            operationName: operationName,
+            query: query,
+            variables: .init(vodID: vodID)
         )
         var req = URLRequest(url: Self.gqlURL, timeoutInterval: 12)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(TwitchStreamResolver.webClientID, forHTTPHeaderField: "Client-ID")
-        if let auth = authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
-            req.setValue("OAuth \(auth)", forHTTPHeaderField: "Authorization")
+        if let authToken {
+            req.setValue("OAuth \(authToken)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try JSONEncoder().encode(payload)
         let (data, http) = try await fetch(req)
@@ -173,31 +214,36 @@ public actor TwitchVODResolver {
             throw TwitchVODError.playlistFailed(http.statusCode)
         }
         let decoded = try JSONDecoder().decode(InfoResponse.self, from: data)
-        guard let v = decoded.data?.video else {
-            throw TwitchVODError.unavailable
+        if let v = decoded.data?.video {
+            let login = v.owner?.login ?? ""
+            let rawMuted = v.muteInfo?.mutedSegmentConnection?.nodes ?? v.mutedSegments ?? []
+            let muted = rawMuted.compactMap { seg -> TwitchVODMutedSegment? in
+                guard let off = seg.offset, let dur = seg.duration, dur > 0 else { return nil }
+                return TwitchVODMutedSegment(offset: off, duration: dur)
+            }
+            return TwitchVODInfo(
+                id: v.id ?? vodID,
+                title: v.title ?? "vod #\(vodID)",
+                description: v.description,
+                channelID: v.owner?.id,
+                channelLogin: login,
+                channelDisplayName: v.owner?.displayName ?? login,
+                channelAvatarURL: v.owner?.profileImageURL.flatMap(URL.init(string:)),
+                gameName: v.game?.name,
+                broadcastType: TwitchVODBroadcastType(wireValue: v.broadcastType),
+                durationSeconds: Double(v.lengthSeconds ?? 0),
+                viewCount: v.viewCount ?? 0,
+                createdAt: v.createdAt.flatMap(TwitchHLSParser.parseISO8601),
+                thumbnailURL: v.previewThumbnailURL.flatMap(URL.init(string:)),
+                mutedSegments: TwitchVODMutedSegment.merged(muted),
+                seekPreviewsURL: v.seekPreviewsURL.flatMap(URL.init(string:))
+            )
         }
-        let login = v.owner?.login ?? ""
-        let muted = (v.mutedSegments ?? []).compactMap { seg -> TwitchVODMutedSegment? in
-            guard let off = seg.offset, let dur = seg.duration, dur > 0 else { return nil }
-            return TwitchVODMutedSegment(offset: off, duration: dur)
+        if let errors = decoded.errors, !errors.isEmpty {
+            let msg = errors.compactMap(\.message).joined(separator: "; ")
+            throw TwitchVODError.tokenFailed(msg.isEmpty ? "couldn't load vod metadata" : msg)
         }
-        return TwitchVODInfo(
-            id: v.id ?? clean,
-            title: v.title ?? "vod #\(clean)",
-            description: v.description,
-            channelID: v.owner?.id,
-            channelLogin: login,
-            channelDisplayName: v.owner?.displayName ?? login,
-            channelAvatarURL: v.owner?.profileImageURL.flatMap(URL.init(string:)),
-            gameName: v.game?.name,
-            broadcastType: TwitchVODBroadcastType(wireValue: v.broadcastType),
-            durationSeconds: Double(v.lengthSeconds ?? 0),
-            viewCount: v.viewCount ?? 0,
-            createdAt: v.createdAt.flatMap(TwitchHLSParser.parseISO8601),
-            thumbnailURL: v.previewThumbnailURL.flatMap(URL.init(string:)),
-            mutedSegments: muted,
-            seekPreviewsURL: v.seekPreviewsURL.flatMap(URL.init(string:))
-        )
+        throw TwitchVODError.unavailable
     }
 
     /// Fetches and parses CloudFront storyboard metadata from `seekPreviewsURL` (`*-info.json`).
@@ -413,6 +459,7 @@ public actor TwitchVODResolver {
 
     private struct InfoResponse: Decodable {
         let data: Payload?
+        let errors: [TokenResponse.GQLError]?
         struct Payload: Decodable {
             let video: RawVideo?
         }
@@ -426,9 +473,16 @@ public actor TwitchVODResolver {
             let viewCount: Int?
             let previewThumbnailURL: String?
             let seekPreviewsURL: String?
+            let muteInfo: RawMuteInfo?
             let mutedSegments: [RawMuted]?
             let game: RawGame?
             let owner: RawOwner?
+        }
+        struct RawMuteInfo: Decodable {
+            let mutedSegmentConnection: RawMutedConnection?
+        }
+        struct RawMutedConnection: Decodable {
+            let nodes: [RawMuted]?
         }
         struct RawMuted: Decodable {
             let offset: Double?

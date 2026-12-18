@@ -168,8 +168,14 @@ public final class TwitchVODStore {
                 return
             } catch {
                 guard let self, gen == self.generation, self.activeVODID == clean else { return }
+                let message = error.localizedDescription
                 self.isLoadingVOD = false
-                self.loadError = error.localizedDescription
+                self.loadError = message
+                self.chat = TwitchVODChatSnapshot(vodID: clean, channel: self.channelHint ?? "", status: .failed(message))
+                Telemetry.log(.warn, .net, "twitch vod resolve failed", data: [
+                    "vod": .string(clean),
+                    "error": .string(message),
+                ])
             }
         }
         await resolveTask?.value

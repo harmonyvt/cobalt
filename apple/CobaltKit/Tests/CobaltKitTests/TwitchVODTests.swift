@@ -155,7 +155,11 @@ struct TwitchVODTests {
               "seekPreviewsURL": null,
               "owner": { "id": "44445592", "login": "ludwig", "displayName": "ludwig", "profileImageURL": "https://cdn.example.com/avatar.png" },
               "game": { "name": "Mario Kart 8 Deluxe" },
-              "mutedSegments": [{ "offset": 4460, "duration": 180 }]
+              "muteInfo": {
+                "mutedSegmentConnection": {
+                  "nodes": [{ "offset": 4460, "duration": 180 }]
+                }
+              }
             }
           }
         }
@@ -184,6 +188,9 @@ struct TwitchVODTests {
                 if body.contains("videoPlaybackAccessToken") {
                     return (Data(tokenJSON.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
                 }
+                #expect(body.contains("muteInfo"))
+                #expect(body.contains("mutedSegmentConnection"))
+                #expect(!body.contains("mutedSegments"))
                 return (Data(infoJSON.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
             throw URLError(.badURL)
@@ -215,6 +222,91 @@ struct TwitchVODTests {
         await #expect(throws: TwitchVODError.subscriberOnly) {
             _ = try await subOnlyResolver.fetchPlaybackToken(vodID: "2198765433")
         }
+    }
+
+    @Test("TwitchVODResolver handles null mutedSegmentConnection, falls back to minimal query on schema drift, and surfaces GQL errors")
+    func handlesMuteInfoNullAndSchemaDriftFallback() async throws {
+        let nullMuteJSON = """
+        {
+          "data": {
+            "video": {
+              "id": "2960751932",
+              "title": "late night stream",
+              "lengthSeconds": 36290,
+              "broadcastType": "ARCHIVE",
+              "createdAt": "2026-12-18T10:00:00Z",
+              "viewCount": 1400,
+              "previewThumbnailURL": "https://static-cdn.jtvnw.net/cf_vods/thumb.jpg",
+              "seekPreviewsURL": "https://d2nvs31859zcd8.cloudfront.net/abc/storyboards/2960751932-info.json",
+              "muteInfo": { "mutedSegmentConnection": null },
+              "game": { "name": "Just Chatting" },
+              "owner": { "id": "999", "login": "nymphelia", "displayName": "nymphelia", "profileImageURL": null }
+            }
+          }
+        }
+        """
+        let nullMuteResolver = TwitchVODResolver { request in
+            (Data(nullMuteJSON.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let info = try await nullMuteResolver.fetchVODInfo(vodID: "2960751932")
+        #expect(info.id == "2960751932")
+        #expect(info.channelLogin == "nymphelia")
+        #expect(info.mutedSegments.isEmpty)
+
+        actor OpRecorder {
+            var ops: [String] = []
+            func record(_ body: String) {
+                if body.contains("VideoMetadataMinimal") {
+                    ops.append("VideoMetadataMinimal")
+                } else if body.contains("VideoMetadata") {
+                    ops.append("VideoMetadata")
+                }
+            }
+        }
+        let recorder = OpRecorder()
+        let driftResolver = TwitchVODResolver { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            await recorder.record(body)
+            if body.contains("VideoMetadataMinimal") {
+                #expect(!body.contains("muteInfo"))
+                return (Data(nullMuteJSON.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let schemaError = """
+            {"errors":[{"message":"Cannot query field \\"muteInfo\\" on type \\"Video\\"."}]}
+            """
+            return (Data(schemaError.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let recovered = try await driftResolver.fetchVODInfo(vodID: "2960751932", authToken: "stale-token")
+        #expect(recovered.id == "2960751932")
+        #expect(await recorder.ops == ["VideoMetadata", "VideoMetadataMinimal"])
+
+        let failingGQLResolver = TwitchVODResolver { request in
+            let err = """
+            {"errors":[{"message":"service temporarily unavailable"}]}
+            """
+            return (Data(err.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        await #expect(throws: TwitchVODError.tokenFailed("service temporarily unavailable")) {
+            _ = try await failingGQLResolver.fetchVODInfo(vodID: "2960751932")
+        }
+    }
+
+    @Test("TwitchVODStore transitions chat status from loading to failed when VOD resolution fails")
+    @MainActor
+    func storeMarksChatFailedWhenVODResolveFails() async {
+        let resolver = TwitchVODResolver { request in
+            let empty = """
+            {"data":{"video":null}}
+            """
+            return (Data(empty.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = TwitchVODStore(resolver: resolver, isPreview: true)
+        await store.open(vodID: "2960751932", authToken: nil)
+
+        #expect(!store.isLoadingVOD)
+        #expect(store.resolvedVOD == nil)
+        #expect(store.loadError == TwitchVODError.unavailable.localizedDescription)
+        #expect(store.chat.status == .failed(TwitchVODError.unavailable.localizedDescription))
     }
 
     @Test("TwitchVODResolver fetches anonymous channel videos via GQL")
