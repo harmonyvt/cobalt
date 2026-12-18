@@ -53,13 +53,38 @@ struct BooruFiltersPage: View {
 
     private var refine: some View {
         VStack(spacing: 0) {
-            row(Copy.Booru.order, detail: nil) {
-                Picker(Copy.Booru.order, selection: queryBinding(\.order)) {
-                    ForEach(BooruOrder.allCases, id: \.self) { Text(Copy.Booru.order($0)).tag($0) }
+            if store.feed == .browse {
+                row(Copy.Booru.order, detail: nil) {
+                    Picker(Copy.Booru.order, selection: queryBinding(\.order)) {
+                        ForEach(BooruOrder.allCases, id: \.self) { Text(Copy.Booru.order($0)).tag($0) }
+                    }
+                    .labelsHidden()
                 }
-                .labelsHidden()
+                Divider().overlay(CobaltColor.hairline)
+                row(Copy.Booru.period, detail: nil) {
+                    Picker(Copy.Booru.period, selection: queryBinding(\.period)) {
+                        Text(Copy.Booru.allTime).tag(BooruPeriod?.none)
+                        ForEach(BooruPeriod.allCases, id: \.self) { Text(Copy.Booru.period($0)).tag(BooruPeriod?.some($0)) }
+                    }
+                    .labelsHidden()
+                }
+                Divider().overlay(CobaltColor.hairline)
+            } else if store.feed == .popular {
+                row(Copy.Booru.period, detail: nil) {
+                    Picker(Copy.Booru.period, selection: popularPeriodBinding) {
+                        ForEach(BooruPeriod.allCases, id: \.self) { Text(Copy.Booru.period($0)).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                Divider().overlay(CobaltColor.hairline)
+                row(Copy.Booru.order, detail: nil) {
+                    Picker(Copy.Booru.order, selection: popularMetricBinding) {
+                        ForEach(BooruPopularMetric.allCases, id: \.self) { Text(Copy.Booru.metric($0)).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                Divider().overlay(CobaltColor.hairline)
             }
-            Divider().overlay(CobaltColor.hairline)
             row(Copy.Booru.minScore, detail: nil) {
                 Picker(Copy.Booru.minScore, selection: queryBinding(\.minScore)) {
                     Text(Copy.Booru.any).tag(Int?.none)
@@ -85,6 +110,20 @@ struct BooruFiltersPage: View {
             }
         }
         .card()
+    }
+
+    private var popularPeriodBinding: Binding<BooruPeriod> {
+        Binding(get: { store.popularPeriod }, set: { p in
+            guard store.popularPeriod != p else { return }
+            Task { await store.setPopular(period: p) }
+        })
+    }
+
+    private var popularMetricBinding: Binding<BooruPopularMetric> {
+        Binding(get: { store.popularMetric }, set: { m in
+            guard store.popularMetric != m else { return }
+            Task { await store.setPopular(metric: m) }
+        })
     }
 
     private func queryBinding<V: Equatable>(_ key: WritableKeyPath<BooruQuery, V>) -> Binding<V> {

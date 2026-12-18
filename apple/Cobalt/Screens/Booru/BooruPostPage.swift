@@ -21,11 +21,11 @@ struct BooruPostPage: View {
     private var store: BooruStore { model.booru }
     /// A post above general (72.9) is never shown, not even the copy kept for a search that replaced the grid.
     private var post: BooruPost? {
-        guard let found = store.posts.first(where: { $0.id == id }) ?? kept else { return nil }
+        guard let found = store.post(id: id) ?? kept else { return nil }
         return store.allows(found) ? found : nil
     }
     private var filteredOut: Bool {
-        guard let found = store.posts.first(where: { $0.id == id }) ?? kept else { return false }
+        guard let found = store.post(id: id) ?? kept else { return false }
         return !store.allows(found)
     }
 
@@ -42,8 +42,11 @@ struct BooruPostPage: View {
             }
         }
         .task { await store.load() }
-        .onChange(of: store.posts, initial: true) { _, posts in
-            if let found = posts.first(where: { $0.id == id }), store.allows(found) { kept = found }
+        .onChange(of: store.posts, initial: true) { _, _ in
+            if let found = store.post(id: id), store.allows(found) { kept = found }
+        }
+        .onChange(of: store.viewedFallbackPosts) { _, _ in
+            if let found = store.post(id: id), store.allows(found) { kept = found }
         }
         .task(id: filteredOut) {
             guard filteredOut else { return }
@@ -124,11 +127,11 @@ struct BooruPostPage: View {
 
     /// A tag was picked: search it (or add it to the search), then show the grid.
     private func pick(_ tag: String, replace: Bool) {
-        let next = replace ? tag : (store.query.tagList + [tag]).suffix(BooruQuery.maxTags).joined(separator: " ")
+        let next = replace ? tag : (store.activeQuery.tagList + [tag]).suffix(BooruQuery.maxTags).joined(separator: " ")
         var q = store.query
         q.tags = next
         pane?.close()
-        Task { await store.search(q) }
+        Task { await store.searchInBrowse(q) }
     }
 
     @ViewBuilder

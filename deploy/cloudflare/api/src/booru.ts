@@ -447,7 +447,29 @@ const ORDER_TAG: Record<Order, string | null> = {
     random: "order:random",
 };
 
-export type SearchInput = { tags: string; page: number; order: Order; level?: string } & Refine;
+export type Period = "day" | "week" | "month";
+export const PERIODS: readonly Period[] = ["day", "week", "month"];
+const PERIOD_TAG: Record<Period, string> = {
+    day: "age:<1d",
+    week: "age:<1w",
+    month: "age:<1mo",
+};
+
+export const VIEWED_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export type SearchInput = { tags: string; page: number; order: Order; period?: Period; level?: string } & Refine;
+
+export type ViewedInput = { date?: string } & Refine;
+
+export type ViewedResult = {
+    status: "success";
+    level: BooruLevel;
+    date: string;
+    total: number;
+    posts: BooruPost[];
+    ranks: number[];
+    hidden: { level: number; theme: number; blacklist: number; refine: number; blocked: number };
+};
 
 export type SearchResult = {
     status: "success";
@@ -517,19 +539,45 @@ const tagLimitRefusal = (status: number, body: unknown) =>
 
 // Every filter over one page of Danbooru posts: the level, the hard block, the themes, the blacklist and refine.
 export function filterPosts(raw: DanbooruPost[], level: BooruLevel, themes: Record<string, ThemeMode>, rules: Rule[], refine: Refine) {
+    const { posts, hidden } = filterPostsRanked(raw, level, themes, rules, refine);
+    return { posts, hidden };
+}
+
+function filterPostsRanked(raw: DanbooruPost[], level: BooruLevel, themes: Record<string, ThemeMode>, rules: Rule[], refine: Refine) {
     const hidden = { level: 0, theme: 0, blacklist: 0, refine: 0, blocked: 0 };
     const posts: BooruPost[] = [];
-    for (const p of raw) {
+    const ranks: number[] = [];
+    for (let i = 0; i < raw.length; i++) {
+        const p = raw[i];
         if (!p || typeof p !== "object") continue;
         const v = judge(p, level, themes, rules, refine);
-        if (v.keep) posts.push(toPost(p, v.blur));
-        else if (v.why === "level") hidden.level++;
+        if (v.keep) {
+            posts.push(toPost(p, v.blur));
+            ranks.push(i + 1);
+        } else if (v.why === "level") hidden.level++;
         else if (v.why === "hard") hidden.blocked++;
         else if (v.why === "theme") hidden.theme++;
         else if (v.why === "blacklist") hidden.blacklist++;
         else if (v.why === "refine") hidden.refine++;
     }
-    return { posts, hidden };
+    return { posts, ranks, hidden };
+}
+
+/** Danbooru's Reportbooru counts each day in the site's time zone (America/New_York). */
+export function danbooruDate(now: number): string {
+    return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+    }).format(new Date(now));
+}
+
+function isValidCalendarDate(s: string): boolean {
+    if (!VIEWED_DATE_RE.test(s)) return false;
+    const [y, m, d] = s.split("-").map(Number);
+    const dt = new Date(Date.UTC(y!, m! - 1, d!));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d;
 }
 
 // POST /booru/filter (72.7): Danbooru answers the apps' own requests but refuses the Worker's (live, 2026-11-21), so the
@@ -548,10 +596,12 @@ export async function searchPosts(fetchFn: FetchFn, settings: BooruSettings, inp
     const level: BooruLevel = "g"; // general only; an older app's `level` is ignored (72.9)
     const userTags = cleanTags(input.tags);
     const rules = parseBlacklist(settings.blacklist);
-    const order = ORDER_TAG[input.order];
-    // extras in the order they are given up when Danbooru refuses the tag count
+    // Danbooru's order:rank hardcodes created_at >= 2.days.ago; with an explicit period, order:score ranks the full window.
+    const order = input.period && input.order === "popular" ? "order:score" : ORDER_TAG[input.order];
+    // extras in the order they are given up when Danbooru refuses the tag count (order counts as a tag; age: and rating: are unlimited)
     const extras: { name: string; tag: string }[] = [];
     if (order) extras.push({ name: "order", tag: order });
+    if (input.period) extras.push({ name: "period", tag: PERIOD_TAG[input.period] });
     extras.push({ name: "rating", tag: ratingClause(level) });
     const dropped: string[] = [];
     let answer: { status: number; body: unknown } | null = null;
@@ -577,6 +627,32 @@ export async function searchPosts(fetchFn: FetchFn, settings: BooruSettings, inp
         // Danbooru's numbered pages stop at 1000 for anonymous searches
         next_page: raw.length >= PAGE_LIMIT && input.page < 1000 ? input.page + 1 : null,
         dropped,
+    };
+}
+
+/** Single-day most viewed posts (APP-API-CONTRACT.md 72.13): Reportbooru's top 100 for one calendar day, filtered to general only. */
+export async function viewedPosts(fetchFn: FetchFn, settings: BooruSettings, input: ViewedInput, now = Date.now()): Promise<ViewedResult> {
+    const level: BooruLevel = "g";
+    if (input.date !== undefined && !isValidCalendarDate(input.date)) {
+        throw new BooruError(400, "error.booru.bad");
+    }
+    const date = input.date ?? danbooruDate(now);
+    const qs = input.date ? `?date=${encodeURIComponent(input.date)}` : "";
+    const url = `${DANBOORU}/explore/posts/viewed.json${qs}`;
+    const answer = await getJson(fetchFn, url);
+    if (answer.status === 429) throw new BooruError(429, "error.booru.busy");
+    if (answer.status >= 400 || !Array.isArray(answer.body)) throw new BooruError(502, "error.booru.upstream");
+    const raw = answer.body as DanbooruPost[];
+    const rules = parseBlacklist(settings.blacklist);
+    const { posts, ranks, hidden } = filterPostsRanked(raw, level, settings.themes, rules, input);
+    return {
+        status: "success",
+        level,
+        date,
+        total: raw.length,
+        posts,
+        ranks,
+        hidden,
     };
 }
 

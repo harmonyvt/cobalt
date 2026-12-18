@@ -58,6 +58,25 @@ extension PreviewClient: BooruClient {
         return BooruPage(level: lvl, posts: posts, hidden: BooruHidden(level: 4, theme: 2, blacklist: 1), nextPage: page < 3 ? page + 1 : nil)
     }
 
+    public func booruViewed(date: String?, refine: BooruQuery, level: BooruLevel?) async throws -> BooruViewedPage {
+        try await booruReady()
+        let own = PreviewBooru.state.settings.level
+        let lvl = level.map { min($0, own) } ?? own
+        let resolvedDate = (date?.isEmpty == false ? date! : BooruViewedDate.dateString(daysAgo: 0))
+        let p1 = PreviewBooru.post(1, level: lvl)
+        let p2 = PreviewBooru.post(2, level: lvl)
+        let kept = [p1, p2].filter { p in
+            if let minScore = refine.minScore, p.score < minScore { return false }
+            if let media = refine.media, p.media != media { return false }
+            return true
+        }
+        let ranks: [Int: Int] = [p1.id: 14, p2.id: 63]
+        return BooruViewedPage(
+            level: lvl, date: resolvedDate, total: 100, posts: kept,
+            ranks: ranks.filter { id, _ in kept.contains { $0.id == id } },
+            hidden: BooruHidden(level: 92, theme: 6))
+    }
+
     public func booruAutocomplete(_ q: String) async throws -> [BooruSuggestion] {
         try await booruReady()
         return [

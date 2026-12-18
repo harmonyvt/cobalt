@@ -12,6 +12,7 @@ import {
     ruleMatches,
     readSettings,
     searchPosts,
+    viewedPosts,
     writeSettings,
     type BooruSettings,
     type DanbooruPost,
@@ -133,6 +134,74 @@ describe("searchPosts", () => {
     it("answers upstream errors without throwing raw", async () => {
         await expect(searchPosts(async () => { throw new Error("down"); }, settings(), { tags: "", page: 1, order: "new" })).rejects.toThrow("error.booru.upstream");
         await expect(searchPosts(async () => new Response("x", { status: 429 }), settings(), { tags: "", page: 1, order: "new" })).rejects.toThrow("error.booru.busy");
+    });
+    it("applies day/week/month period via age: and upgrades popular to order:score over the window", async () => {
+        const urls: string[] = [];
+        const fetchFn = async (url: string) => {
+            urls.push(decodeURIComponent(url));
+            return Response.json([post({ id: 10 })]);
+        };
+        await searchPosts(fetchFn, settings(), { tags: "miku", page: 1, order: "popular", period: "week" });
+        expect(urls[0]).toContain("tags=miku order:score age:<1w rating:g");
+        await searchPosts(fetchFn, settings(), { tags: "", page: 1, order: "favs", period: "month" });
+        expect(urls[1]).toContain("tags=order:favcount age:<1mo rating:g");
+        await searchPosts(fetchFn, settings(), { tags: "", page: 1, order: "score", period: "day" });
+        expect(urls[2]).toContain("tags=order:score age:<1d rating:g");
+    });
+    it("drops order before period and rating on a 422 tag-limit refusal", async () => {
+        const urls: string[] = [];
+        const fetchFn = async (url: string) => {
+            urls.push(decodeURIComponent(url));
+            if (urls.length === 1) return Response.json({ success: false, message: "You cannot search for more than 2 tags at a time." }, { status: 422 });
+            return Response.json([post({ id: 22, rating: "g" })]);
+        };
+        const r = await searchPosts(fetchFn, settings(), { tags: "a b", page: 1, order: "score", period: "week" });
+        expect(r.dropped).toEqual(["order"]);
+        expect(urls[1]).toContain("tags=a b age:<1w rating:g");
+        expect(r.posts.map((p) => p.id)).toEqual([22]);
+    });
+});
+
+describe("viewedPosts", () => {
+    it("keeps general posts only, preserves 1-based Danbooru ranks, and reports total and hidden", async () => {
+        const urls: string[] = [];
+        const fetchFn = async (url: string) => {
+            urls.push(url);
+            return Response.json([
+                post({ id: 101, rating: "e" }),
+                post({ id: 102, rating: "g" }),
+                post({ id: 103, rating: "s" }),
+                post({ id: 104, rating: "g", tag_string: "swimsuit" }),
+                post({ id: 105, rating: "g" }),
+            ]);
+        };
+        // 2026-12-18T00:15:00Z is 2026-12-17 19:15 EST in America/New_York
+        const r = await viewedPosts(fetchFn, settings(), {}, Date.parse("2026-12-18T00:15:00Z"));
+        expect(urls[0]).toBe("https://danbooru.donmai.us/explore/posts/viewed.json");
+        expect(r.date).toBe("2026-12-17");
+        expect(r.total).toBe(5);
+        expect(r.posts.map((p) => p.id)).toEqual([102, 105]);
+        expect(r.ranks).toEqual([2, 5]);
+        expect(r.hidden).toEqual({ level: 2, theme: 1, blacklist: 0, refine: 0, blocked: 0 });
+    });
+    it("passes an explicit valid date and rejects malformed or impossible calendar dates", async () => {
+        const urls: string[] = [];
+        const fetchFn = async (url: string) => {
+            urls.push(url);
+            return Response.json([post({ id: 201, rating: "q" })]);
+        };
+        const r = await viewedPosts(fetchFn, settings(), { date: "2026-12-16" });
+        expect(urls[0]).toBe("https://danbooru.donmai.us/explore/posts/viewed.json?date=2026-12-16");
+        expect(r.date).toBe("2026-12-16");
+        expect(r.total).toBe(1);
+        expect(r.posts).toEqual([]);
+        expect(r.ranks).toEqual([]);
+        await expect(viewedPosts(fetchFn, settings(), { date: "2026-02-30" })).rejects.toThrow("error.booru.bad");
+        await expect(viewedPosts(fetchFn, settings(), { date: "bad" })).rejects.toThrow("error.booru.bad");
+    });
+    it("maps 429 and upstream failures cleanly", async () => {
+        await expect(viewedPosts(async () => new Response("x", { status: 429 }), settings(), {})).rejects.toThrow("error.booru.busy");
+        await expect(viewedPosts(async () => new Response("x", { status: 500 }), settings(), {})).rejects.toThrow("error.booru.upstream");
     });
 });
 

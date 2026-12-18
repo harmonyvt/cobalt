@@ -856,6 +856,11 @@ enum Endpoints {
         APIEndpoint(op: "booru.posts", method: "GET", path: "/booru/posts", auth: .key)
     }
 
+    /// `GET /booru/viewed` (op `booru.viewed`, auth key): Danbooru's single-day most viewed posts under this key's filters (GET /booru/viewed).
+    static func booruViewed() -> APIEndpoint<WireBooruViewedResponse> {
+        APIEndpoint(op: "booru.viewed", method: "GET", path: "/booru/viewed", auth: .key)
+    }
+
     /// `POST /booru/filter` (op `booru.filter`, auth key): Filter a page of Danbooru posts the app fetched under this key's level and filters (POST /booru/filter).
     static func booruFilter() -> APIEndpoint<WireBooruFilterResponse> {
         APIEndpoint(op: "booru.filter", method: "POST", path: "/booru/filter", auth: .key)
@@ -2326,6 +2331,28 @@ struct WireBooruPostsResponse: Decodable, Sendable {
     var nextPage: Int?
     /// extras Danbooru's 2-tag limit did not take (order, rating); filtered here anyway
     var dropped: [String]
+}
+
+struct WireBooruViewedResponseHidden: Decodable, Sendable {
+    var level: Int
+    var theme: Int
+    var blacklist: Int
+    var refine: Int
+    var blocked: Int
+}
+
+struct WireBooruViewedResponse: Decodable, Sendable {
+    var status: String
+    /// g general, the only level there is
+    var level: String
+    /// YYYY-MM-DD in Danbooru's America/New_York timezone
+    var date: String
+    /// how many posts Danbooru's daily viewed list held before filtering
+    var total: Int
+    var posts: [WireBooruPost]
+    /// 1-based position of each kept post in Danbooru's daily top-100 viewed list
+    var ranks: [Int]
+    var hidden: WireBooruViewedResponseHidden
 }
 
 struct WireBooruFilterResponseHidden: Decodable, Sendable {

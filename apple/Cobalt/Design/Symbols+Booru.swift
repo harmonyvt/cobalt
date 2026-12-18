@@ -23,5 +23,8 @@ extension Symbol {
         static let close = "xmark"
         static let retry = "arrow.clockwise"
         static let add = "plus"
+        static let prev = "chevron.left"
+        static let next = "chevron.right"
+        static let popularJump = "arrow.up.right"
     }
 }

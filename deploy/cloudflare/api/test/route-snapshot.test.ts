@@ -104,6 +104,8 @@ export const PATHS: string[] = [
     // added with the booru tab (section 72)
     "/booru/posts",
     "/booru/posts?tags=a%20b%20c",
+    "/booru/viewed",
+    "/booru/viewed?date=bad",
     "/booru/autocomplete?q=miku",
     "/booru/settings",
     "/booru/filter",
