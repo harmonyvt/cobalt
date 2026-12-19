@@ -58,6 +58,8 @@ struct TwitchStreamPage: View {
     @Environment(\.lifecycle) private var lifecycle
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
     @State private var choosingTV = false
     @State private var browsingChannelVODs = false
     @State private var streamPickerMode: StreamPickerMode?
@@ -67,6 +69,7 @@ struct TwitchStreamPage: View {
     @State private var inspectedEmote: TwitchInspectedEmote?
     @State private var pendingComposerEmote: TwitchEmoteInsertToken?
     @State private var emotePickerOpen = false
+    @State private var chatOnlyHeaderLastInteraction: ContinuousClock.Instant? = .now
     @State private var isFullscreen = false
     @State private var containerSize: CGSize = .zero
 
@@ -1490,17 +1493,40 @@ struct TwitchStreamPage: View {
 
     // MARK: - Chat Only Stage (Zero Video Decoders, Full-Height Live Chat)
 
-    /// Full-height chat-only workspace for iOS and macOS: keeps zero video players/decoders alive while preserving
-    /// single-channel and multi-channel merged chat, emotes, composer, Put on TV handoff, and 1-tap return to video.
+    /// Only header taps extend the timeout. Keep chat and its composer mounted as the header fades.
     private var chatOnlyStage: some View {
-        VStack(spacing: 0) {
-            chatOnlyHeaderBar
-            hairline(horizontal: true)
+        let showsHeader = chatOnlyHeaderLastInteraction != nil || voiceOver || switchControl
+        return VStack(spacing: 0) {
+            if showsHeader {
+                VStack(spacing: 0) {
+                    chatOnlyHeaderBar
+                    hairline(horizontal: true)
+                }
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { chatOnlyHeaderLastInteraction = .now })
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("twitch.chatOnly.header")
+                .transition(.opacity)
+                .zIndex(1)
+            }
             chatPanel
+                .contentShape(Rectangle())
+                // A simultaneous tap lets chat scroll and keeps its filter buttons and emotes tappable.
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                    if tap.location.y <= Metrics.hit { chatOnlyHeaderLastInteraction = .now }
+                }, isEnabled: !showsHeader)
             fullWidthComposerDock
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CobaltColor.bg)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: showsHeader)
+        .onChange(of: sessionKey, initial: true) { chatOnlyHeaderLastInteraction = .now }
+        .task(id: chatOnlyHeaderLastInteraction) {
+            guard let lastTap = chatOnlyHeaderLastInteraction else { return }
+            try? await Task.sleep(until: lastTap + .seconds(4), clock: .continuous)
+            guard !Task.isCancelled, chatOnlyHeaderLastInteraction == lastTap else { return }
+            chatOnlyHeaderLastInteraction = nil
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("twitch.chatOnly.stage")
     }

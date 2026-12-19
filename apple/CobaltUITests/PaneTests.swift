@@ -89,6 +89,34 @@ final class PaneTests: XCTestCase {
         }
     }
 
+    func testTwitchChatOnlyHeaderFadesAndReturnsOnTopTap() {
+        let app = launch(["-previewScenario", "happy", "-previewTab", "twitch", "-paneReset", "YES"])
+        defer { app.terminate() }
+
+        let search = find(app, "twitch.search")
+        XCTAssertTrue(search.waitForExistence(timeout: wait))
+        search.tap()
+        search.typeText("ninja")
+        find(app, "twitch.search.chatOnly").tap()
+
+        let stage = find(app, "twitch.chatOnly.stage")
+        let header = find(app, "twitch.chatOnly.header")
+        XCTAssertTrue(header.waitForExistence(timeout: wait))
+        XCTAssertTrue(header.waitForNonExistence(timeout: 8))
+
+        // The picker exercises composer state even when preview chat is read-only.
+        find(app, "twitch.emotes").tap()
+        let dismissPicker = find(app, "twitch.hideKeyboard")
+        XCTAssertTrue(dismissPicker.waitForExistence(timeout: 3))
+        XCTAssertFalse(header.exists)
+
+        stage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
+            .withOffset(CGVector(dx: 0, dy: 22)).tap()
+        XCTAssertTrue(header.waitForExistence(timeout: 3))
+        XCTAssertTrue(header.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(dismissPicker.exists, "Showing and hiding the header reset the composer")
+    }
+
     /// Regression test for PostHog sessions 01a22020-b4a8-79a0-b712-196e850707d8 & 01a21f43-7123-78f4-906e-e8979dc0990e:
     /// Twitch watch top-bar buttons must live in the native `UINavigationBar` toolbar (never in a custom SwiftUI
     /// `.ignoresSafeArea(.top)` `DuoStatusAdjacentBar`, whose touches iOS 27.3 drops on real iPhone Duo hardware)
