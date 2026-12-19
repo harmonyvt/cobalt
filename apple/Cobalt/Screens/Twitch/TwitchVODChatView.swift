@@ -20,6 +20,7 @@ struct TwitchVODChatView: View {
     var leadingInset: CGFloat = 16
     var trailingInset: CGFloat = 16
     var headerTrailingInset: CGFloat = 16
+    var canSeek = true
     var onToggleExpandChat: (() -> Void)? = nil
     var onRetryChat: (() -> Void)? = nil
     let onSeekTo: (Double) -> Void
@@ -71,6 +72,7 @@ struct TwitchVODChatView: View {
         HStack(spacing: 7) {
             Text(Copy.TwitchVOD.chatReplay)
                 .font(Font.cobalt(15, .semibold))
+                .layoutPriority(1)
                 .foregroundStyle(.white)
                 .lineLimit(1)
 
@@ -108,7 +110,7 @@ struct TwitchVODChatView: View {
     @ViewBuilder
     private var statusIndicator: some View {
         switch snapshot.status {
-        case .loading:
+        case .loading where lines.isEmpty:
             HStack(spacing: 5) {
                 ProgressView()
                     .controlSize(.mini)
@@ -128,6 +130,9 @@ struct TwitchVODChatView: View {
                 .font(Font.cobalt(12))
                 .foregroundStyle(Self.mutedInk)
                 .lineLimit(1)
+        case .loading:
+            // Older messages remain visible while the next replay window downloads.
+            ProgressView().controlSize(.mini).tint(Self.mutedInk)
         case .idle, .ready:
             HStack(spacing: 5) {
                 Circle()
@@ -138,7 +143,6 @@ struct TwitchVODChatView: View {
                     .foregroundStyle(following ? Self.mutedInk : Self.pausedGold)
                     .lineLimit(1)
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -222,7 +226,7 @@ struct TwitchVODChatView: View {
                             onReply: nil,
                             onAddEmote: onAddEmote,
                             onTapEmote: onTapEmote,
-                            onTapTimestamp: line.vodOffsetSeconds.map { offset in
+                            onTapTimestamp: !canSeek ? nil : line.vodOffsetSeconds.map { offset in
                                 {
                                     following = true
                                     pausedAtID = nil

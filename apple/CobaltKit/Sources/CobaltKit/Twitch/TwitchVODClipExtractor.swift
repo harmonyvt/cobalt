@@ -159,6 +159,15 @@ public actor TwitchVODClipExtractor {
             let videoURL = directory.appendingPathComponent(videoFileName)
             let chatURL = directory.appendingPathComponent(chatFileName)
             let thumbURL = directory.appendingPathComponent(thumbFileName)
+            // Canceled or failed exports have no draft to own their partial files.
+            var finished = false
+            defer {
+                if !finished {
+                    for url in [videoURL, chatURL, thumbURL] {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
+            }
 
             progress?(0.05, "reading vod playlist…")
 
@@ -185,6 +194,7 @@ public actor TwitchVODClipExtractor {
                 throw CancellationError()
             } catch {
                 // Retry once through AVAssetExportSession if direct demux hit a playlist quirk.
+                try Task.checkCancellation()
                 do {
                     progress?(0.40, "exporting vod slice…")
                     extraction = try await extractWithExportSession(
@@ -218,6 +228,7 @@ public actor TwitchVODClipExtractor {
                 )
             }
 
+            try Task.checkCancellation()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let chatData = try encoder.encode(chatLog)
@@ -270,6 +281,8 @@ public actor TwitchVODClipExtractor {
                 edit: editConfig
             )
 
+            try Task.checkCancellation()
+            finished = true
             progress?(1.0, "ready")
             return TwitchClipSaveResult(
                 draft: draft,

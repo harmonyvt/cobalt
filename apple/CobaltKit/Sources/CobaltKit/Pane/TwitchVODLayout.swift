@@ -6,6 +6,48 @@ import Foundation
 /// emote peak pins, and Chat Peaks sheet prev/next stepping).
 public enum TwitchVODLayout {
 
+    /// The caller reserves the system rail once, outside the split. The remaining width
+    /// belongs to video and chat. Keep enough height above the filmstrip for a real player.
+    public struct Workspace: Equatable, Sendable {
+        public let chatWidth: CGFloat
+        public let trimBelowBothPanes: Bool
+        public let videoMaxHeight: CGFloat
+
+        public init(size: CGSize, trimming: Bool, compactControls: Bool = false) {
+            let width = max(0, size.width)
+            let height = max(0, size.height)
+            trimBelowBothPanes = trimming && width >= 720 && height >= 500 && !compactControls
+            // Identity, timeline and dock in watch mode. A slim timeline and a full-width
+            // trim workspace take their place on a flat, unfolded display.
+            let reservedHeight: CGFloat = trimBelowBothPanes ? 310 : (trimming ? 146 : 210)
+            videoMaxHeight = max(110, height - reservedHeight)
+            let fittingMediaWidth = videoMaxHeight * 16 / 9 + 24
+            let minimumChat = min(320, width * 0.42)
+            let preferred = TwitchWatchLayout.singleFocusChatWidth(for: width)
+            // Give excess height to the player by widening it, without starving the chat.
+            let remaining = width - fittingMediaWidth
+            chatWidth = max(minimumChat, min(preferred, remaining)).rounded()
+        }
+    }
+
+    /// Stable time coordinates for a drag. Recenter only when the finger lifts.
+    public static func trimWindow(start: Double, end: Double, duration: Double) -> ClosedRange<Double> {
+        let total = max(1, duration)
+        let span = min(total, max(62, end - start + 32))
+        let low = max(0, min(total - span, floor((start + end - span) / 2)))
+        return low...(low + span)
+    }
+
+    /// Shared by draggable handles, VoiceOver adjustments and the one-second steppers.
+    public static func trimEdge(
+        isOut: Bool, target: Double, start: Double, end: Double, duration: Double
+    ) -> Double {
+        if isOut {
+            return min(duration, start + EditValidation.maxSeconds, max(start + 1, target))
+        }
+        return max(0, end - EditValidation.maxSeconds, min(end - 1, target))
+    }
+
     // MARK: - iPhone Duo Vertical Controls Rail Clearance
 
     /// Resolved trailing reservations so interactive controls on `TwitchVODPage` never collide
@@ -65,7 +107,8 @@ public enum TwitchVODLayout {
         isFullscreen: Bool,
         isTabletop: Bool,
         isWideSideBySide: Bool,
-        isMac: Bool
+        isMac: Bool,
+        hostWidth: CGFloat = 0
     ) -> RailClearance {
         guard !isMac, ownsGlassHUD, !isFullscreen, containerSize.width > 0 else {
             return .standard
@@ -80,9 +123,9 @@ public enum TwitchVODLayout {
             // Only reserve a trailing gutter on the rightmost chat/range column if local safe area
             // indicates content extends behind the trailing rail (avoids double-insetting when
             // `PaneHost` already respected `hostTrailingSafeArea`).
-            let gutter = localRailInset > 0
-                ? localRailInset
-                : (localTrailingSafeArea > 0 ? max(standardInset, (localTrailingSafeArea + 12).rounded()) : standardInset)
+            let alreadyReserved = min(hostTrailingSafeArea, max(0, hostWidth - containerSize.width))
+            let required = localRailInset > 0 ? localRailInset : localTrailingSafeArea + 12
+            let gutter = max(standardInset, (required - alreadyReserved).rounded())
             return RailClearance(
                 leadingInset: standardInset,
                 portraitRailTrailing: standardInset,

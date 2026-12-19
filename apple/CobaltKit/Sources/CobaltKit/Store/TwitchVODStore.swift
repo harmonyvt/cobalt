@@ -51,7 +51,8 @@ public final class TwitchVODStore {
     @ObservationIgnored private var chatEngine: TwitchVODChatEngine?
     @ObservationIgnored private var chatListenTask: Task<Void, Never>?
     @ObservationIgnored private var resolveTask: Task<Void, Never>?
-    @ObservationIgnored private var extractTask: Task<Void, Never>?
+    @ObservationIgnored private var extractTask: Task<TwitchClipSaveResult, Error>?
+    @ObservationIgnored private var extractionID: UUID?
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var chatVersion: UInt64 = 0
     @ObservationIgnored private var lastRecordedProgress: (vodID: String, second: Int)?
@@ -142,6 +143,7 @@ public final class TwitchVODStore {
 
         await bootProgress()
         stopChatEngine()
+        cancelClipExtraction()
         resolveTask?.cancel()
         generation &+= 1
         let gen = generation
@@ -207,8 +209,7 @@ public final class TwitchVODStore {
         generation &+= 1
         resolveTask?.cancel()
         resolveTask = nil
-        extractTask?.cancel()
-        extractTask = nil
+        cancelClipExtraction()
         stopChatEngine()
         activeVODID = nil
         resolvedVOD = nil
@@ -216,7 +217,6 @@ public final class TwitchVODStore {
         loadError = nil
         pendingStartSeconds = nil
         channelHint = nil
-        clipExtraction = .idle
         chat = TwitchVODChatSnapshot()
     }
 
@@ -338,18 +338,28 @@ public final class TwitchVODStore {
             clipExtraction = .failed("vod isn't loaded yet")
             return nil
         }
-        guard let pickedVariant = variant ?? vod.defaultVariant else {
+        let candidate = variant ?? vod.defaultVariant
+        guard let pickedVariant = candidate?.isAudioOnly == true
+                ? vod.variants.first(where: { !$0.isAudioOnly }) : candidate else {
             clipExtraction = .failed("no video stream available to clip")
             return nil
         }
 
         extractTask?.cancel()
+        let id = UUID()
+        extractionID = id
+        defer {
+            if extractionID == id {
+                extractTask = nil
+                extractionID = nil
+            }
+        }
         clipExtraction = .extracting(progress: 0.02, stage: "preparing vod clip…")
         let extractor = self.extractor
         let engine = self.chatEngine
         let directory = clipStore.directory
 
-        let task = Task<TwitchClipSaveResult?, Error> { [weak self] in
+        let task = Task<TwitchClipSaveResult, Error> { [weak self] in
             try await extractor.extractClip(
                 vod: vod,
                 variant: pickedVariant,
@@ -360,32 +370,33 @@ public final class TwitchVODStore {
                 title: title,
                 progress: { [weak self] frac, stage in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.extractionID == id else { return }
                         self.clipExtraction = .extracting(progress: frac, stage: stage)
                     }
                 }
             )
         }
-        extractTask = Task { _ = try? await task.value }
+        extractTask = task
 
         do {
-            guard let result = try await task.value else {
-                clipExtraction = .idle
-                return nil
-            }
+            let result = try await task.value
+            guard extractionID == id else { return nil }
             clipStore.recordSaved(result)
             clipExtraction = .idle
             return result.draft
         } catch is CancellationError {
+            guard extractionID == id else { return nil }
             clipExtraction = .idle
             return nil
         } catch {
+            guard extractionID == id else { return nil }
             clipExtraction = .failed(error.localizedDescription)
             return nil
         }
     }
 
     public func cancelClipExtraction() {
+        extractionID = nil
         extractTask?.cancel()
         extractTask = nil
         clipExtraction = .idle

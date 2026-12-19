@@ -6,27 +6,9 @@ import SwiftUI
 import UIKit
 #endif
 
-// Direction A · Theater Twitch VOD page in the screen pane (`PaneItem.twitchVOD(id)`).
-//
-// Implements the approved **A · Theater** cleanup (`apple/mockup/twitch-vod-ui-cleanup/DESIGN_NOTES.md`):
-//   1. Locally dark cinema canvas (`#0D0D12` + subtle bottom-trailing purple theater wash) so the watch
-//      surface stays unified in both light and dark system appearances without slamming into a white lower half.
-//   2. Channel & broadcast identity header (avatar, channel name + relative age, VOD title -> Past Broadcasts)
-//      replacing the orphaned principal `vod` badge while keeping native Rule 15 toolbar items (Back, PiP,
-//      Drafts badge, Overflow).
-//   3. 16:9 `AVPlayer` stage (`TwitchVODPlayerHost`) with grouped Clear Liquid Glass transport capsules
-//      (`play/±10s` leading, `mute/fullscreen` trailing), copyright-mute pill, and Audio-Only recovery.
-//   4. Quiet integrated hype sparkline + 44 pt scrubber rail: solid purple (`#BF98FF`) reviewed bars vs.
-//      dotted muted (`#9583AC`) sampled bars, collision-thinned 44 pt-target 7TV emote peak pins, independent
-//      coral copyright-mute stripes, integrated tabular timestamps, and rail-clamped storyboard preview bubble.
-//   5. Floating Clear Liquid Glass Theater dock (`1× ⌄`, playback settings, `range`, luminous `clip 30s`)
-//      hosted via `.safeAreaInset(edge: .bottom)` in portrait (below timeline in wide mode) so chat begins
-//      immediately below the timeline.
-//   6. Temporary `TwitchVODRangeDrawer` replacing chat while trimming (or taking the right pane in wide/Book),
-//      plus enhanced Chat Peaks sheet borrowing Direction B's previous/next peak stepper and counted peaks.
-//   7. Adaptive postures preserving one player & chat session: stacked <-> wide side-by-side (`AnyLayout`),
-//      Tabletop (`DuoSplit(.vertical)`), Book (`DuoSplit(.horizontal)`), Fullscreen (`DuoMediaOverlay`),
-//      iPhone Duo floating Vertical Controls rail clearance (`TwitchVODLayout.railClearance`), and `.bar` mini-player.
+// VOD playback, synced chat, and source-based clipping share one player.
+// A flat unfolded display keeps chat and video above a full-width trim strip.
+// Compact and folded panes keep trimming within the secondary region.
 
 struct TwitchVODPage: View {
     let vodID: String
@@ -51,6 +33,9 @@ struct TwitchVODPage: View {
     @State private var rangeStart: Double = 0
     @State private var rangeEnd: Double = 30
     @State private var rangePinned = false
+    @State private var originalSelection: ClosedRange<Double> = 0...30
+    @State private var previewMuted = false
+    @State private var watchReturn: (time: Double, playing: Bool)?
     @State private var isScrubbing = false
     @State private var scrubSeconds: Double = 0
     @State private var scrubThumbnail: CGImage?
@@ -63,8 +48,7 @@ struct TwitchVODPage: View {
     @State private var inspectedEmote: TwitchInspectedEmote?
     @State private var addingEmoteToSet: SevenTvAddToSetModel?
 
-    private static let theaterCanvas = Color(hex: 0x0D0D12)
-    private static let theaterGlow = Color(hex: 0x33254E)
+    private static let theaterCanvas = Color(hex: 0x101012)
     private static let accent = Color(hex: 0xC7A5FF)
     private static let coral = Color(hex: 0xFF655D)
     private static let gold = Color(hex: 0xFFC25C)
@@ -72,11 +56,6 @@ struct TwitchVODPage: View {
     private static let hypeSampled = Color(hex: 0x9583AC)
     private static let mutedInk = Color(hex: 0xADAAB9)
     private static let clipInk = Color(hex: 0x211239)
-    private static let clipGradient = LinearGradient(
-        colors: [Color(hex: 0xE2D1FF), Color(hex: 0xBC98FF)],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
 
     private var vodStore: TwitchVODStore { model.twitchVOD }
     private var clipStore: TwitchClipDraftStore { model.twitchClips }
@@ -160,7 +139,8 @@ struct TwitchVODPage: View {
             isFullscreen: isFullscreen,
             isTabletop: isTabletop,
             isWideSideBySide: isSideBySidePosture,
-            isMac: Platform.isMac
+            isMac: Platform.isMac,
+            hostWidth: hostSize.width
         )
     }
 
@@ -238,6 +218,16 @@ struct TwitchVODPage: View {
         .onChange(of: titleText, initial: true) { pane.reportTitle(titleText, for: paneItem) }
         .task(id: vodID) {
             await loadVODSession()
+        }
+        .onChange(of: recordingReachedEnd, initial: true) { _, shouldFinish in
+            if shouldFinish { finishRecording() }
+        }
+        .onChange(of: hasVideoError) { _, failed in
+            if failed, host.vodID == vodID {
+                host.cancelRecording()
+                host.setPreviewLoop(nil)
+                showRangeDrawer = false
+            }
         }
         .onChange(of: shape) { _, next in
             if next == .bar && isFullscreen {
@@ -372,9 +362,11 @@ struct TwitchVODPage: View {
                 Button(Copy.TwitchVOD.setClipRange, systemImage: Symbol.Twitch.range) {
                     openRangeDrawer()
                 }
+                .disabled(host.recording != nil || isExtracting || showRangeDrawer)
                 Button(Copy.TwitchVOD.chatPeaksAndMuted, systemImage: Symbol.Twitch.hypePeaks) {
                     showingPeaksSheet = true
                 }
+                .disabled(host.recording != nil || showRangeDrawer)
                 Button(
                     isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
                     systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
@@ -403,12 +395,14 @@ struct TwitchVODPage: View {
             out.append(PaneAction(Copy.TwitchVOD.playbackSettings, systemImage: Symbol.Twitch.quality) {
                 showingPlaybackSettings = true
             })
-            out.append(PaneAction(Copy.TwitchVOD.setClipRange, systemImage: Symbol.Twitch.range) {
-                openRangeDrawer()
-            })
-            out.append(PaneAction(Copy.TwitchVOD.chatPeaksAndMuted, systemImage: Symbol.Twitch.hypePeaks) {
-                showingPeaksSheet = true
-            })
+            if host.recording == nil && !showRangeDrawer {
+                out.append(PaneAction(Copy.TwitchVOD.setClipRange, systemImage: Symbol.Twitch.range) {
+                    openRangeDrawer()
+                })
+                out.append(PaneAction(Copy.TwitchVOD.chatPeaksAndMuted, systemImage: Symbol.Twitch.hypePeaks) {
+                    showingPeaksSheet = true
+                })
+            }
             out.append(PaneAction(
                 isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
                 systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter
@@ -444,11 +438,13 @@ struct TwitchVODPage: View {
                     VStack(spacing: 0) {
                         identityHeader(trailingInset: railClearance.portraitRailTrailing)
                         if !hasVideoError {
-                            transportBar(overVideo: false)
-                                .padding(.leading, railClearance.leadingInset)
-                                .padding(.trailing, railClearance.portraitRailTrailing)
-                                .padding(.bottom, 6)
-                            scrubberAndHypeRail(
+                            if !showRangeDrawer {
+                                transportBar(overVideo: false)
+                                    .padding(.leading, railClearance.leadingInset)
+                                    .padding(.trailing, railClearance.portraitRailTrailing)
+                                    .padding(.bottom, 6)
+                            }
+                            watchTimeline(
                                 slim: isChatExpanded || isChatUnavailableOrFailed,
                                 leadingInset: railClearance.leadingInset,
                                 trailingInset: railClearance.portraitRailTrailing
@@ -497,13 +493,15 @@ struct TwitchVODPage: View {
     /// across portrait/landscape rotations and Duo fold/unfold transitions with zero black flash.
     private var flatAdaptiveWatch: some View {
         let sideBySide = isWideSideBySide
-        let chatW = TwitchWatchLayout.singleFocusChatWidth(for: effectiveSize.width)
+        let rail = sideBySide ? max(0, railClearance.wideTrailingGutter - TwitchVODLayout.standardInset) : 0
+        let workspace = TwitchVODLayout.Workspace(
+            size: CGSize(width: effectiveSize.width - rail, height: effectiveSize.height),
+            trimming: showRangeDrawer && !hasVideoError,
+            compactControls: typeSize.isAccessibilitySize
+        )
+        let below = sideBySide && workspace.trimBelowBothPanes
         let collapseMedia = !sideBySide && isChatExpanded && !hasVideoError && !showRangeDrawer
         let maxVideoH = TwitchWatchLayout.stackedVideoMaxHeight(for: effectiveSize)
-        let wideVideoMaxH: CGFloat? = effectiveSize.height > 0
-            ? max(150, effectiveSize.height - (hasVideoError ? 96 : 210))
-            : nil
-        let showShortcuts = sideBySide && (Platform.isMac || (effectiveSize.width >= 820 && effectiveSize.height >= 440))
         let layout = sideBySide
             ? AnyLayout(HStackLayout(spacing: 0))
             : AnyLayout(VStackLayout(spacing: 0))
@@ -523,38 +521,24 @@ struct TwitchVODPage: View {
                         collapseMedia: collapseMedia,
                         sideBySide: sideBySide,
                         stackedMaxHeight: maxVideoH,
-                        wideMaxHeight: wideVideoMaxH
+                        wideMaxHeight: workspace.videoMaxHeight
                     ))
-                    .padding(.horizontal, sideBySide ? railClearance.leadingInset : 0)
+                    .padding(.horizontal, sideBySide ? 10 : 0)
                     .opacity(collapseMedia ? 0 : 1)
                     .allowsHitTesting(!collapseMedia)
                     .accessibilityHidden(collapseMedia)
                     .clipped()
 
                 if !collapseMedia && !hasVideoError {
-                    scrubberAndHypeRail(
+                    watchTimeline(
                         slim: isChatUnavailableOrFailed,
                         leadingInset: railClearance.leadingInset,
                         trailingInset: sideBySide ? railClearance.leadingInset : railClearance.portraitRailTrailing
                     )
                     .padding(.top, 6)
 
-                    if sideBySide {
-                        if !showRangeDrawer {
-                            quickExtractionBanner
-                                .padding(.horizontal, railClearance.leadingInset)
-                                .padding(.top, 8)
-                        }
-                        theaterDock
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, railClearance.leadingInset)
-                            .padding(.top, 10)
-                        if showShortcuts {
-                            keyboardShortcutLegend
-                                .padding(.horizontal, railClearance.leadingInset)
-                                .padding(.top, 10)
-                                .padding(.bottom, 12)
-                        }
+                    if sideBySide && !showRangeDrawer {
+                        wideDock
                     }
                 }
             }
@@ -568,15 +552,37 @@ struct TwitchVODPage: View {
                     .accessibilityHidden(true)
             }
 
-            secondaryPane(isSideBySide: sideBySide, showExpandToggle: !sideBySide && !hasVideoError)
-                .frame(width: sideBySide ? chatW : nil)
-                .frame(maxWidth: sideBySide ? chatW : .infinity, maxHeight: .infinity)
+            secondaryPane(
+                isSideBySide: sideBySide,
+                showExpandToggle: !sideBySide && !hasVideoError,
+                trimBelow: below
+            )
+            .frame(width: sideBySide ? workspace.chatWidth : nil)
+            .frame(maxWidth: sideBySide ? workspace.chatWidth : .infinity, maxHeight: .infinity)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !sideBySide && !hasVideoError && !showRangeDrawer {
+            if below {
+                trimWorkspace
+                    .padding(.horizontal, TwitchVODLayout.standardInset)
+                    .padding(.bottom, 8)
+                    .background(Self.theaterCanvas)
+                    .overlay(alignment: .top) { Divider() }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if !sideBySide && !hasVideoError && !showRangeDrawer {
                 bottomTheaterDockInset
             }
         }
+        .padding(.trailing, rail)
+    }
+
+    private var wideDock: some View {
+        VStack(spacing: 6) {
+            quickExtractionBanner
+            theaterDock
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 
     private var wideMediaColumn: some View {
@@ -595,90 +601,66 @@ struct TwitchVODPage: View {
                 ))
                 .padding(.horizontal, railClearance.leadingInset)
             if !hasVideoError {
-                scrubberAndHypeRail(
+                watchTimeline(
                     slim: isChatUnavailableOrFailed,
                     leadingInset: railClearance.leadingInset,
                     trailingInset: railClearance.leadingInset
                 )
                 .padding(.top, 6)
-                if !showRangeDrawer {
-                    quickExtractionBanner
-                        .padding(.horizontal, railClearance.leadingInset)
-                        .padding(.top, 8)
-                }
-                theaterDock
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, railClearance.leadingInset)
-                    .padding(.top, 10)
+                if !showRangeDrawer { wideDock }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(Self.theaterCanvas)
     }
 
-    // MARK: - Secondary Pane (Chat Replay, Temporary Range Drawer, or Error Recovery)
+    // MARK: - Inline trim and chat
+
+    private var trimWorkspace: some View {
+        TwitchVODRangeDrawer(
+            duration: totalDuration,
+            playhead: displayPlayhead,
+            storyboard: resolved?.storyboard,
+            hype: vodStore.chat.hype,
+            mutedSegments: vodInfo?.mutedSegments ?? [],
+            rangeStart: $rangeStart,
+            rangeEnd: $rangeEnd,
+            extractionState: vodStore.clipExtraction,
+            onApplyPreset: { applyRangePreset(seconds: $0) },
+            onReset: {
+                rangeStart = originalSelection.lowerBound
+                rangeEnd = originalSelection.upperBound
+                inspectTrimFrame(rangeStart)
+            },
+            onSeekPlayhead: inspectTrimFrame,
+            onMarkIn: markInAtPlayhead,
+            onMarkOut: markOutAtPlayhead,
+            onEditClip: { triggerExtractClip(start: rangeStart, end: rangeEnd) },
+            onCancelExtract: vodStore.cancelClipExtraction,
+            onClose: closeRangeDrawer
+        )
+    }
 
     @ViewBuilder
-    private func secondaryPane(isSideBySide: Bool, showExpandToggle: Bool) -> some View {
-        let trailingGutter = isSideBySide ? railClearance.wideTrailingGutter : railClearance.leadingInset
+    private func secondaryPane(isSideBySide: Bool, showExpandToggle: Bool, trimBelow: Bool = false) -> some View {
+        // The flat layout already excluded the system rail before sizing both columns.
+        let trailingGutter = isBookFold ? railClearance.wideTrailingGutter : railClearance.leadingInset
         let chatHeaderTrailing = (!isSideBySide && isChatExpanded)
             ? railClearance.portraitRailTrailing
             : trailingGutter
 
         ZStack {
-            if !hasVideoError && !showRangeDrawer {
-                // Direction A · Theater subtle purple bottom-trailing ambient glow behind chat & dock
-                RadialGradient(
-                    colors: [Self.theaterGlow.opacity(0.45), .clear],
-                    center: UnitPoint(x: 0.62, y: 1.0),
-                    startRadius: 12,
-                    endRadius: 260
-                )
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-
             if hasVideoError {
                 videoErrorChatFallback(trailingInset: trailingGutter)
-            } else if showRangeDrawer {
+            } else if showRangeDrawer && !trimBelow {
                 ScrollView(showsIndicators: false) {
-                    TwitchVODRangeDrawer(
-                        duration: totalDuration,
-                        playhead: displayPlayhead,
-                        storyboard: resolved?.storyboard,
-                        hype: vodStore.chat.hype,
-                        mutedSegments: vodInfo?.mutedSegments ?? [],
-                        rangeStart: $rangeStart,
-                        rangeEnd: $rangeEnd,
-                        isPreviewLooping: host.previewLoopRange != nil,
-                        extractionState: vodStore.clipExtraction,
-                        onApplyPreset: { seconds in
-                            applyRangePreset(seconds: seconds)
-                        },
-                        onResetToPlayhead: {
-                            resetRangeToPlayhead(seconds: 30)
-                        },
-                        onSeekPlayhead: { target in
-                            rangePinned = true
-                            seekAndSync(to: target)
-                        },
-                        onTogglePreviewLoop: togglePreviewLoop,
-                        onEditClip: {
-                            triggerExtractClip(start: rangeStart, end: rangeEnd)
-                        },
-                        onCancelExtract: {
-                            vodStore.cancelClipExtraction()
-                        },
-                        onClose: {
-                            closeRangeDrawer()
-                        }
-                    )
-                    .padding(.leading, 12)
-                    .padding(.trailing, max(12, trailingGutter - 4))
-                    .padding(.vertical, 10)
+                    trimWorkspace
+                        .padding(.leading, 12)
+                        .padding(.trailing, max(12, (isSideBySide ? trailingGutter : railClearance.portraitRailTrailing) - 4))
+                        .padding(.bottom, 10)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .transition(.opacity)
             } else {
                 TwitchVODChatView(
                     snapshot: vodStore.chat,
@@ -688,6 +670,7 @@ struct TwitchVODPage: View {
                     leadingInset: railClearance.leadingInset,
                     trailingInset: trailingGutter,
                     headerTrailingInset: chatHeaderTrailing,
+                    canSeek: host.recording == nil && !showRangeDrawer,
                     onToggleExpandChat: {
                         withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                             isChatExpanded.toggle()
@@ -788,7 +771,7 @@ struct TwitchVODPage: View {
                     Text(subtitle)
                         .font(Font.cobalt(13))
                         .foregroundStyle(Color(hex: 0xC2BFCB))
-                        .lineLimit(1)
+                        .lineLimit(isWideSideBySide && !showRangeDrawer && effectiveSize.height > 550 ? 2 : 1)
                 }
                 Spacer(minLength: 0)
             }
@@ -815,11 +798,7 @@ struct TwitchVODPage: View {
                     .scaledToFill()
             } else {
                 ZStack {
-                    LinearGradient(
-                        colors: [Color(hex: 0xFFB67F), Color(hex: 0x8C3C75)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                    Color.white.opacity(0.12)
                     Text(String(titleText.prefix(1)).uppercased())
                         .font(Font.cobalt(15, .semibold))
                         .foregroundStyle(.white)
@@ -844,17 +823,19 @@ struct TwitchVODPage: View {
                 VStack(spacing: 14) {
                     identityHeader(trailingInset: railClearance.leadingInset)
                     Spacer(minLength: 0)
-                    scrubberAndHypeRail(slim: false, leadingInset: 18, trailingInset: 18)
-                    transportBar(overVideo: false, includeSpeedInTransport: true)
-                        .padding(.horizontal, 18)
-                    theaterDock
-                        .padding(.horizontal, 18)
+                    watchTimeline(slim: false, leadingInset: 18, trailingInset: 18)
+                    if !showRangeDrawer {
+                        transportBar(overVideo: false, includeSpeedInTransport: true)
+                            .padding(.horizontal, 18)
+                        theaterDock
+                            .padding(.horizontal, 18)
+                    }
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Self.theaterCanvas)
-            } else if showsFullscreenButtons {
+            } else if showsFullscreenButtons || host.recording != nil {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         MediaUnifiedHeaderPill(
@@ -864,6 +845,12 @@ struct TwitchVODPage: View {
                         )
                         Spacer(minLength: 8)
                         MediaGlassGroup(spacing: 8) {
+                            if let recording = host.recording {
+                                stopButton(recording, compact: true)
+                            } else if !showRangeDrawer {
+                                recordButton(labeled: false)
+                                    .mediaGlassCircle()
+                            }
                             Button {
                                 toggleFullscreen()
                             } label: {
@@ -887,9 +874,11 @@ struct TwitchVODPage: View {
                     Spacer(minLength: 0)
 
                     VStack(spacing: 8) {
-                        transportBar(overVideo: true, includeSpeedInTransport: true)
-                            .padding(.horizontal, 18)
-                        scrubberAndHypeRail(slim: false, leadingInset: 18, trailingInset: 18)
+                        if !showRangeDrawer {
+                            transportBar(overVideo: true, includeSpeedInTransport: true)
+                                .padding(.horizontal, 18)
+                        }
+                        watchTimeline(slim: false, leadingInset: 18, trailingInset: 18)
                     }
                     .padding(.bottom, 16)
                     .background(alignment: .bottom) {
@@ -956,7 +945,7 @@ struct TwitchVODPage: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        host.togglePlayPause()
+                        togglePlayback()
                     }
             }
 
@@ -969,7 +958,7 @@ struct TwitchVODPage: View {
             }
 
             // Unobtrusive coral copyright-mute pill
-            if host.isInMutedSegment && !hasVideoError {
+            if (vodInfo?.isMuted(at: displayPlayhead) ?? host.isInMutedSegment) && !hasVideoError {
                 VStack {
                     HStack {
                         HStack(spacing: 5) {
@@ -991,7 +980,7 @@ struct TwitchVODPage: View {
                 .accessibilityIdentifier("twitch.vod.mutedAudioPill")
             }
 
-            if showTransportOverlay && resolved != nil && !hasVideoError {
+            if showTransportOverlay && !showRangeDrawer && resolved != nil && !hasVideoError {
                 let trailingEdge = (isSideBySidePosture || isFullscreen)
                     ? CGFloat(12)
                     : max(12, railClearance.portraitRailTrailing - 4)
@@ -1021,12 +1010,8 @@ struct TwitchVODPage: View {
                     .clipped()
                     .allowsHitTesting(false)
             }
-            LinearGradient(
-                colors: [Color(hex: 0x161224).opacity(0.82), Self.theaterCanvas.opacity(0.95)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
+            Self.theaterCanvas.opacity(0.88)
+                .allowsHitTesting(false)
 
             VStack(spacing: 8) {
                 Image(systemName: Symbol.Twitch.vodUnavailable)
@@ -1055,7 +1040,7 @@ struct TwitchVODPage: View {
                             .foregroundStyle(Self.clipInk)
                             .padding(.horizontal, 18)
                             .frame(minHeight: Metrics.hit)
-                            .background(Self.clipGradient, in: Capsule())
+                            .background(Self.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("twitch.vod.error.retry")
@@ -1097,7 +1082,7 @@ struct TwitchVODPage: View {
                         label: host.isPlaying ? Copy.Twitch.pause : Copy.Twitch.play,
                         accessibilityID: "twitch.vod.playPause"
                     ) {
-                        host.togglePlayPause()
+                        togglePlayback()
                     }
                     transportIconButton(
                         systemImage: Symbol.Twitch.skipBack10,
@@ -1105,12 +1090,14 @@ struct TwitchVODPage: View {
                     ) {
                         seekAndSync(to: displayPlayhead - 10)
                     }
+                    .disabled(host.recording != nil)
                     transportIconButton(
                         systemImage: Symbol.Twitch.skipForward10,
                         label: Copy.TwitchVOD.skipForward10
                     ) {
                         seekAndSync(to: displayPlayhead + 10)
                     }
+                    .disabled(host.recording != nil)
                 }
                 .padding(.horizontal, 3)
                 .modifier(TheaterGlassOrSurfaceCapsule(overVideo: overVideo))
@@ -1161,11 +1148,83 @@ struct TwitchVODPage: View {
 
     // MARK: - Quiet Integrated Timeline (Hype Sparkline + 7TV Peak Pins + Coral Mutes + 44 pt Scrubber)
 
+    @ViewBuilder
+    private func watchTimeline(slim: Bool, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
+        if showRangeDrawer {
+            selectionTransport
+                .padding(.leading, leadingInset)
+                .padding(.trailing, trailingInset)
+        } else {
+            scrubberAndHypeRail(slim: slim, leadingInset: leadingInset, trailingInset: trailingInset)
+        }
+    }
+
+    /// The only playback controls visible while trimming. Keep them next to the picture
+    /// even if the editor scrolls in a short pane. The filmstrip handles seeking.
+    private var selectionTransport: some View {
+        let playing = host.previewLoopRange != nil
+        let elapsed = max(0, min(displayPlayhead, rangeEnd) - rangeStart)
+        let length = max(1, rangeEnd - rangeStart)
+        let title = playing ? Copy.TwitchVOD.stopSelection : Copy.TwitchVOD.playSelection
+        return HStack(spacing: 0) {
+            Button(action: togglePreviewLoop) {
+                ViewThatFits(in: .horizontal) {
+                    Label(playing || previewMuted ? title : Copy.TwitchVOD.previewSound,
+                          systemImage: playing ? "stop.fill" : "play.fill")
+                    Label(title, systemImage: playing ? "stop.fill" : "play.fill")
+                    Label(playing ? Copy.TwitchVOD.stopClip : Copy.Twitch.play,
+                          systemImage: playing ? "stop.fill" : "play.fill")
+                    Image(systemName: playing ? "stop.fill" : "play.fill").frame(width: 20)
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(Color.black)
+                .padding(.horizontal, 12)
+                .frame(minHeight: Metrics.hit)
+                .background(playing ? Self.gold : Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isExtracting)
+            .accessibilityLabel(playing || previewMuted ? title : Copy.TwitchVOD.previewSound)
+            .accessibilityIdentifier("twitch.vod.range.preview")
+
+            Spacer(minLength: 4)
+            VStack(spacing: 4) {
+                Text("\(Copy.TwitchVOD.trimClock(elapsed)) / \(Copy.TwitchVOD.trimClock(length))")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                ProgressView(value: elapsed, total: length)
+                    .tint(Self.gold)
+                    .accessibilityHidden(true)
+            }
+            .frame(width: 118)
+            .layoutPriority(1)
+            .padding(.horizontal, 6)
+            Spacer(minLength: 0)
+
+            transportIconButton(
+                systemImage: previewMuted ? Symbol.Twitch.muted : Symbol.Twitch.unmuted,
+                label: previewMuted ? Copy.Twitch.unmute : Copy.Twitch.mute
+            ) {
+                previewMuted.toggle()
+                if playing { host.setMuted(previewMuted) }
+            }
+            transportIconButton(
+                systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter,
+                label: isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter,
+                action: toggleFullscreen
+            )
+        }
+        .frame(minHeight: 48)
+    }
+
     private func scrubberAndHypeRail(slim: Bool, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         let hype = vodStore.chat.hype
         let muted = vodInfo?.mutedSegments ?? []
         let frac = max(0, min(1, displayPlayhead / totalDuration))
-        let showSparkline = !slim
+        let showSparkline = !slim && !hype.buckets.isEmpty
         let railHeight: CGFloat = showSparkline ? 84 : 46
         let minPinSpacing: CGFloat = typeSize.isAccessibilitySize ? 44 : 30
         let alwaysShowHours = totalDuration >= 3600
@@ -1327,6 +1386,8 @@ struct TwitchVODPage: View {
             }
         }
         .frame(height: railHeight)
+        .disabled(host.recording != nil)
+        .allowsHitTesting(host.recording == nil)
         .padding(.leading, leadingInset)
         .padding(.trailing, trailingInset)
     }
@@ -1345,97 +1406,139 @@ struct TwitchVODPage: View {
     }
 
     private var theaterDock: some View {
-        let compactLabels = typeSize.isAccessibilitySize
-        return MediaGlassGroup(spacing: 4) {
-            HStack(spacing: 2) {
-                speedMenuButton(compact: false)
-
-                Button {
-                    showingPlaybackSettings = true
-                } label: {
-                    Image(systemName: Symbol.Twitch.quality)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
-                        .contentShape(Rectangle())
+        MediaGlassGroup(spacing: 4) {
+            Group {
+                if let recording = host.recording {
+                    HStack(spacing: 8) {
+                        Button(Copy.Editor.cancel, action: host.cancelRecording)
+                            .font(Font.cobalt(13, .medium))
+                            .foregroundStyle(.white)
+                            .frame(minHeight: Metrics.hit)
+                            .padding(.leading, 10)
+                            .accessibilityLabel(Copy.TwitchVOD.cancelRecording)
+                        Spacer(minLength: 0)
+                        stopButton(recording, compact: false)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        dockControls(labeled: true, compact: false)
+                        dockControls(labeled: false, compact: false)
+                        dockControls(labeled: false, compact: true)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Copy.TwitchVOD.playbackSettings)
-                .accessibilityIdentifier("twitch.vod.playbackSettings")
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.20))
-                    .frame(width: 1, height: 22)
-                    .padding(.horizontal, 4)
-                    .accessibilityHidden(true)
-
-                Spacer(minLength: 2)
-
-                Button {
-                    toggleRangeDrawer()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: Symbol.Twitch.range)
-                            .font(.system(size: 15, weight: .semibold))
-                        if !compactLabels {
-                            Text(Copy.TwitchVOD.range)
-                                .font(Font.cobalt(13.5, .semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .foregroundStyle(showRangeDrawer ? Self.gold : .white)
-                    .padding(.horizontal, compactLabels ? 10 : 12)
-                    .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
-                    .background {
-                        if showRangeDrawer {
-                            Capsule()
-                                .fill(Self.gold.opacity(0.18))
-                                .padding(.vertical, 3)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Copy.TwitchVOD.range)
-                .accessibilityIdentifier("twitch.vod.rangeToggle")
-
-                Button {
-                    triggerQuickClip30s()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: Symbol.Twitch.clip)
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(compactLabels ? "30s" : Copy.TwitchVOD.clip30s)
-                            .font(Font.cobalt(13.5, .semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(Self.clipInk)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 40)
-                    .background(Self.clipGradient, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.42), lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                    .frame(minHeight: Metrics.hit)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(resolved == nil || isExtracting)
-                .opacity((resolved == nil || isExtracting) ? 0.45 : 1)
-                .accessibilityLabel(Copy.TwitchVOD.clip30s)
-                .accessibilityIdentifier("twitch.vod.clip30s")
             }
+            .buttonStyle(.plain)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .frame(maxWidth: 400)
+            .frame(maxWidth: 480)
             .mediaGlassCapsule(interactive: true)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("twitch.vod.theaterDock")
+    }
+
+    private func dockControls(labeled: Bool, compact: Bool) -> some View {
+        HStack(spacing: compact ? 0 : 4) {
+            speedMenuButton(compact: compact)
+            Button {
+                showingPlaybackSettings = true
+            } label: {
+                Image(systemName: Symbol.Twitch.quality)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: Metrics.hit, height: Metrics.hit)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(Copy.TwitchVOD.playbackSettings)
+            .accessibilityIdentifier("twitch.vod.playbackSettings")
+
+            Spacer(minLength: 0)
+
+            recordButton(labeled: labeled)
+            Button(action: toggleRangeDrawer) {
+                HStack(spacing: 5) {
+                    Image(systemName: Symbol.Twitch.range)
+                    if !compact { Text(Copy.Editor.trim) }
+                }
+                .font(Font.cobalt(13, .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, compact ? 0 : 10)
+                .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                .contentShape(Rectangle())
+            }
+            .disabled(isExtracting || resolved == nil)
+            .accessibilityLabel(Copy.TwitchVOD.trimClip)
+            .accessibilityIdentifier("twitch.vod.rangeToggle")
+
+            Button(action: triggerQuickClip30s) {
+                HStack(spacing: 5) {
+                    Image(systemName: Symbol.Twitch.clip)
+                    Text(compact ? "30s" : Copy.TwitchVOD.clip30s)
+                }
+                .font(Font.cobalt(13.5, .semibold))
+                .foregroundStyle(Self.clipInk)
+                .padding(.horizontal, compact ? 10 : 14)
+                .frame(minHeight: Metrics.hit)
+                .background(Self.accent, in: Capsule())
+                .contentShape(Rectangle())
+            }
+            .disabled(resolved == nil || isExtracting)
+            .accessibilityLabel(Copy.TwitchVOD.clip30s)
+            .accessibilityIdentifier("twitch.vod.clip30s")
+        }
+        .lineLimit(1)
+    }
+
+    private func recordButton(labeled: Bool) -> some View {
+        Button {
+            guard !isExtracting, !isScrubbing, resolved != nil, host.vodID == vodID else { return }
+            vodStore.clearClipExtractionError()
+            host.startRecording()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: Symbol.Twitch.record)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(Self.coral)
+                if labeled {
+                    Text(Copy.Twitch.record)
+                        .font(Font.cobalt(13, .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!host.canRecord || resolved == nil || isExtracting || showRangeDrawer)
+        .accessibilityLabel(Copy.Twitch.record)
+        .accessibilityIdentifier("twitch.vod.record")
+    }
+
+    private func stopButton(_ recording: TwitchVODRecording, compact: Bool) -> some View {
+        let elapsed = recording.elapsed(at: host.currentTime)
+        let timer = TwitchVODAddress.formatClock(elapsed)
+        let limit = TwitchVODAddress.formatClock(recording.limit - recording.start)
+        return Button(action: finishRecording) {
+            HStack(spacing: 6) {
+                Image(systemName: Symbol.Twitch.recordStop)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Self.coral)
+                if !compact { Text(Copy.TwitchVOD.stopClip) }
+                Text(compact ? timer : "\(timer) / \(limit)")
+                    .monospacedDigit()
+            }
+            .font(.system(size: 14, weight: .semibold))
+            .lineLimit(1)
+            .foregroundStyle(.white)
+            .padding(.horizontal, compact ? 9 : 14)
+            .frame(minHeight: Metrics.hit)
+            .background(Color(hex: 0x4F2024), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(elapsed < 1)
+        .accessibilityLabel(Copy.TwitchVOD.finishRecording)
+        .accessibilityValue(timer)
+        .accessibilityIdentifier("twitch.vod.record.stop")
     }
 
     private func speedMenuButton(compact: Bool) -> some View {
@@ -1507,6 +1610,13 @@ struct TwitchVODPage: View {
                     .foregroundStyle(Self.coral)
                     .lineLimit(2)
                 Spacer(minLength: 4)
+                Button(Copy.TwitchVOD.tryAgain) {
+                    triggerExtractClip(start: rangeStart, end: rangeEnd)
+                }
+                .font(Font.cobalt(12, .semibold))
+                .foregroundStyle(Self.accent)
+                .buttonStyle(.plain)
+                .frame(minHeight: Metrics.hit)
                 Button {
                     vodStore.clearClipExtractionError()
                 } label: {
@@ -1524,32 +1634,6 @@ struct TwitchVODPage: View {
             .mediaGlassCapsule(interactive: false)
         case .idle:
             EmptyView()
-        }
-    }
-
-    private var keyboardShortcutLegend: some View {
-        HStack(spacing: 12) {
-            keyHint("J", "−10s")
-            keyHint("K", "play")
-            keyHint("L", "+10s")
-            keyHint("[", "in")
-            keyHint("]", "out")
-            keyHint("C", "clip")
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-    }
-
-    private func keyHint(_ key: String, _ label: String) -> some View {
-        HStack(spacing: 4) {
-            Text(key)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.9))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            Text(label)
-                .font(Font.cobalt(11))
-                .foregroundStyle(Self.mutedInk)
         }
     }
 
@@ -1603,6 +1687,7 @@ struct TwitchVODPage: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .disabled((host.recording != nil || showRangeDrawer) && variant.isAudioOnly)
                         }
                     }
                 }
@@ -1647,6 +1732,7 @@ struct TwitchVODPage: View {
                     } label: {
                         Label(Copy.TwitchVOD.setClipRange, systemImage: Symbol.Twitch.range)
                     }
+                    .disabled(host.recording != nil || isExtracting || showRangeDrawer)
 
                     Button {
                         showingPlaybackSettings = false
@@ -1654,6 +1740,7 @@ struct TwitchVODPage: View {
                     } label: {
                         Label(Copy.TwitchVOD.chatPeaksAndMuted, systemImage: Symbol.Twitch.hypePeaks)
                     }
+                    .disabled(host.recording != nil || showRangeDrawer)
                 }
             }
             .navigationTitle(Copy.TwitchVOD.playbackSettings)
@@ -1876,8 +1963,12 @@ struct TwitchVODPage: View {
             }
             Spacer(minLength: 4)
 
+            if let recording = host.recording {
+                stopButton(recording, compact: true)
+            }
+
             Button {
-                host.togglePlayPause()
+                togglePlayback()
             } label: {
                 Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 14, weight: .semibold))
@@ -1907,7 +1998,7 @@ struct TwitchVODPage: View {
     private var keyboardShortcuts: some View {
         HStack(spacing: 0) {
             Button("") { seekAndSync(to: displayPlayhead - 10) }.keyboardShortcut("j", modifiers: [])
-            Button("") { host.togglePlayPause() }.keyboardShortcut("k", modifiers: [])
+            Button("") { togglePlayback() }.keyboardShortcut("k", modifiers: [])
             Button("") { seekAndSync(to: displayPlayhead + 10) }.keyboardShortcut("l", modifiers: [])
             Button("") { markInAtPlayhead() }.keyboardShortcut("[", modifiers: [])
             Button("") { markOutAtPlayhead() }.keyboardShortcut("]", modifiers: [])
@@ -1939,13 +2030,31 @@ struct TwitchVODPage: View {
         let authToken = await TwitchPlayerHost.shared.currentTwitchAuthToken()
         await vodStore.open(vodID: vodID, authToken: authToken, forceReload: forceReload)
         if let resolved = vodStore.resolvedVOD, resolved.info.id == vodID {
+            if host.vodID != vodID {
+                showRangeDrawer = false
+                watchReturn = nil
+                isScrubbing = false
+            }
             let start = vodStore.consumeInitialStartSeconds(for: vodID)
             host.load(resolved: resolved, startAt: start, store: vodStore)
             resetRangeToPlayhead(seconds: 30, playheadOverride: start)
         }
     }
 
+    private func togglePlayback() {
+        if showRangeDrawer {
+            togglePreviewLoop()
+        } else {
+            host.togglePlayPause()
+        }
+    }
+
     private func seekAndSync(to seconds: Double) {
+        guard host.recording == nil, host.vodID == vodID else { return }
+        if showRangeDrawer {
+            host.setPreviewLoop(nil)
+            if host.isPlaying { host.pause() }
+        }
         let clamped = max(0, min(totalDuration, seconds))
         host.seek(to: clamped, immediate: true)
     }
@@ -1967,10 +2076,23 @@ struct TwitchVODPage: View {
     }
 
     private func openRangeDrawer() {
-        guard !hasVideoError else { return }
+        guard !hasVideoError, !isExtracting, host.recording == nil, host.vodID == vodID,
+              let resolved else { return }
+        if !showRangeDrawer {
+            watchReturn = (host.currentTime, host.isPlaying)
+            previewMuted = false
+        }
+        host.setPreviewLoop(nil)
+        host.pause()
+        if host.isAudioOnly, let video = resolved.variants.first(where: { !$0.isAudioOnly }) {
+            host.selectVariant(video)
+        }
         if !rangePinned {
             resetRangeToPlayhead(seconds: 30)
         }
+        originalSelection = rangeStart...rangeEnd
+        isFullscreen = false
+        seekAndSync(to: rangeStart)
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
             isChatExpanded = false
             showRangeDrawer = true
@@ -1979,6 +2101,12 @@ struct TwitchVODPage: View {
 
     private func closeRangeDrawer() {
         host.setPreviewLoop(nil)
+        rangePinned = false
+        if let watchReturn, host.vodID == vodID {
+            host.seek(to: watchReturn.time)
+            if watchReturn.playing && !isExtracting { host.play() }
+        }
+        watchReturn = nil
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
             showRangeDrawer = false
         }
@@ -1994,24 +2122,28 @@ struct TwitchVODPage: View {
 
     private func resetRangeToPlayhead(seconds: Double, playheadOverride: Double? = nil) {
         let head = playheadOverride ?? displayPlayhead
-        let end = max(1, min(totalDuration, floor(head)))
-        let start = max(0, end - seconds)
-        rangeStart = start
-        rangeEnd = max(start + 1, end)
+        let end = min(totalDuration, max(seconds, head))
+        rangeStart = max(0, end - seconds)
+        rangeEnd = end
         rangePinned = false
         host.setPreviewLoop(nil)
     }
 
     private func applyRangePreset(seconds: Double) {
-        let end = max(min(totalDuration, seconds), min(totalDuration, floor(displayPlayhead)))
-        rangeEnd = end
-        rangeStart = max(0, end - seconds)
+        rangeEnd = min(totalDuration, max(seconds, originalSelection.upperBound))
+        rangeStart = max(0, rangeEnd - seconds)
+        inspectTrimFrame(rangeStart)
+    }
+
+    private func inspectTrimFrame(_ target: Double) {
         rangePinned = true
-        host.setPreviewLoop(nil)
+        seekAndSync(to: target)
     }
 
     private func markInAtPlayhead() {
-        guard !hasVideoError else { return }
+        guard !hasVideoError, !isExtracting, host.recording == nil, resolved != nil else { return }
+        host.setPreviewLoop(nil)
+        host.pause()
         let clamped = max(0, min(totalDuration - 1, displayPlayhead))
         rangeStart = clamped
         if rangeEnd <= rangeStart + 1 {
@@ -2020,16 +2152,13 @@ struct TwitchVODPage: View {
             rangeEnd = min(totalDuration, rangeStart + EditValidation.maxSeconds)
         }
         rangePinned = true
-        if !showRangeDrawer {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                isChatExpanded = false
-                showRangeDrawer = true
-            }
-        }
+        if !showRangeDrawer { openRangeDrawer() }
     }
 
     private func markOutAtPlayhead() {
-        guard !hasVideoError else { return }
+        guard !hasVideoError, !isExtracting, host.recording == nil, resolved != nil else { return }
+        host.setPreviewLoop(nil)
+        host.pause()
         let clamped = max(1, min(totalDuration, displayPlayhead))
         rangeEnd = clamped
         if rangeEnd <= rangeStart + 1 {
@@ -2038,24 +2167,37 @@ struct TwitchVODPage: View {
             rangeStart = max(0, rangeEnd - EditValidation.maxSeconds)
         }
         rangePinned = true
-        if !showRangeDrawer {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                isChatExpanded = false
-                showRangeDrawer = true
-            }
-        }
+        if !showRangeDrawer { openRangeDrawer() }
     }
 
     private func togglePreviewLoop() {
+        guard !isExtracting, host.recording == nil else { return }
         if host.previewLoopRange != nil {
             host.setPreviewLoop(nil)
+            host.pause()
         } else {
-            host.setPreviewLoop(rangeStart...max(rangeStart + 1, rangeEnd))
+            host.setPreviewLoop(rangeStart...rangeEnd, muted: previewMuted)
         }
     }
 
+    private var recordingReachedEnd: Bool {
+        guard host.vodID == vodID, let recording = host.recording else { return false }
+        return host.currentTime >= recording.limit
+    }
+
+    private func finishRecording() {
+        guard !isExtracting, resolved != nil, host.vodID == vodID,
+              let interval = host.finishRecording() else { return }
+        isFullscreen = false
+        isChatExpanded = false
+        rangeStart = interval.lowerBound
+        rangeEnd = interval.upperBound
+        rangePinned = true
+        triggerExtractClip(start: rangeStart, end: rangeEnd)
+    }
+
     private func triggerQuickClip30s() {
-        guard !isExtracting, resolved != nil else { return }
+        guard !isExtracting, resolved != nil, host.recording == nil, !showRangeDrawer else { return }
         let end = max(1, min(totalDuration, displayPlayhead))
         let start = max(0, end - 30)
         rangeStart = start
@@ -2064,17 +2206,19 @@ struct TwitchVODPage: View {
     }
 
     private func triggerExtractClip(start: Double, end: Double) {
-        guard !isExtracting else { return }
+        guard !isExtracting, host.recording == nil, host.vodID == vodID, resolved != nil else { return }
         host.setPreviewLoop(nil)
         host.pause()
         let variant = host.selectedVariant ?? resolved?.defaultVariant
         Task {
+            guard vodStore.activeVODID == vodID, host.vodID == vodID, !isExtracting else { return }
             if let draft = await vodStore.extractClip(
                 variant: variant,
                 startSeconds: start,
                 endSeconds: end,
                 into: clipStore
-            ) {
+            ), vodStore.activeVODID == vodID, host.vodID == vodID {
+                rangePinned = false
                 editingDraftID = draft.id
             }
         }
@@ -2082,14 +2226,11 @@ struct TwitchVODPage: View {
 
     private func handleAdjustRangeFromEditor(_ start: Double, _ end: Double) {
         editingDraftID = nil
+        guard host.recording == nil else { return }
         rangeStart = max(0, min(totalDuration - 1, start))
         rangeEnd = max(rangeStart + 1, min(totalDuration, end))
         rangePinned = true
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-            isChatExpanded = false
-            showRangeDrawer = true
-        }
-        seekAndSync(to: rangeStart)
+        openRangeDrawer()
     }
 
     private func loadScrubThumbnail(at seconds: Double) {
@@ -2158,12 +2299,12 @@ private struct VODStageAspectModifier: ViewModifier {
         } else if hasVideoError {
             content
                 .frame(maxWidth: .infinity)
-                .frame(minHeight: sideBySide ? 220 : 260, maxHeight: sideBySide ? (wideMaxHeight ?? 320) : 310)
+                .frame(minHeight: sideBySide ? 220 : 260, maxHeight: sideBySide ? max(220, wideMaxHeight ?? 320) : 310)
         } else {
             content
                 .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: (sideBySide ? wideMaxHeight : stackedMaxHeight).map { $0 * 16 / 9 })
                 .frame(maxWidth: .infinity)
-                .frame(maxHeight: sideBySide ? wideMaxHeight : stackedMaxHeight)
         }
     }
 }

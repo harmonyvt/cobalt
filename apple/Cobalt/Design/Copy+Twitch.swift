@@ -453,6 +453,21 @@ extension Copy {
         static let clip30s = "clip 30s"
         static let range = "range"
         static let clipRange = "clip range"
+        static let trimClip = "trim clip"
+        static let playSelection = "play selection"
+        static let previewSound = "play selection with sound"
+        static let stopSelection = "stop preview"
+        static let clipMuted = "twitch muted part of this selection"
+        static let clipFullyMuted = "twitch muted this entire selection"
+        static let editSelection = "edit clip"
+        static let cancelRecording = "discard recording"
+        static let finishRecording = "stop and edit clip"
+        static let stopClip = "stop"
+        static func trimClock(_ seconds: Double) -> String {
+            let tenths = Int((max(0, seconds) * 10).rounded())
+            let time = TwitchVODAddress.formatClock(Double(tenths / 10))
+            return "\(time).\(tenths % 10)"
+        }
         static let markIn = "in"
         static let markOut = "out"
         static let preview = "preview"

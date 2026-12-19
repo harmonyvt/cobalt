@@ -122,6 +122,7 @@ struct TwitchChatRow: View, Equatable {
                                 .background(Color.white.opacity(scheme == .dark ? 0.06 : 0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .disabled(onTapTimestamp == nil)
                         .accessibilityLabel("seek to \(vodTimestamp)")
                         message
                     }

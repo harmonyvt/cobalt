@@ -690,6 +690,57 @@ struct TwitchVODTests {
 
     // MARK: - Direction A · Theater Layout, Duo Rail Clearance & Peak Navigation
 
+    @Test("Unfolded Duo gives the filmstrip both columns and accounts for the system rail once")
+    func unfoldedTrimWorkspace() {
+        let size = CGSize(width: 893, height: 614)
+        let cleared = TwitchVODLayout.railClearance(
+            containerSize: size, localTrailingSafeArea: 58, hostTrailingSafeArea: 58,
+            occlusion: nil, anyDivision: nil, ownsGlassHUD: true, isFullscreen: false,
+            isTabletop: false, isWideSideBySide: true, isMac: false, hostWidth: 951
+        )
+        #expect(cleared.wideTrailingGutter == TwitchVODLayout.standardInset)
+        let watch = TwitchVODLayout.Workspace(size: size, trimming: false)
+        #expect(!watch.trimBelowBothPanes)
+        #expect(watch.chatWidth >= 300)
+        #expect(size.width - watch.chatWidth >= 560)
+        let edit = TwitchVODLayout.Workspace(size: size, trimming: true)
+        #expect(edit.trimBelowBothPanes)
+        #expect(edit.videoMaxHeight >= 300)
+        #expect(!TwitchVODLayout.Workspace(size: size, trimming: true, compactControls: true).trimBelowBothPanes)
+        for compact in [CGSize(width: 844, height: 390), CGSize(width: 390, height: 844)] {
+            #expect(!TwitchVODLayout.Workspace(size: compact, trimming: true).trimBelowBothPanes)
+        }
+    }
+
+    @Test("Trim coordinates cover the selected media without leaving the VOD or crossing handles")
+    func trimLimits() {
+        #expect(TwitchVODLayout.trimWindow(start: 0, end: 12, duration: 12) == 0...12)
+        #expect(TwitchVODLayout.trimWindow(start: 100, end: 130, duration: 300) == 84...146)
+        #expect(TwitchVODLayout.trimWindow(start: 270, end: 300, duration: 300) == 238...300)
+        #expect(TwitchVODLayout.trimEdge(isOut: false, target: 140, start: 100, end: 130.25, duration: 300) == 129.25)
+        #expect(TwitchVODLayout.trimEdge(isOut: true, target: 99, start: 100.25, end: 130, duration: 300) == 101.25)
+        #expect(TwitchVODLayout.trimEdge(isOut: true, target: 900, start: 100, end: 130, duration: 1000) == 700)
+        #expect(TwitchVODLayout.trimEdge(isOut: false, target: 0, start: 100, end: 675, duration: 700) == 75)
+        #expect(TwitchVODLayout.trimEdge(isOut: true, target: 305, start: 100, end: 299, duration: 300) == 300)
+    }
+
+    @Test("Recording tracks the source playhead, enforces a one-second minimum and caps at the editor limit")
+    func recordPlaybackInterval() throws {
+        let recording = try #require(TwitchVODRecording(playhead: 112.25, duration: 3600))
+        #expect(recording.elapsed(at: 112.25) == 0)
+        #expect(recording.elapsed(at: 109) == 0)
+        #expect(recording.clip(endingAt: 113) == nil)
+        #expect(recording.clip(endingAt: 113.25) == 112.25...113.25)
+        #expect(recording.clip(endingAt: 151.5) == 112.25...151.5)
+        #expect(recording.limit == 112.25 + EditValidation.maxSeconds)
+        #expect(recording.clip(endingAt: 800) == 112.25...712.25)
+        let nearEnd = try #require(TwitchVODRecording(playhead: 3580, duration: 3600))
+        #expect(nearEnd.clip(endingAt: 3600.2) == 3580...3600)
+        #expect(TwitchVODRecording(playhead: 3599.1, duration: 3600) == nil)
+        #expect(TwitchVODRecording(playhead: .nan, duration: 3600) == nil)
+        #expect(TwitchVODRecording(playhead: 4, duration: .infinity) == nil)
+    }
+
     @Test("TwitchVODLayout reserves trailing clearance on iPhone Duo Outer Portrait and stays symmetric on compact iPhone and Duo Inner Portrait")
     func duoRailClearanceAcrossPostures() {
         // iPhone Duo Outer Portrait (466 x 678): top-trailing punch-hole occlusion, no division, window trailing safe area 0

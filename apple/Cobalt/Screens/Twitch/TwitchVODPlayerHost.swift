@@ -38,6 +38,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
     private(set) var isPiPPossible = false
     private(set) var playbackError: String?
     private(set) var previewLoopRange: ClosedRange<Double>?
+    private(set) var recording: TwitchVODRecording?
 
     var isAudioOnly: Bool {
         selectedVariant?.isAudioOnly == true
@@ -69,6 +70,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
     @ObservationIgnored private var isRefreshingToken = false
     @ObservationIgnored private var wasPlayingBeforeBackground = false
     @ObservationIgnored private var audioSuppressionTokens = Set<UUID>()
+    @ObservationIgnored private var watchSettings: (muted: Bool, rate: Double)?
     @ObservationIgnored private var lastNowPlayingPushAt: ContinuousClock.Instant?
 
     private override init() {
@@ -91,9 +93,9 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         let sameVOD = (self.vodID == resolved.info.id && player.currentItem != nil)
         self.vodID = resolved.info.id
         self.resolved = resolved
-        self.duration = max(resolved.info.durationSeconds, self.duration)
+        self.duration = sameVOD ? max(resolved.info.durationSeconds, duration) : resolved.info.durationSeconds
         self.playbackError = nil
-        self.previewLoopRange = nil
+        endPreview()
         self.didRefreshTokenForCurrentItem = false
 
         if sameVOD {
@@ -103,6 +105,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
             return
         }
 
+        recording = nil
         let targetVariant = resolved.defaultVariant
         selectedVariantID = targetVariant?.id
         currentTime = max(0, min(max(1, resolved.info.durationSeconds), seconds))
@@ -120,6 +123,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
 
     func selectVariant(_ variant: TwitchVariant) {
         guard resolved != nil else { return }
+        guard recording == nil || !variant.isAudioOnly else { return }
         guard selectedVariantID != variant.id else { return }
         let resumeAt = currentTime
         let shouldPlay = isPlaying
@@ -133,7 +137,9 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         guard player.currentItem != nil else { return }
         TwitchPlayerHost.shared.stop()
         AudioSessionCoordinator.shared.claim(Self.audioClaimID, kind: .playback(allowsPiP: true))
-        if duration > 0 && currentTime >= duration - 0.5 {
+        if let loop = previewLoopRange, currentTime < loop.lowerBound || currentTime >= loop.upperBound {
+            seek(to: loop.lowerBound)
+        } else if previewLoopRange == nil && duration > 0 && currentTime >= duration - 0.5 {
             seek(to: 0, immediate: true)
         }
         player.playImmediately(atRate: Float(playbackRate))
@@ -156,8 +162,12 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
     }
 
     func seek(to seconds: Double, immediate: Bool = true) {
+        // A jump (including a Now Playing command) would include unwatched footage.
+        guard recording == nil else { return }
         let cap = duration > 0 ? duration : (resolved?.info.durationSeconds ?? max(seconds, 1))
-        let target = max(0, min(cap, seconds))
+        let lower = previewLoopRange?.lowerBound ?? 0
+        let upper = previewLoopRange?.upperBound ?? cap
+        let target = max(lower, min(upper, seconds))
         currentTime = target
         let cm = CMTime(seconds: target, preferredTimescale: 600)
         player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -190,12 +200,68 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         setMuted(!isMuted)
     }
 
-    func setPreviewLoop(_ range: ClosedRange<Double>?) {
+    func setPreviewLoop(_ range: ClosedRange<Double>?, muted: Bool = false) {
+        guard recording == nil else { return }
+        endPreview()
+        guard let range else { return }
+        // A deliberate "play selection" auditions the clip with its source sound.
+        // Restore watch mute when leaving the preview and respect other audio owners.
+        watchSettings = (isMuted, playbackRate)
+        setMuted(muted)
+        playbackRate = 1
         previewLoopRange = range
-        if let range {
-            seek(to: range.lowerBound, immediate: true)
-            if !isPlaying { play() }
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: range.upperBound, preferredTimescale: 600)
+        seek(to: range.lowerBound, immediate: true)
+        play()
+    }
+
+    private func endPreview() {
+        guard previewLoopRange != nil else { return }
+        player.pause()
+        isPlaying = false
+        player.currentItem?.forwardPlaybackEndTime = .invalid
+        previewLoopRange = nil
+        if let watchSettings {
+            setMuted(watchSettings.muted)
+            playbackRate = watchSettings.rate
         }
+        watchSettings = nil
+        pushNowPlaying(force: true)
+    }
+
+    var canRecord: Bool {
+        recordingInterval(at: currentTime) != nil
+    }
+
+    private func recordingInterval(at position: Double) -> TwitchVODRecording? {
+        guard let resolved, recording == nil, !isAudioOnly, playbackError == nil, !isBuffering,
+              player.currentItem?.status == .readyToPlay else { return nil }
+        return TwitchVODRecording(playhead: position, duration: min(duration, resolved.info.durationSeconds))
+    }
+
+    func startRecording() {
+        // The published time can trail the player by a periodic-observer tick.
+        let position = player.currentTime().seconds
+        let start = position.isFinite ? max(currentTime, position) : currentTime
+        guard let interval = recordingInterval(at: start) else { return }
+        endPreview()
+        recording = interval
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: interval.limit, preferredTimescale: 600)
+        if !isPlaying { play() }
+    }
+
+    func cancelRecording() {
+        guard recording != nil else { return }
+        player.currentItem?.forwardPlaybackEndTime = .invalid
+        recording = nil
+    }
+
+    func finishRecording() -> ClosedRange<Double>? {
+        let now = player.currentTime().seconds
+        let end = now.isFinite ? max(currentTime, now) : currentTime
+        guard let clip = recording?.clip(endingAt: end) else { return nil }
+        cancelRecording()
+        return clip
     }
 
     @discardableResult
@@ -221,6 +287,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
     }
 
     func stop() {
+        endPreview()
         if let info = resolved?.info {
             boundStore?.recordProgress(for: info, positionSeconds: currentTime, force: true)
         }
@@ -233,7 +300,7 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         isPlaying = false
         isBuffering = false
         isPiPActive = false
-        previewLoopRange = nil
+        recording = nil
         vodID = nil
         resolved = nil
         selectedVariantID = nil
@@ -284,6 +351,9 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         isBuffering = true
 
         let item = AVPlayerItem(url: url)
+        if let upper = previewLoopRange?.upperBound ?? recording?.limit {
+            item.forwardPlaybackEndTime = CMTime(seconds: upper, preferredTimescale: 600)
+        }
         item.audioTimePitchAlgorithm = .timeDomain
         item.preferredForwardBufferDuration = 12
         player.replaceCurrentItem(with: item)
@@ -317,13 +387,20 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        ) { [weak self, weak item] _ in
+            Task { @MainActor [weak self, weak item] in
+                guard let item else { return }
+                guard let self, self.player.currentItem === item else { return }
                 if let loop = self.previewLoopRange {
                     self.seek(to: loop.lowerBound, immediate: true)
                     self.play()
-                } else {
+                } else if let recording = self.recording {
+                    // The page finishes the clip as soon as it observes the limit,
+                    // including when the last periodic tick falls just short of it.
+                    self.currentTime = recording.limit
+                    self.isPlaying = false
+                } else if self.duration - item.currentTime().seconds < 0.5 {
+                    self.currentTime = self.duration
                     self.isPlaying = false
                     if let info = self.resolved?.info {
                         self.boundStore?.recordProgress(for: info, positionSeconds: self.duration, force: true)
@@ -394,10 +471,6 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
             Task { @MainActor [weak self] in
                 guard let self, self.vodID != nil, sec.isFinite, sec >= 0 else { return }
                 self.currentTime = sec
-                if let loop = self.previewLoopRange, sec >= loop.upperBound {
-                    self.seek(to: loop.lowerBound, immediate: true)
-                    return
-                }
                 self.boundStore?.updatePlayhead(sec, playbackRate: self.playbackRate)
                 if let info = self.resolved?.info {
                     self.boundStore?.recordProgress(for: info, positionSeconds: sec, force: false)
