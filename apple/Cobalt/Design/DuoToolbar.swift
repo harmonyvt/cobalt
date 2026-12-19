@@ -117,6 +117,9 @@ struct DuoToolbarButton: View {
         Button(role: role, action: action) {
             Label(title, systemImage: systemImage)
         }
+        #if os(macOS)
+        .help(title)
+        #endif
     }
 }
 

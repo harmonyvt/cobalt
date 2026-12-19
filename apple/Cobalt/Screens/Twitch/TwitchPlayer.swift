@@ -382,25 +382,27 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     var canTogglePiP: Bool {
+        #if os(macOS)
+        if isPiPOwningViews { return true }
+        guard channel != nil, !activeChannels.isEmpty, !isAirPlayingVideo else { return false }
+        // The Mac panel adopts the live surface directly. It doesn't need AVKit to accept
+        // a sample-buffer source, and also works with the embedded Twitch player.
+        if activeMode == .embed { return activeChannels.count == 1 }
+        if isDualStream { return true }
+        return !isAudioOnly && !isOffline && !hasPlaybackError
+        #else
         if activeChannels.count >= 3 {
-            guard activeMode == .lowLatency, !activeChannels.isEmpty else { return false }
-            #if os(macOS)
-            return true
-            #else
+            guard activeMode == .lowLatency else { return false }
             let st = slotState(for: multiMixer.spotlightSlot)
             return !st.isOffline && !st.hasPlaybackError && (isPiPPossible || isPiPActive)
-            #endif
         }
         if isDualStream {
             guard activeMode == .lowLatency, channel != nil, secondaryChannel != nil else { return false }
-            #if os(macOS)
-            return true
-            #else
             return isDualPiPPossible || isPiPActive
-            #endif
         }
         return activeMode == .lowLatency && !isAirPlayingVideo && !isAudioOnly
             && channel != nil && !isOffline && !hasPlaybackError && (isPiPPossible || isPiPActive)
+        #endif
     }
 
     /// Seconds behind live more than this stream's best, nil until known.
@@ -482,7 +484,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     @ObservationIgnored private let dualPiPController = TwitchDualPiPController()
     @ObservationIgnored private weak var dualPiPSourceView: UIView?
     #else
-    @ObservationIgnored private let dualFloatingPanel = TwitchDualFloatingPanel()
+    @ObservationIgnored private let floatingPanel = TwitchFloatingPanel()
     #endif
     @ObservationIgnored private let nowPlaying = TwitchNowPlayingController.shared
     /// Held from PiP willStart through didStop so closing/replacing UI never tears down active PiP.
@@ -492,6 +494,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     @ObservationIgnored var restoreHandler: ((String) -> Void)?
     @ObservationIgnored var restoreDualHandler: ((String, String) -> Void)?
     @ObservationIgnored var restoreMultiHandler: (([String]) -> Void)?
+    #if os(macOS)
+    /// Also registered by the bar when the scene was restored without opening Watch.
+    @ObservationIgnored weak var playbackPane: Pane?
+    #endif
     @ObservationIgnored private weak var attachedModel: AppModel?
     @ObservationIgnored private var observingModel = false
     @ObservationIgnored private var observingChat = false
@@ -756,7 +762,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
         #else
         isDualPiPPossible = true
-        dualFloatingPanel.onDidOpen = { [weak self] in
+        floatingPanel.onDidOpen = { [weak self] in
             guard let self else { return }
             self.isPiPStarting = false
             self.hasPiPClaim = true
@@ -765,23 +771,35 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             self.stopTask = nil
             self.releaseTask?.cancel()
             self.releaseTask = nil
+            self.dualMixer.handleForegrounded()
+            self.multiMixer.handleForegrounded()
+            // Opening from Browse must undo thumbnail-only decoding for every visible slot.
+            self.applyDisplaySleepPolicy()
+            self.restoreMinimizedBarVariantsAndVideo()
             AudioSessionCoordinator.shared.claim(Self.pipAudioClaimID, kind: .playback(allowsPiP: true))
             self.publishEnergyPlayback()
-            Breadcrumbs.add("twitch.dual.panel.open", ["streams": .int(self.activeChannels.count)])
+            Breadcrumbs.add("twitch.panel.open", ["streams": .int(self.activeChannels.count)])
         }
-        dualFloatingPanel.onDidClose = { [weak self] restoredUI in
+        floatingPanel.onDidClose = { [weak self] restoredUI in
             guard let self else { return }
             self.isPiPStarting = false
             self.isPiPActive = false
             self.hasPiPClaim = false
             AudioSessionCoordinator.shared.release(Self.pipAudioClaimID)
-            Breadcrumbs.add("twitch.dual.panel.close", ["restored": .bool(restoredUI)])
-            if !restoredUI, self.claims.isEmpty {
-                self.stop()
+            Breadcrumbs.add("twitch.panel.close", ["restored": .bool(restoredUI)])
+            if !restoredUI {
+                if self.claims.isEmpty {
+                    self.stop()
+                    return
+                }
+                self.setPaused(true)
             }
+            self.applyDisplaySleepPolicy()
+            self.restoreForegroundVideoOutputs()
             self.syncPiPAndNowPlaying()
+            self.publishEnergyPlayback()
         }
-        dualFloatingPanel.onRestoreUI = { [weak self] in
+        floatingPanel.onRestoreUI = { [weak self] in
             self?.invokeRestoreUI()
         }
         #endif
@@ -808,6 +826,13 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     private func invokeRestoreUI() {
+        #if os(macOS)
+        if let pane = playbackPane, let item = PaneItem.streams(activeChannels) {
+            pane.open(item)
+            pane.showPlayback(docked: false)
+            return
+        }
+        #endif
         if activeChannels.count >= 3 {
             if let restoreMultiHandler {
                 restoreMultiHandler(activeChannels)
@@ -1064,8 +1089,14 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     }
 
     func togglePiP() {
+        #if os(macOS)
+        if floatingPanel.isOpen {
+            floatingPanel.close(restoredUI: true)
+        } else if canTogglePiP {
+            floatingPanel.open(host: self)
+        }
+        #else
         if activeChannels.count >= 3 {
-            #if os(iOS)
             if pipController.isActive {
                 pipController.stop()
             } else if dualPiPController.isActive {
@@ -1076,19 +1107,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 pipController.setUserPaused(userPaused)
                 pipController.start()
             }
-            #else
-            if dualFloatingPanel.isOpen {
-                dualFloatingPanel.close(restoredUI: true)
-            } else {
-                if pipController.isActive { pipController.stop() }
-                dualFloatingPanel.open(host: self)
-            }
-            #endif
             return
         }
 
         if isDualStream {
-            #if os(iOS)
             if dualPiPController.isActive {
                 dualPiPController.stop()
             } else if pipController.isActive {
@@ -1104,36 +1126,30 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 )
                 dualPiPController.start()
             }
-            #else
-            if dualFloatingPanel.isOpen {
-                dualFloatingPanel.close(restoredUI: true)
-            } else {
-                if pipController.isActive { pipController.stop() }
-                dualFloatingPanel.open(host: self)
-            }
-            #endif
             return
         }
 
         if isPiPActive {
-            #if os(iOS)
             if dualPiPController.isActive {
                 dualPiPController.stop()
             } else {
                 pipController.stop()
             }
-            #else
-            if dualFloatingPanel.isOpen {
-                dualFloatingPanel.close(restoredUI: true)
-            } else {
-                pipController.stop()
-            }
-            #endif
         } else if canTogglePiP {
             pipController.attach(to: nativeView.displayLayer)
             pipController.setUserPaused(userPaused)
             pipController.start()
         }
+        #endif
+    }
+
+    /// Used when a source becomes audio-only, offline or otherwise loses its video.
+    private func endSinglePiP() {
+        #if os(macOS)
+        floatingPanel.close(restoredUI: true)
+        #else
+        pipController.stop()
+        #endif
     }
 
     private func syncPiPAndNowPlaying() {
@@ -1161,6 +1177,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
         dualPiPController.setAutoStartFromInline(allowDualAutoPiP)
         #else
+        floatingPanel.syncStreamCount(host: self)
         allowSingleAutoPiP = false
         allowDualAutoPiP = false
         _ = allowDualAutoPiP
@@ -1323,7 +1340,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     var nativeView: TwitchNativeVideoView {
         if let madeNative { return madeNative }
         let view = TwitchNativeVideoView(frame: .zero)
-        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
+        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !limitsVideoToBar
         madeNative = view
         return view
     }
@@ -1332,7 +1349,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     var secondaryNativeView: TwitchNativeVideoView {
         if let madeSecondaryNative { return madeSecondaryNative }
         let view = TwitchNativeVideoView(frame: .zero)
-        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
+        view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !limitsVideoToBar
         madeSecondaryNative = view
         return view
     }
@@ -1356,7 +1373,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let runtime = extraSlotRuntime(for: slot)
             if let existing = runtime.madeView { return existing }
             let view = TwitchNativeVideoView(frame: .zero)
-            view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !isMinimizedBarMode
+            view.displayLayer.preventsDisplaySleepDuringVideoPlayback = !limitsVideoToBar
             runtime.madeView = view
             return view
         }
@@ -1513,7 +1530,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         guard activeMode != mode else { return }
         let current = channel
         if activeMode == .lowLatency {
+            #if os(iOS)
             if isPiPActive { pipController.stop() }
+            #endif
             stopNative()
         } else {
             // Destroy the sticky WKWebView process immediately when returning to native low-latency mode.
@@ -1546,7 +1565,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         extremeAudioOnlyPreVariants.removeValue(forKey: .a)
         selectedVariantID = id
         if isAudioOnly && isPiPActive {
-            pipController.stop()
+            endSinglePiP()
         }
         syncPiPAndNowPlaying()
         if isAirPlayingVideo { return }
@@ -1625,16 +1644,10 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             return
         }
         #endif
-        if activeChannels.count >= 3 {
+        // The multi mixer also owns the granular weights of a two-channel mix.
+        // Rebuilding them from the crossfader on master mute would change slider values.
+        if activeChannels.count >= 2 {
             multiMixer.syncToTarget(animated: false)
-            return
-        }
-        if isDualStream {
-            if multiMixer.audibleSlots.isEmpty {
-                multiMixer.syncToTarget(animated: false)
-            } else {
-                dualMixer.syncToTarget(animated: false)
-            }
             return
         }
         if activeMode == .lowLatency {
@@ -2303,10 +2316,6 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             dualPiPController.detach()
             pipController.attach(to: nativeView.displayLayer)
         }
-        #else
-        if dualFloatingPanel.isOpen {
-            dualFloatingPanel.close(restoredUI: true)
-        }
         #endif
 
         if self.channel == keep, nativeEngine != nil {
@@ -2779,8 +2788,17 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         }
     }
 
+    /// While the Mac panel is showing all active video, the inline mini-player is just a placeholder.
+    private var limitsVideoToBar: Bool {
+        #if os(macOS)
+        isMinimizedBarMode && !isPiPOwningViews
+        #else
+        isMinimizedBarMode
+        #endif
+    }
+
     private func applyDisplaySleepPolicy() {
-        let preventSleep = !isMinimizedBarMode
+        let preventSleep = !limitsVideoToBar
         madeNative?.displayLayer.preventsDisplaySleepDuringVideoPlayback = preventSleep
         madeSecondaryNative?.displayLayer.preventsDisplaySleepDuringVideoPlayback = preventSleep
         for slot in [TwitchStreamSlot.c, .d] {
@@ -2913,7 +2931,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         guard activeMode == .lowLatency, !isInBackground, !isAirPlayingVideo else { return }
         let count = activeChannels.count
         guard count >= 1 else { return }
-        if isMinimizedBarMode {
+        if limitsVideoToBar {
             applyMinimizedBarSlotGating()
             return
         }
@@ -2948,7 +2966,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                     : (dualMixer.suspendedSlot.map { [$0.streamSlot] } ?? [])
                 for slot in toRestore where slot.rawValue < count && !mixerSuspended.contains(slot) {
                     guard let eng = engine(for: slot) else { continue }
-                    let allowVideo = !isInBackground && (!isMinimizedBarMode || slot == visibleBarSlot)
+                    let allowVideo = !isInBackground && (!limitsVideoToBar || slot == visibleBarSlot)
                     let paused = userPaused
                     Task {
                         await eng.setVideoOutputEnabled(allowVideo)
@@ -2961,7 +2979,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
                 extremeAudioOnlyPreVariants.removeAll()
                 for (slot, prevID) in saved where slot.rawValue < count {
                     guard let eng = engine(for: slot) else { continue }
-                    let allowVideo = !isInBackground && (!isMinimizedBarMode || slot == visibleBarSlot)
+                    let allowVideo = !isInBackground && (!limitsVideoToBar || slot == visibleBarSlot)
                     Task { await eng.setVideoOutputEnabled(allowVideo) }
                     if !manualQualityOverrides.contains(slot), preBackgroundVariantIDs[slot] == nil {
                         let st = slotState(for: slot)
@@ -3334,7 +3352,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             guard !Task.isCancelled, self.nativeSessionID == sessionID,
                   self.activeMode == .lowLatency, self.channel == channel else { return }
             let videoEnabled = (!self.isInBackground || self.isPiPActive || self.hasPiPClaim)
-                && (!self.isMinimizedBarMode || self.visibleBarSlot == .a)
+                && (!self.limitsVideoToBar || self.visibleBarSlot == .a)
             let policy = self.powerPolicy
             let initialGain: Float = if self.isEffectivelyMuted {
                 0.0
@@ -3422,7 +3440,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             guard !Task.isCancelled, self.secondaryNativeSessionID == sessionID,
                   self.activeMode == .lowLatency, self.secondaryChannel == channel else { return }
             let videoEnabled = (!self.isInBackground || self.isPiPActive || self.hasPiPClaim)
-                && (!self.isMinimizedBarMode || self.visibleBarSlot == .b)
+                && (!self.limitsVideoToBar || self.visibleBarSlot == .b)
             let policy = self.powerPolicy
             let manualOverride = self.manualQualityOverrides.contains(.b)
             let initialGain: Float = if self.isEffectivelyMuted {
@@ -3496,8 +3514,13 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             let authToken = await self.twitchAuthToken()
             guard !Task.isCancelled, runtime.sessionID == sessionID,
                   self.activeMode == .lowLatency, runtime.channel == channel else { return }
-            let videoEnabled = (!self.isInBackground || (self.isPiPActive && self.multiMixer.spotlightSlot == slot))
-                && (!self.isMinimizedBarMode || self.visibleBarSlot == slot)
+            #if os(macOS)
+            let pipVisible = self.isPiPOwningViews
+            #else
+            let pipVisible = self.isPiPActive && self.multiMixer.spotlightSlot == slot
+            #endif
+            let videoEnabled = (!self.isInBackground || pipVisible)
+                && (!self.limitsVideoToBar || self.visibleBarSlot == slot)
             let policy = self.powerPolicy
             let manualOverride = self.manualQualityOverrides.contains(slot)
             let initialGain: Float = self.isEffectivelyMuted ? 0.0 : self.multiMixer.gains.gain(for: slot)
@@ -3720,7 +3743,8 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             if dualPiPController.isActive { dualPiPController.stop() }
             if pipController.isActive { pipController.stop() }
             #else
-            if dualFloatingPanel.isOpen { dualFloatingPanel.close(restoredUI: false) }
+            // A host-initiated teardown must not recursively request another stop.
+            floatingPanel.close(restoredUI: true)
             if pipController.isActive { pipController.stop() }
             #endif
         }
@@ -3947,7 +3971,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
 
     /// Called when Screen Mirroring TV Mode takes over: stop any Video-Only AirPlay `AVPlayer` so TV Mode renders natively.
     func handleTVModeActivated() {
-        if isPiPActive { pipController.stop() }
+        if isPiPActive { endSinglePiP() }
         if isAirPlayingVideo || isAirPlayProbing {
             stopAirPlay(reason: "tv_mode", resumeNative: true)
         }
@@ -4070,7 +4094,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
     private func handleAirPlayExternalActive(_ active: Bool) {
         if active {
             guard !isAirPlayingVideo, let player = airPlayPlayer else { return }
-            if isPiPActive { pipController.stop() }
+            if isPiPActive { endSinglePiP() }
             airPlayProbeTask?.cancel()
             airPlayProbeTask = nil
             isAirPlayProbing = false
@@ -4236,7 +4260,11 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         guard !suspended else { return }
         if keepsAliveInBackground {
             if activeChannels.count >= 3 {
+                #if os(macOS)
+                let pipSlots = isPiPOwningViews ? Set(TwitchStreamSlot.slots(forCount: activeChannels.count)) : []
+                #else
                 let pipSlots: Set<TwitchStreamSlot> = isPiPOwningViews ? [multiMixer.spotlightSlot] : []
+                #endif
                 multiMixer.handleBackgrounded(isPiPActive: isPiPOwningViews, pipSlots: pipSlots)
             } else if isDualStream {
                 dualMixer.handleBackgrounded(isPiPActive: isPiPOwningViews)
@@ -4454,7 +4482,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         #if os(iOS)
         dualPiPController.detach()
         #else
-        dualFloatingPanel.close(restoredUI: false)
+        floatingPanel.close(restoredUI: false)
         #endif
         destroyWebView()
         if let native = madeNative {
@@ -4643,7 +4671,7 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             isBuffering = false
             delay = nil
             nativeStartInstant = nil
-            if isPiPActive && !isDualStream { pipController.stop() }
+            if isPiPActive && !isDualStream { endSinglePiP() }
             syncPiPAndNowPlaying()
             Breadcrumbs.add("twitch.native.offline")
         case .stats(let stats):
@@ -4684,7 +4712,9 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
             // Native playback could not run for this stream: fall back to the Twitch embed for this session without
             // overwriting `preferredMode`, so the next channel tries low latency again.
             guard let current = channel else { return }
+            #if os(iOS)
             if isPiPActive { pipController.stop() }
+            #endif
             stopNative()
             fellBackToEmbed = true
             activeMode = .embed
@@ -5018,7 +5048,20 @@ struct TwitchPlayer: View {
                 }
 
             // Native-only interactive tap layer & state overlays. Never present in embed mode so Twitch's iframe receives all input.
-            if isHolder, isNative {
+            #if os(macOS)
+            if isHolder, host.isPiPActive {
+                ViewThatFits {
+                    Button(Copy.Twitch.closeFloatingWindow, systemImage: Symbol.Twitch.pipExit) {
+                        host.togglePiP()
+                    }
+                    .buttonStyle(.glass)
+                    .fixedSize()
+                    .accessibilityIdentifier("twitch.pip.return")
+                    Image(systemName: Symbol.Twitch.pipEnter).foregroundStyle(.secondary)
+                }
+            }
+            #endif
+            if isHolder, isNative, !(Platform.isMac && host.isPiPActive) {
                 if let onSurfaceTap {
                     Color.clear
                         .contentShape(Rectangle())
@@ -5722,12 +5765,12 @@ private final class TwitchPlayerSlotView: NSView {
         let target: NSView = mode == .lowLatency
             ? host.nativeView
             : host.webView
-        let holdNativeForPiP = (pipActive || host.isPiPOwningViews) && target === host.nativeView
+        let heldByPanel = pipActive || host.isPiPOwningViews
 
         for sub in subviews where sub !== target {
             sub.removeFromSuperview()
         }
-        if !holdNativeForPiP {
+        if !heldByPanel {
             if target.superview !== self {
                 if window == nil && target.superview?.window != nil {
                     return
@@ -5735,7 +5778,7 @@ private final class TwitchPlayerSlotView: NSView {
                 target.removeFromSuperview()
                 target.autoresizingMask = [.width, .height]
                 addSubview(target)
-                if target === host.nativeView {
+                if mode == .lowLatency {
                     host.notifyNativeViewReparented(for: .primary)
                 }
             }

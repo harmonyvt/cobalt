@@ -123,6 +123,9 @@ public enum PaneItem: Hashable, Codable, Sendable {
         return false
     }
 
+    /// Live and recorded playback share the Mac window layout, but use separate players.
+    public var isPlayback: Bool { isStream || isVOD }
+
     /// The Twitch VOD ID if this item is `.twitchVOD`.
     public var vodID: String? {
         if case .twitchVOD(let id) = self { return id }
@@ -316,6 +319,8 @@ public struct PaneRoute: Codable, Equatable, Sendable {
 
     /// True while the pane takes room on screen or in a sheet (`screen` or `span`).
     public var isVisible: Bool { item != nil && (state == .screen || state == .span) }
+
+    public var showsPlayback: Bool { isVisible && item?.isPlayback == true }
 
     /// The route as it may be restored: a peek is never restored (it only lasts while a finger is down), and a state
     /// with no item is `hidden`.

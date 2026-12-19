@@ -1,4 +1,5 @@
 import CobaltKit
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -516,11 +517,28 @@ private struct TwitchCombinedChatContent: View {
                 onSelectPowerPreference: { model.settings.powerPreference = $0 },
                 onTogglePause: { combined.setChatPaused(!combined.isChatPaused) })
             if combined.isDualChannel {
-                TwitchDualChatFilterBar(
-                    accents: combined.orderedAccents,
-                    selection: combined.filter,
-                    trailingClearance: filterTrailingClearance,
-                    onSelect: { combined.setFilter($0) })
+                HStack(spacing: 0) {
+                    TwitchDualChatFilterBar(
+                        accents: combined.orderedAccents,
+                        selection: combined.filter,
+                        trailingClearance: filterTrailingClearance,
+                        onSelect: { combined.setFilter($0) })
+                    #if os(iOS)
+                    // Keep Mixer outside the scrolling chips so it is always in reach, even
+                    // with four long channel names and the auto-hiding video controls gone.
+                    if !model.twitch.isChatOnly && !includesComposer {
+                        TwitchAudioMixerButton(
+                            displayNames: Dictionary(uniqueKeysWithValues: combined.orderedAccents.map {
+                                ($0.channel, $0.displayName)
+                            }),
+                            compact: true
+                        )
+                        .padding(.trailing, 8)
+                        .fixedSize()
+                    }
+                    #endif
+                }
+                .overlay(alignment: .bottom) { Divider() }
             }
             TwitchDelayedChatCutoff(delay: delay, active: !isPaused) { cutoff in
                 TwitchCombinedChatLines(
@@ -577,7 +595,6 @@ private struct TwitchDualChatFilterBar: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(height: Metrics.hit)
-        .overlay(alignment: .bottom) { Divider() }
     }
 
     private func filterChip(
@@ -780,8 +797,18 @@ private struct TwitchCombinedChatLines: View {
 
 // MARK: - Full-Width Multi-Line Chat Composer Dock
 
+#if os(macOS)
+/// A Watch draft survives Browse, Dock and video-only presentation. It is never saved to
+/// disk or shared with another channel, and leaving the session drops it with the pane item.
+@MainActor @Observable
+private final class MacTwitchDraft {
+    var text = ""
+    var sending = false
+}
+#endif
+
 /// Unified full-width chat composer supporting both single-stream and multi-stream (`TwitchCombinedChatModel`) sessions:
-/// - Spans the entire display width beneath streams and chat on iPhone Duo, iPad, and macOS.
+/// - Spans the display beneath streams and chat on iOS, or the bottom of the chat column on Mac.
 /// - Multi-line expanding `TextField(..., axis: .vertical)` (`1...5` lines) with live Twitch 500-char counter + ring.
 /// - Opus's foolproof dual-target locking (`reply > filter > focus`), explicit `Menu` target picker, and full-width emote tray.
 struct TwitchChatComposerDock: View {
@@ -794,8 +821,32 @@ struct TwitchChatComposerDock: View {
     var onEmotePickerChange: ((Bool) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #if os(macOS)
+    @Environment(Pane.self) private var pane: Pane?
+    @Environment(\.paneItem) private var paneItem
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var localDraft = MacTwitchDraft()
+    private var draft: MacTwitchDraft {
+        guard let pane, let paneItem, paneItem.isStream, pane.holds(paneItem) else { return localDraft }
+        return pane.keepAlive("twitch.chat.draft", for: paneItem) { MacTwitchDraft() }
+    }
+    private var text: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
+    private var sending: Bool {
+        get { draft.sending }
+        nonmutating set { draft.sending = newValue }
+    }
+    private var textBinding: Binding<String> {
+        @Bindable var saved = draft
+        return $saved.text
+    }
+    #else
     @State private var text = ""
     @State private var sending = false
+    private var textBinding: Binding<String> { $text }
+    #endif
     /// The emote picker is open under the field (the keyboard is down meanwhile).
     @State private var picking = false
     @State private var dockWidth: CGFloat = 0
@@ -804,7 +855,7 @@ struct TwitchChatComposerDock: View {
     private var store: TwitchStore { model.twitch }
     private var canAddToSet: Bool { model.sevenTv.isLinked }
     private var isDual: Bool { combined?.isDualChannel == true }
-    private var isWideDock: Bool { dockWidth >= 520 || sizeClass == .regular }
+    private var isWideDock: Bool { Platform.isMac || dockWidth >= 520 || sizeClass == .regular }
 
     private var activeEmotes: TwitchEmoteList {
         combined?.activeEmotes ?? store.emotes
@@ -886,6 +937,7 @@ struct TwitchChatComposerDock: View {
             return Copy.Twitch.composerReadOnly
         }
         guard let combined, combined.isDualChannel else { return Copy.Twitch.composerPrompt }
+        if Platform.isMac { return Copy.TwitchDualChat.message }
         if combined.composerTarget.isBoth {
             return Copy.TwitchDualChat.composerPromptAll(channelCount)
         }
@@ -905,6 +957,22 @@ struct TwitchChatComposerDock: View {
             if !completions.isEmpty { completionRow }
             if let reply = activeReply { replyBanner(reply) }
             if let combined, combined.isTargetOutOfFocus { outOfFocusBanner(combined: combined) }
+
+            #if os(macOS)
+            if let combined, combined.isDualChannel {
+                HStack(spacing: 8) {
+                    Text(Copy.TwitchDualChat.sendTo)
+                        .font(Font.cobalt(12, .medium))
+                        .foregroundStyle(CobaltColor.caption)
+                        .fixedSize()
+                    targetMenuButton(combined: combined)
+                    Spacer(minLength: 0)
+                    if showCounter { characterLimitBadge }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+            }
+            #endif
 
             HStack(alignment: .bottom, spacing: 8) {
                 Button(
@@ -930,14 +998,22 @@ struct TwitchChatComposerDock: View {
                 .contentShape(Rectangle())
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("twitch.emotes")
+                #if os(macOS)
+                .help(Copy.Twitch.showEmotes)
+                .popover(isPresented: $picking, arrowEdge: .bottom) {
+                    emotePicker.frame(width: 360, height: 320)
+                }
+                #endif
 
+                #if os(iOS)
                 if let combined, combined.isDualChannel {
                     targetMenuButton(combined: combined)
                 }
+                #endif
 
                 // Multi-line expanding input container with embedded 500-char counter + progress ring.
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField(promptText, text: $text, axis: .vertical)
+                    TextField(promptText, text: textBinding, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(Font.cobalt(14.5))
                         .lineLimit(1...5)
@@ -947,13 +1023,14 @@ struct TwitchChatComposerDock: View {
                         #endif
                         .focused($focused)
                         .disabled(!canSendToTarget)
+                        .accessibilityIdentifier("twitch.composer.message")
                         #if os(macOS)
                         .onSubmit(send)
                         #endif
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 9)
 
-                    if showCounter {
+                    if showCounter && !(Platform.isMac && isDual) {
                         characterLimitBadge
                             .padding(.bottom, 8)
                     }
@@ -984,21 +1061,14 @@ struct TwitchChatComposerDock: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
+            #if os(iOS)
             if picking {
-                TwitchEmotePicker(
-                    store: store,
-                    canAddToSet: canAddToSet,
-                    emotesOverride: combined?.activeEmotes,
-                    recentOverride: combined?.recentEmotesForActiveTarget,
-                    channelNameOverride: combined != nil ? targetDisplayName : nil,
-                    onAddEmote: onAddEmote
-                ) {
-                    pick($0)
-                }
-                .frame(height: isWideDock ? 288 : 248)
-                .overlay(alignment: .top) { Divider() }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                emotePicker
+                    .frame(height: isWideDock ? 288 : 248)
+                    .overlay(alignment: .top) { Divider() }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            #endif
         }
         .background(CobaltColor.bg)
         .overlay(alignment: .top) { Divider() }
@@ -1006,6 +1076,14 @@ struct TwitchChatComposerDock: View {
             if abs(width - dockWidth) > 1 { dockWidth = width }
         }
         .animation(.snappy(duration: 0.22), value: picking)
+        #if os(macOS)
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                picking = false
+                focused = false
+            }
+        }
+        #endif
         .onChange(of: focused) { _, now in
             if now {
                 picking = false
@@ -1038,6 +1116,18 @@ struct TwitchChatComposerDock: View {
             pick(token.emote)
             if !picking { focused = true }
         }
+    }
+
+    private var emotePicker: some View {
+        TwitchEmotePicker(
+            store: store,
+            canAddToSet: canAddToSet,
+            emotesOverride: combined?.activeEmotes,
+            recentOverride: combined?.recentEmotesForActiveTarget,
+            channelNameOverride: combined != nil ? targetDisplayName : nil,
+            onAddEmote: onAddEmote,
+            onPick: pick
+        )
     }
 
     /// Twitter/X-inspired circular limit progress ring + monospaced count (`used/500` or `-over`).
@@ -1080,7 +1170,7 @@ struct TwitchChatComposerDock: View {
     }
 
     /// Leading channel selector button opening a SwiftUI `Menu` (NEVER tap-to-cycle).
-    /// Because the dock spans the full display width, shows the actual `@channel` handle instead of a single letter.
+    /// The Mac has a separate recipient row with room for the actual channel handle.
     private func targetMenuButton(combined: TwitchCombinedChatModel) -> some View {
         let isBoth = combined.composerTarget.isBoth
         let singleTint = targetAccent.map { TwitchChatPalette.accentColor($0) } ?? TwitchChatPalette.twitch
@@ -1139,7 +1229,7 @@ struct TwitchChatComposerDock: View {
                     .foregroundStyle(CobaltColor.caption)
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
+            .frame(height: Platform.isMac ? 26 : 40)
             .background(isBoth ? CobaltColor.surface : singleTint.opacity(0.14), in: Capsule())
             .overlay {
                 if isBoth {
@@ -1151,6 +1241,11 @@ struct TwitchChatComposerDock: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(isBoth ? allLabel : Copy.TwitchDualChat.sendingTo(targetDisplayName))
+        #endif
         .accessibilityLabel(Copy.TwitchDualChat.sendTargetMenu)
         .accessibilityValue(isBoth ? allLabel : Copy.TwitchDualChat.channelHandle(targetDisplayName))
         .accessibilityIdentifier("twitch.dual.targetMenu")
@@ -1337,6 +1432,10 @@ struct TwitchChatComposerDock: View {
     private func send() {
         guard canSendNow else { return }
         let message = preparedMessage
+        #if os(macOS)
+        let submittedDraft = draft
+        let originalText = submittedDraft.text
+        #endif
         sending = true
         Task {
             let ok: Bool
@@ -1345,8 +1444,13 @@ struct TwitchChatComposerDock: View {
             } else {
                 ok = await store.send(message)
             }
+            #if os(macOS)
+            if ok, submittedDraft.text == originalText { submittedDraft.text = "" }
+            submittedDraft.sending = false
+            #else
             if ok { text = "" }
             sending = false
+            #endif
             if !picking { focused = true }
         }
     }

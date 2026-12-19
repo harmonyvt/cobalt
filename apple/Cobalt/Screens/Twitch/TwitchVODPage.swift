@@ -27,7 +27,15 @@ struct TwitchVODPage: View {
 
     @State private var containerSize: CGSize = .zero
     @State private var localTrailingSafeArea: CGFloat = 0
+    #if os(macOS)
+    @SceneStorage("twitch.mac.hideChat") private var macChatHidden = false
+    private var isFullscreen: Bool {
+        get { shape != .bar && pane.videoOnly && pane.item == paneItem }
+        nonmutating set { pane.setVideoOnly(newValue, for: paneItem) }
+    }
+    #else
     @State private var isFullscreen = false
+    #endif
     @State private var isChatExpanded = false
     @State private var showRangeDrawer = false
     @State private var rangeStart: Double = 0
@@ -82,7 +90,7 @@ struct TwitchVODPage: View {
         return host.vodID == vodID ? host.currentTime : 0
     }
 
-    private var ownsGlassHUD: Bool { !pane.sitsBesideTab && shape != .bar }
+    private var ownsGlassHUD: Bool { shape != .bar && (!Platform.isMac || pane.fillsMacWindow) }
 
     private var effectiveSize: CGSize {
         containerSize.width > 0 ? containerSize : hostSize
@@ -320,11 +328,24 @@ struct TwitchVODPage: View {
 
     @ToolbarContentBuilder
     private var vodToolbar: some ToolbarContent {
+        #if os(iOS)
         CobaltBackToolbarItem(title: Copy.Twitch.back) {
             pane.close()
         }
+        #endif
 
         ToolbarItemGroup(placement: .primaryAction) {
+            #if os(macOS)
+            Button(Copy.Twitch.dock, systemImage: Symbol.Twitch.dockPlayer) {
+                pane.showPlayback(docked: true)
+            }
+            .help(Copy.Twitch.dockPlayer)
+            .accessibilityIdentifier("pane.span")
+            if !showRangeDrawer && !hasVideoError {
+                MacTwitchChatToggle(hidden: $macChatHidden)
+            }
+            macPiPButton
+            #else
             if host.isPiPPossible && !hasVideoError {
                 DuoToolbarButton(
                     title: host.isPiPActive ? Copy.Twitch.pipExit : Copy.Twitch.pipEnter,
@@ -334,6 +355,7 @@ struct TwitchVODPage: View {
                 }
                 .accessibilityIdentifier("twitch.vod.toolbar.pip")
             }
+            #endif
 
             let draftsTitle = clipStore.drafts.isEmpty
                 ? Copy.Twitch.drafts
@@ -545,6 +567,20 @@ struct TwitchVODPage: View {
             .frame(maxWidth: .infinity, maxHeight: sideBySide ? .infinity : nil, alignment: sideBySide ? .center : .top)
             .clipped()
 
+            #if os(macOS)
+            // Trimming and error recovery also live in this column. Always reveal them.
+            MacTwitchChatColumn(
+                sideBySide: sideBySide,
+                availableWidth: effectiveSize.width,
+                hidden: sideBySide && macChatHidden && !showRangeDrawer && !hasVideoError
+            ) {
+                secondaryPane(
+                    isSideBySide: sideBySide,
+                    showExpandToggle: !sideBySide && !hasVideoError,
+                    trimBelow: below
+                )
+            }
+            #else
             if sideBySide || hasVideoError {
                 Rectangle()
                     .fill(Color.white.opacity(0.10))
@@ -559,6 +595,7 @@ struct TwitchVODPage: View {
             )
             .frame(width: sideBySide ? workspace.chatWidth : nil)
             .frame(maxWidth: sideBySide ? workspace.chatWidth : .infinity, maxHeight: .infinity)
+            #endif
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if below {
@@ -1109,6 +1146,17 @@ struct TwitchVODPage: View {
                     if includeSpeedInTransport {
                         speedMenuButton(compact: true)
                     }
+                    #if os(macOS)
+                    if !ownsGlassHUD || isFullscreen {
+                        transportIconButton(
+                            systemImage: host.isPiPActive ? Symbol.Twitch.pipExit : Symbol.Twitch.pipEnter,
+                            label: host.isPiPActive ? Copy.Twitch.pipExit : Copy.Twitch.pipEnter
+                        ) {
+                            host.togglePiP()
+                        }
+                        .disabled(!host.isPiPActive && (!host.isPiPPossible || host.isAudioOnly))
+                    }
+                    #endif
                     transportIconButton(
                         systemImage: host.isMuted ? Symbol.Twitch.muted : Symbol.Twitch.unmuted,
                         label: host.isMuted ? Copy.Twitch.unmute : Copy.Twitch.mute
@@ -1934,10 +1982,21 @@ struct TwitchVODPage: View {
 
     // MARK: - Minimized Bar Mini-Player (`.bar`, System-Adaptive)
 
+    #if os(macOS)
+    private var macPiPButton: some View {
+        MacTwitchPiPButton(active: host.isPiPActive, available: host.isPiPPossible && !hasVideoError && !host.isAudioOnly) {
+            host.togglePiP()
+        }
+        .accessibilityIdentifier("twitch.vod.toolbar.pip")
+    }
+    #endif
+
     private var miniBar: some View {
         HStack(spacing: 10) {
             Group {
-                if let url = vodInfo?.thumbnailURL {
+                if Platform.isMac && !host.isAudioOnly && !hasVideoError {
+                    TwitchVODVideoView(host: host)
+                } else if let url = vodInfo?.thumbnailURL {
                     StillImage(url: url)
                         .scaledToFill()
                 } else {
@@ -1967,6 +2026,9 @@ struct TwitchVODPage: View {
                 stopButton(recording, compact: true)
             }
 
+            #if os(macOS)
+            macPiPButton
+            #endif
             Button {
                 togglePlayback()
             } label: {
@@ -2003,9 +2065,9 @@ struct TwitchVODPage: View {
             Button("") { markInAtPlayhead() }.keyboardShortcut("[", modifiers: [])
             Button("") { markOutAtPlayhead() }.keyboardShortcut("]", modifiers: [])
             Button("") { triggerQuickClip30s() }.keyboardShortcut("c", modifiers: [])
-            if isFullscreen {
+            if isFullscreen && !Platform.isMac {
                 Button("") { toggleFullscreen() }.keyboardShortcut(.escape, modifiers: [])
-            } else if showRangeDrawer {
+            } else if !isFullscreen && showRangeDrawer {
                 Button("") { closeRangeDrawer() }.keyboardShortcut(.escape, modifiers: [])
             }
         }
@@ -2024,11 +2086,22 @@ struct TwitchVODPage: View {
 
     private func loadVODSession(forceReload: Bool = false) async {
         pane.setRunning(true, for: item)
+        #if os(macOS)
+        host.restorationPane = pane
+        if !forceReload, host.vodID == vodID, host.resolved != nil, vodStore.pendingStartSeconds == nil {
+            // Moving the same video to the mini-player or back must not seek to stale history.
+            resetRangeToPlayhead(seconds: 30, playheadOverride: host.currentTime)
+            return
+        }
+        #endif
         if model.sevenTv.status == nil { await model.sevenTv.load() }
         await clipStore.boot()
         await vodStore.bootProgress()
         let authToken = await TwitchPlayerHost.shared.currentTwitchAuthToken()
         await vodStore.open(vodID: vodID, authToken: authToken, forceReload: forceReload)
+        #if os(macOS)
+        guard !Task.isCancelled, pane.holds(item) else { return }
+        #endif
         if let resolved = vodStore.resolvedVOD, resolved.info.id == vodID {
             if host.vodID != vodID {
                 showRangeDrawer = false

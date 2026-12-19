@@ -160,6 +160,28 @@ final class PaneTests: XCTestCase {
 
         save(XCUIScreen.main.screenshot().image, area: "twitch", step: "native-toolbar-dual-portrait")
 
+        // Mixer stays next to the channel filters without needing to reveal the video HUD.
+        let mixer = find(app, "twitch.audio.mixer")
+        XCTAssertTrue(mixer.waitForExistence(timeout: wait) && mixer.isHittable)
+        mixer.tap()
+        let closeMixer = find(app, "twitch.audio.close")
+        XCTAssertTrue(closeMixer.waitForExistence(timeout: wait))
+        for slot in ["A", "B"] {
+            XCTAssertTrue(find(app, "twitch.audio.level.\(slot)").exists)
+            XCTAssertTrue(find(app, "twitch.audio.mute.\(slot)").isHittable)
+        }
+        let soloB = find(app, "twitch.audio.solo.B")
+        XCTAssertTrue(soloB.isHittable)
+        for selected in [true, false] {
+            soloB.tap()
+            let selectionChanged = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "selected == %@", NSNumber(value: selected)),
+                object: soloB)
+            XCTAssertEqual(XCTWaiter().wait(for: [selectionChanged], timeout: wait), .completed)
+        }
+        closeMixer.tap()
+        XCTAssertTrue(waitGone(closeMixer))
+
         // Verify Swap and Focus/50-50 buttons in the native toolbar respond
         let swapButton = find(app, "twitch.dual.statusSwap")
         let layoutButton = find(app, "twitch.dual.statusLayout")

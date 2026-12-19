@@ -70,6 +70,8 @@ struct AppShell: View {
     @Environment(\.lifecycle) private var lifecycle
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
+    @State private var macColumns: NavigationSplitViewVisibility = .automatic
+    private static let maxSidebarWidth: CGFloat = 260
     #else
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -398,27 +400,39 @@ struct AppShell: View {
         .sheet(isPresented: $model.queueShown) { queueSheet }
         .modifier(QueueTabRedirect(model: model))
         #else
-        NavigationSplitView {
+        // Use the whole window width for this decision. Measuring the detail would make
+        // the sidebar disappear and reappear as its own width was added back.
+        let needsRoom = pane.route.showsPlayback && width < PanePlacement.columnMin + Self.maxSidebarWidth
+        let hideSidebar = pane.fillsMacWindow || needsRoom
+        NavigationSplitView(columnVisibility: hideSidebar ? .constant(.detailOnly) : $macColumns) {
             List(selection: sidebarSelection) {
                 let macTabs = ShellTabLayout.macSidebarTabs(
                     visibleTabs: model.visibleTabs,
                     includeTerminal: model.unkernel.snapshot.isSupported || model.isPreview
                 )
-                ForEach(macTabs, id: \.self) { tab in
-                    Label(Copy.tab(tab), systemImage: icon(for: tab))
-                        .font(Font.cobalt(13, .regular, relativeTo: .body))
-                        .badge(
-                            tab == .queue ? model.activity.activeCount :
-                            tab == .swarms ? model.swarms.waitingCount :
-                            tab == .terminal ? UnkernelNavStatus.badgeCount(for: model.unkernel) : 0
-                        )
-                        .tag(tab)
+                ForEach(ShellTabLayout.MacSection.allCases, id: \.self) { section in
+                    let rows = section.tabs(available: macTabs)
+                    if !rows.isEmpty {
+                        Section(Copy.Mac.sidebarSection(section)) {
+                            ForEach(rows, id: \.self) { tab in
+                                Label(Copy.Mac.sidebarTab(tab), systemImage: icon(for: tab))
+                                    .badge(
+                                        tab == .queue ? model.activity.activeCount :
+                                        tab == .swarms ? model.swarms.waitingCount :
+                                        tab == .terminal ? UnkernelNavStatus.badgeCount(for: model.unkernel) : 0
+                                    )
+                                    .tag(tab)
+                            }
+                        }
+                    }
                 }
             }
-            .tint(CobaltColor.text)
-            .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
+            .listStyle(.sidebar)
+            .tint(TwitchChatPalette.twitch)
+            .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: Self.maxSidebarWidth)
+            .toolbar(removing: hideSidebar ? .sidebarToggle : nil)
         } detail: {
-            // the screen pane: a 400 pt column after the sidebar, the whole detail area spanned, the bar at its bottom
+            // Keep the detail alive while the player covers it, including the browser's scroll position.
             PaneHost(model: model, dragging: dropTargeted) {
                 Group {
                     let tier = columnTier
@@ -439,6 +453,19 @@ struct AppShell: View {
                     }
                 }
             }
+            .toolbar(removing: pane.fillsMacWindow ? .title : nil)
+            .toolbar {
+                if !pane.videoOnly && (pane.fillsMacWindow || (model.selectedTab == .twitch &&
+                    (pane.route.showsPlayback || pane.barItem?.isPlayback == true))) {
+                    ToolbarItem(placement: .navigation) { MacPlaybackPicker() }
+                        .duoVisibilityPriority(.high)
+                }
+            }
+        }
+        .toolbarVisibility(pane.videoOnly ? .hidden : .automatic, for: .windowToolbar)
+        .onChange(of: model.selectedTab) { old, tab in
+            // Keyboard navigation and paste routes can switch the tab while the sidebar is hidden.
+            if old == .twitch && tab != .twitch && pane.fillsMacWindow { pane.close() }
         }
         #endif
     }

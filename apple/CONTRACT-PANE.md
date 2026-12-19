@@ -1,5 +1,16 @@
 # CONTRACT-PANE: the screen pane, everywhere (2026-11-23)
 
+> **Mac playback, 2026-12-19.** The main window initially fills the usable desktop and respects restored window sizes.
+> Live streams and past broadcasts open in Watch (`span`) with the sidebar hidden. Browse puts the playing session in
+> the bottom bar and restores the sidebar. Dock (`screen`) keeps video beside the directory in a 400–540 pt column.
+> Switching channels retains an explicit Dock choice. Video only is temporary. Escape first returns to the previous
+> layout, then to Browse. Other pane items keep the placements below. The iOS pane policy is unchanged.
+>
+> Mac live PiP moves the existing player surfaces to a floating panel shared across Spaces. The Browse bar must
+> leave every stream visible in that panel decoding. Recordings keep their AVKit player layer across layout changes.
+> The multi-stream mixer is available from Watch, the floating player and the Mac bar, and beside the iOS chat
+> filters. Mixer state belongs to playback and survives all of these presentations.
+
 > **2026-11-25, compact width (apple 04-PHASE4).** The table below is the iPad's and the Mac's. On a compact width (the iPhone, a narrow iPad window) there is
 > no `span`: `pane.span` is not drawn, and the pane stays a `.large` system sheet; a `.fullScreenCover` is never stacked over a
 > sheet there. A post opened from the capture tab's recent saves or the library's grid is not opened in the pane at all: it is

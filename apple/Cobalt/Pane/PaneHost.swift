@@ -35,6 +35,9 @@ struct PaneHost<Content: View>: View {
     @Environment(\.lifecycle) private var lifecycle
     @Environment(\.horizontalSizeClass) private var sizeClass
     @SceneStorage("pane") private var saved: Data?
+    #if os(macOS)
+    @SceneStorage("pane.mac.hasWatchLayout") private var hasWatchLayout = false
+    #endif
     @State private var size: CGSize = .zero
     @State private var reservedRegions: DuoReservedRegions = .empty
     @State private var safeAreaInsets: EdgeInsets = EdgeInsets()
@@ -64,6 +67,7 @@ struct PaneHost<Content: View>: View {
         #if os(iOS)
         let allowsResolve = lifecycle.isActive || lifecycle.phase == .launching
         #else
+        if measured, pane.route.showsPlayback { return .macPlayback(in: size.width) }
         let allowsResolve = lifecycle.phase != .background
         #endif
         guard measured, allowsResolve else { return pane.placement }
@@ -104,7 +108,7 @@ struct PaneHost<Content: View>: View {
         let placement = self.placement
         let singleFocus = self.singleFocusOverlay
         let inline = self.inline
-        let spanned = pane.state == .span
+        let spanned = pane.state == .span || pane.videoOnly
         let fullCanvas = singleFocus || spanned
         // The tab stays in its own un-animated layout slot. On iOS single-focus mode, `hasPane` is false so the underlying
         // tab never squishes into 50/50 or reflows; on macOS, the leading column docks beside the detail tab cleanly.
@@ -112,6 +116,10 @@ struct PaneHost<Content: View>: View {
             PaneTabLayout(placement: placement, hasPane: inline && pane.sitsBesideTab) {
                 content
                     .accessibilityHidden(inline && fullCanvas)
+                    #if os(macOS)
+                    .allowsHitTesting(!pane.fillsMacWindow)
+                    .disabled(pane.fillsMacWindow)
+                    #endif
             }
             PaneOverlayLayout(placement: placement, spanned: fullCanvas) {
                 if inline, let item = pane.item {
@@ -174,6 +182,9 @@ struct PaneHost<Content: View>: View {
         .onChange(of: pane.machine.saved) { _, now in
             let encoded = now.encoded()
             saved = encoded
+            #if os(macOS)
+            hasWatchLayout = true
+            #endif
             #if os(iOS)
             if let id = resolvedSceneSessionID {
                 PaneSceneFallback.save(encoded, sessionID: id)
@@ -268,7 +279,11 @@ struct PaneHost<Content: View>: View {
         if let route = PaneRoute.decoded(dataToRestore), route.state != .hidden {
             Telemetry.markForegroundActive()
         }
+        #if os(macOS)
+        pane.restoreOnce(dataToRestore, legacyMacLayout: !hasWatchLayout)
+        #else
         pane.restoreOnce(dataToRestore)
+        #endif
     }
 
     // MARK: inline

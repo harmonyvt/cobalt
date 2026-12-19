@@ -39,6 +39,17 @@ struct TwitchScreen: View {
         return nil
     }
 
+    private var remoteButton: some View {
+        Button {
+            showingTVRemote = true
+        } label: {
+            Label("Apple TV Remote", systemImage: "appletv.fill")
+                .labelStyle(.iconOnly)
+        }
+        .accessibilityLabel("Apple TV Remote")
+        .help("Apple TV Remote")
+    }
+
     var body: some View {
         TwitchChannelList(
             model: model,
@@ -52,14 +63,10 @@ struct TwitchScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .automatic) {
-                    Button {
-                        showingTVRemote = true
-                    } label: {
-                        Label("Apple TV Remote", systemImage: "appletv.fill")
-                            .labelStyle(.iconOnly)
+                if !pane.fillsMacWindow {
+                    ToolbarItem(placement: .automatic) {
+                        remoteButton
                     }
-                    .accessibilityLabel("Apple TV Remote")
                 }
             }
             .sheet(isPresented: $showingTVRemote) {
@@ -108,6 +115,10 @@ private struct TwitchChannelList: View {
     @State private var query = ""
     @State private var pickingAlongsideFor: String?
     @State private var browsingVODsFor: String?
+    #if os(macOS)
+    @SceneStorage("twitch.mac.favourites") private var favouritesOnly = false
+    @FocusState private var searchFocused: Bool
+    #endif
 
     private var store: TwitchStore { model.twitch }
     private var vodStore: TwitchVODStore { model.twitchVOD }
@@ -134,8 +145,12 @@ private struct TwitchChannelList: View {
         let alongsideLabel = alongsideActionLabel
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                #if os(macOS)
+                macDirectory
+                #else
                 search
                 banner
+                #endif
                 if !vodStore.continueWatching.isEmpty {
                     continueWatchingSection
                 }
@@ -160,12 +175,14 @@ private struct TwitchChannelList: View {
                             }
                     }
                 }
+                #if os(iOS)
                 if !store.favorites.isEmpty {
                     favourites(watchedKeys: watchedKeys, alongsideLabel: alongsideLabel)
                 } else if store.offlineEmotes.globalEmoteCount > 0 || store.offlineEmotes.isSyncingGlobal {
                     globalEmotesStrip
                 }
                 live(watchedKeys: watchedKeys, favKeys: favKeys, alongsideLabel: alongsideLabel)
+                #endif
                 if !store.recents.isEmpty {
                     section(Copy.Twitch.recent) {
                         TwitchFlow(spacing: 8, lineSpacing: 8) {
@@ -192,11 +209,29 @@ private struct TwitchChannelList: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: 1100, alignment: .leading)
+            .padding(.horizontal, Platform.isMac ? 22 : 16)
+            .padding(.vertical, Platform.isMac ? 20 : 14)
+            .frame(maxWidth: Platform.isMac ? .infinity : 1100, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        #if os(macOS)
+        .toolbar {
+            if !pane.fillsMacWindow {
+                ToolbarItem(placement: .primaryAction) { macSearch }
+                    .duoVisibilityPriority(.high)
+                ToolbarItem(placement: .primaryAction) {
+                    Button(Copy.Twitch.refreshChannels, systemImage: Symbol.Twitch.retry) {
+                        Task { await store.load(force: true) }
+                    }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .help(Copy.Twitch.refreshChannels)
+                }
+            }
+        }
+        .onChange(of: pane.fillsMacWindow) { _, watching in
+            if watching { searchFocused = false }
+        }
+        #endif
         .refreshable { await store.load(force: true) }
         .sheet(item: Binding(
             get: { pickingAlongsideFor.map(AlongsidePickTarget.init(login:)) },
@@ -231,6 +266,118 @@ private struct TwitchChannelList: View {
             #endif
         }
     }
+
+    #if os(macOS)
+    private var macSearch: some View {
+        HStack(spacing: 6) {
+            Image(systemName: Symbol.Twitch.search)
+                .foregroundStyle(.secondary)
+            TextField(Copy.Mac.searchChannels, text: $query)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .onSubmit(openQuery)
+                .accessibilityIdentifier("twitch.search")
+            if !query.isEmpty {
+                Button(Copy.Mac.clearSearch, systemImage: "xmark.circle.fill") {
+                    query = ""
+                    searchFocused = true
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(minWidth: 180, idealWidth: 280, maxWidth: 330)
+        .background {
+            Button(Copy.Mac.searchChannels) { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder private var macDirectory: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let live = favouritesOnly ? store.favorites.compactMap { store.streamInfo(for: $0.channel) } : store.following
+        let filtered = live.filter { stream in
+            term.isEmpty || stream.login.localizedCaseInsensitiveContains(term)
+                || stream.displayName.localizedCaseInsensitiveContains(term)
+                || stream.game.localizedCaseInsensitiveContains(term)
+                || stream.title.localizedCaseInsensitiveContains(term)
+        }
+        HStack(spacing: 12) {
+            Text(Copy.Mac.liveNow)
+                .font(.title.bold())
+            if !filtered.isEmpty {
+                Text(filtered.count, format: .number)
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Picker(Copy.Mac.liveNow, selection: $favouritesOnly) {
+                Text(Copy.Mac.following).tag(false)
+                Text(Copy.Mac.favourites).tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .accessibilityIdentifier("twitch.mac.directory")
+        }
+        banner
+        if !term.isEmpty { macDirectOpen }
+        if !filtered.isEmpty {
+            liveGrid(filtered, watchedKeys: activeLogins, favKeys: favoriteKeys, alongsideLabel: alongsideActionLabel)
+        } else if store.session?.credentials != nil && !store.followingLoaded {
+            ProgressView(Copy.Twitch.loading)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+        } else if !term.isEmpty {
+            Text(Copy.Mac.noResults).foregroundStyle(.secondary)
+        } else if favouritesOnly && store.favorites.isEmpty {
+            Label(Copy.Mac.noFavourites, systemImage: Symbol.Twitch.favourite)
+                .foregroundStyle(.secondary)
+        } else if store.session?.credentials != nil {
+            Text(Copy.Twitch.noneLive).foregroundStyle(.secondary)
+        }
+        if favouritesOnly && term.isEmpty {
+            if !store.favorites.isEmpty {
+                favourites(watchedKeys: activeLogins, alongsideLabel: alongsideActionLabel)
+            } else if store.offlineEmotes.globalEmoteCount > 0 || store.offlineEmotes.isSyncingGlobal {
+                globalEmotesStrip
+            }
+        }
+    }
+
+    @ViewBuilder private var macDirectOpen: some View {
+        if TwitchVODAddress.parse(query) != nil {
+            Button(Copy.TwitchVOD.watchVOD, systemImage: Symbol.Twitch.vodPlay, action: openQuery)
+        } else if let parsed = StreamAddress.parse(query) {
+            HStack {
+                Text(parsed.identifier)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                StreamPlatformBadge(platform: parsed.platform)
+                Spacer(minLength: 8)
+                if currentStreamItem != nil && !activeLogins.contains(canonicalKey(for: query)) {
+                    Button(Copy.Mac.addStream, systemImage: Symbol.Twitch.watchAlongside) {
+                        watchAlongside(query)
+                        query = ""
+                    }
+                    .labelStyle(.iconOnly)
+                    .help(alongsideActionLabel)
+                }
+                Button(Copy.Twitch.chatOnly, systemImage: Symbol.Twitch.chatOnly, action: openQueryChatOnly)
+                    .help(Copy.Twitch.chatOnly)
+                Button(Copy.Twitch.watch, systemImage: Symbol.Twitch.watchVideo, action: openQuery)
+                    .buttonStyle(.borderedProminent)
+                    .tint(TwitchChatPalette.twitch)
+            }
+        }
+    }
+    #endif
 
     private var search: some View {
         let parsedVOD = TwitchVODAddress.parse(query)
@@ -536,35 +683,44 @@ private struct TwitchChannelList: View {
                 } else if store.following.isEmpty {
                     Text(Copy.Twitch.noneLive).foregroundStyle(CobaltColor.caption)
                 } else {
-                    let hasCurrentStream = currentStreamItem != nil
-                    DuoAdaptiveGrid(minItemWidth: 250, spacing: 14, rowSpacing: 18, alignment: .leading) {
-                        ForEach(store.following) { s in
-                            let key = canonicalKey(for: s.login)
-                            let watching = watchedKeys.contains(key)
-                            let fav = favKeys.contains(key)
-                            let canAddDual = hasCurrentStream && !watching
-                            TwitchStreamCard(
-                                stream: s,
-                                watching: watching,
-                                chatOnly: watching && store.isChatOnly,
-                                isFavorite: fav,
-                                onWatch: { watch(s.login) },
-                                onChatOnly: { openChatOnly(s.login) },
-                                onToggleFavorite: {
-                                    store.toggleFavorite(s.login, displayName: s.displayName, platformUserID: s.userID)
-                                },
-                                onAddDual: canAddDual ? { watchAlongside(s.login) } : nil
-                            )
-                            .contextMenu {
-                                alongsideMenuItems(
-                                    for: s.login,
-                                    isWatching: watching,
-                                    isFavorite: fav,
-                                    alongsideLabel: alongsideLabel
-                                )
-                            }
-                        }
-                    }
+                    liveGrid(store.following, watchedKeys: watchedKeys, favKeys: favKeys, alongsideLabel: alongsideLabel)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func liveGrid(
+        _ streams: [TwitchStreamInfo],
+        watchedKeys: Set<String>,
+        favKeys: Set<String>,
+        alongsideLabel: String
+    ) -> some View {
+        let hasCurrentStream = currentStreamItem != nil
+        DuoAdaptiveGrid(minItemWidth: Platform.isMac ? 246 : 250, spacing: 14, rowSpacing: 18, alignment: .leading) {
+            ForEach(streams) { s in
+                let key = canonicalKey(for: s.login)
+                let watching = watchedKeys.contains(key)
+                let fav = favKeys.contains(key)
+                let canAddDual = hasCurrentStream && !watching
+                TwitchStreamCard(
+                    stream: s,
+                    watching: watching,
+                    chatOnly: watching && store.isChatOnly,
+                    isFavorite: fav,
+                    onWatch: { watch(s.login) },
+                    onChatOnly: { openChatOnly(s.login) },
+                    onToggleFavorite: {
+                        store.toggleFavorite(s.login, displayName: s.displayName, platformUserID: s.userID)
+                    },
+                    onAddDual: canAddDual ? { watchAlongside(s.login) } : nil
+                )
+                .contextMenu {
+                    alongsideMenuItems(
+                        for: s.login,
+                        isWatching: watching,
+                        isFavorite: fav,
+                        alongsideLabel: alongsideLabel
+                    )
                 }
             }
         }
@@ -604,8 +760,8 @@ private struct TwitchChannelList: View {
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(Font.cobalt(12.5, .medium, relativeTo: .caption))
+            Text(Platform.isMac ? title.capitalized : title)
+                .font(Platform.isMac ? .headline : Font.cobalt(12.5, .medium, relativeTo: .caption))
                 .foregroundStyle(CobaltColor.caption)
             content()
         }
@@ -998,15 +1154,15 @@ private struct TwitchStreamCard: View {
             Button(action: onWatch) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(stream.displayName)
-                        .font(Font.cobalt(14.5, .semibold))
+                        .font(Platform.isMac ? .headline : Font.cobalt(14.5, .semibold))
                         .foregroundStyle(CobaltColor.text)
                     Text(stream.title)
-                        .font(Font.cobalt(13))
+                        .font(Platform.isMac ? .body : Font.cobalt(13))
                         .foregroundStyle(CobaltColor.caption)
                         .lineLimit(2)
                     if !stream.game.isEmpty {
                         Text(stream.game)
-                            .font(Font.cobalt(12, .medium))
+                            .font(Platform.isMac ? .callout : Font.cobalt(12, .medium))
                             .foregroundStyle(TwitchChatPalette.twitch)
                             .lineLimit(1)
                     }

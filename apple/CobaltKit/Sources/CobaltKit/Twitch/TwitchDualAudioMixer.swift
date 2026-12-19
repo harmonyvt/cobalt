@@ -327,6 +327,8 @@ public final class TwitchMultiAudioMixer {
     public private(set) var spotlightSlot: TwitchStreamSlot = .a
     public private(set) var mode: TwitchMultiAudioMode = .followSpotlight
     public private(set) var suspendedSlots: Set<TwitchStreamSlot> = []
+    @ObservationIgnored private var beforeMute: [TwitchStreamSlot: Float] = [:]
+    @ObservationIgnored private var beforeSolo: (mode: TwitchMultiAudioMode, muted: [TwitchStreamSlot: Float])?
 
     @ObservationIgnored public weak var target: (any TwitchMultiAudioTarget)?
 
@@ -435,7 +437,9 @@ public final class TwitchMultiAudioMixer {
     /// Configures active slot count (`1...4`) while preserving any still-valid pin/multi weights.
     public func configure(slotCount: Int, spotlight: TwitchStreamSlot? = nil, animated: Bool = false) {
         let nextSlots = TwitchStreamSlot.slots(forCount: max(1, min(slotCount, 4)))
+        if activeSlots != nextSlots { beforeSolo = nil }
         let nextSlotSet = Set(nextSlots)
+        beforeMute = beforeMute.filter { nextSlotSet.contains($0.key) }
         // Resume/clear suspension tracking for removed slots
         for removed in suspendedSlots where !nextSlotSet.contains(removed) {
             suspendedSlots.remove(removed)
@@ -455,8 +459,9 @@ public final class TwitchMultiAudioMixer {
                 mode = .followSpotlight
             }
         case .multi(var weights):
+            let wasSilent = weights.values.allSatisfy { $0 <= 0.001 }
             weights = weights.filter { nextSlotSet.contains($0.key) && $0.value > 0.001 }
-            if weights.isEmpty {
+            if weights.isEmpty && !wasSilent {
                 mode = .followSpotlight
             } else {
                 mode = .multi(weights: weights)
@@ -469,6 +474,8 @@ public final class TwitchMultiAudioMixer {
     /// Resets back to Follow-Spotlight mode.
     public func reset(slotCount: Int, spotlight: TwitchStreamSlot = .a, animated: Bool = false) {
         resumeAllSuspended()
+        beforeSolo = nil
+        beforeMute.removeAll()
         activeSlots = TwitchStreamSlot.slots(forCount: max(1, min(slotCount, 4)))
         spotlightSlot = activeSlots.contains(spotlight) ? spotlight : (activeSlots.first ?? .a)
         mode = .followSpotlight
@@ -495,14 +502,30 @@ public final class TwitchMultiAudioMixer {
     /// Pins exclusive audio to `slot` regardless of visual spotlight changes.
     public func pinAudio(to slot: TwitchStreamSlot, animated: Bool = true) {
         guard activeSlots.contains(slot) else { return }
+        if case .multi = mode { beforeSolo = (mode, beforeMute) }
+        beforeMute.removeAll()
         mode = .pinned(slot)
         resumeSlotIfSuspended(slot)
+        dispatchRamp(duration: animated ? Self.defaultRampDuration : 0)
+    }
+
+    /// Audition one or several channels in turn. Leaving Solo restores the original
+    /// mix, including quiet muted channels, or follows the current visual focus.
+    public func toggleSolo(_ slot: TwitchStreamSlot, animated: Bool = true) {
+        guard mode == .pinned(slot) else { return pinAudio(to: slot, animated: animated) }
+        guard let saved = beforeSolo else { return unpin(animated: animated) }
+        beforeSolo = nil
+        beforeMute = saved.muted
+        mode = saved.mode
+        for audible in audibleSlots { resumeSlotIfSuspended(audible) }
         dispatchRamp(duration: animated ? Self.defaultRampDuration : 0)
     }
 
     /// Unpins manual audio routing and smoothly returns to following the spotlight slot.
     public func unpin(animated: Bool = true) {
         guard isPinned else { return }
+        beforeSolo = nil
+        beforeMute.removeAll()
         mode = .followSpotlight
         resumeSlotIfSuspended(spotlightSlot)
         dispatchRamp(duration: animated ? Self.defaultRampDuration : 0)
@@ -511,7 +534,9 @@ public final class TwitchMultiAudioMixer {
     /// Adjusts an individual stream's mix weight in `0.0...1.0` (continuous multi-stream mixer).
     public func setMultiWeight(_ rawWeight: Float, for slot: TwitchStreamSlot, scrubbing: Bool = false) {
         guard activeSlots.contains(slot) else { return }
+        beforeSolo = nil
         let clamped = max(0, min(1, rawWeight))
+        if clamped >= 0.001 { beforeMute[slot] = nil }
         var weights: [TwitchStreamSlot: Float]
         switch mode {
         case .multi(let existing):
@@ -529,32 +554,48 @@ public final class TwitchMultiAudioMixer {
         dispatchRamp(duration: scrubbing ? Self.scrubRampDuration : Self.defaultRampDuration)
     }
 
-    /// Toggles `slot` in/out of the active multi-stream mix (keeping at least one slot audible when possible).
+    /// Mute is reversible. Bringing a quiet companion back must not jump to full weight.
     public func toggleInMix(_ slot: TwitchStreamSlot, animated: Bool = true) {
         guard activeSlots.contains(slot) else { return }
+        beforeSolo = nil
         let current = weight(for: slot)
-        if current > 0.001 {
-            // If this is the only audible slot, mute it cleanly to 0; otherwise drop it from the mix.
-            setMultiWeight(0, for: slot, scrubbing: false)
+        var weights = Dictionary(uniqueKeysWithValues: activeSlots.map { ($0, weight(for: $0)) })
+        if current >= 0.001 {
+            beforeMute[slot] = current
+            weights[slot] = 0
         } else {
-            setMultiWeight(1.0, for: slot, scrubbing: false)
+            weights[slot] = beforeMute.removeValue(forKey: slot) ?? 1
+            resumeSlotIfSuspended(slot)
         }
-        if !animated {
-            dispatchRamp(duration: 0)
-        }
+        mode = .multi(weights: weights)
+        dispatchRamp(duration: animated ? Self.defaultRampDuration : 0)
     }
 
-    /// Sets a balanced N-way equal-power mix across all active slots.
+    /// Bring in every stream at the same level.
     public func mixAllEqually(animated: Bool = true) {
-        var weights: [TwitchStreamSlot: Float] = [:]
-        for slot in activeSlots { weights[slot] = 1.0 }
-        mode = .multi(weights: weights)
+        mixAll(focus: 1, companion: 1, animated: animated)
+    }
+
+    /// Pin the current focus at three times the weight of each companion. A preset must
+    /// issue one coordinated ramp, even for four streams.
+    public func favorSpotlight(animated: Bool = true) {
+        mixAll(focus: 0.75, companion: 0.25, animated: animated)
+    }
+
+    private func mixAll(focus: Float, companion: Float, animated: Bool) {
+        beforeSolo = nil
+        beforeMute.removeAll()
+        mode = .multi(weights: Dictionary(uniqueKeysWithValues: activeSlots.map {
+            ($0, $0 == spotlightSlot ? focus : companion)
+        }))
         resumeAllSuspended()
         dispatchRamp(duration: animated ? Self.defaultRampDuration : 0)
     }
 
     /// Sets continuous 2-stream balance in `0.0...1.0` (matches `A · Mix · B` equal-power curve for N=2).
     public func setDualBalance(_ rawBalance: Double, scrubbing: Bool = false) {
+        beforeSolo = nil
+        beforeMute.removeAll()
         let g = TwitchDualAudioMixer.equalPowerGains(for: rawBalance)
         if g.secondaryMuted {
             mode = .pinned(.a)
@@ -571,6 +612,8 @@ public final class TwitchMultiAudioMixer {
     /// Cycles audio & spotlight focus across active slots for Lock Screen next/previous track commands.
     public func cycleAudioFocusForRemoteCommand(forward: Bool = true, animated: Bool = true) {
         guard activeSlots.count >= 2 else { return }
+        beforeSolo = nil
+        beforeMute.removeAll()
         let anchor = louderSlot ?? spotlightSlot
         let nextSlot = forward
             ? anchor.next(inCount: activeSlots.count)

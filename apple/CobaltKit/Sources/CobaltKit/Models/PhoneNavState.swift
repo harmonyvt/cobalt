@@ -213,6 +213,22 @@ public final class PhoneNavState {
 /// Pure tab-partitioning helpers shared across wide iPad (`.sidebarAdaptable`), iPhone Duo / narrow iPad (`RegularFiveTabs`),
 /// and the macOS sidebar. Kept in CobaltKit so tab order, de-duplication, and badge ownership are directly unit-testable.
 public enum ShellTabLayout {
+    /// Mac sidebar order is independent of the compact tab strip. The existing availability
+    /// and badge rules still apply to each row.
+    public enum MacSection: CaseIterable, Sendable {
+        case media, live, tools, activity
+
+        public func tabs(available: [AppTab]) -> [AppTab] {
+            let order: [AppTab] = switch self {
+            case .media: [.save, .library, .links]
+            case .live: [.twitch, .stage, .chat, .sevenTv]
+            case .tools: [.booru, .swarms, .names]
+            case .activity: [.queue, .terminal]
+            }
+            return order.filter(available.contains)
+        }
+    }
+
     /// Wide iPad primary top-level tabs shown directly in the floating tab bar (up to 4 + Tools = 5):
     /// Save, Library, Chat, Live (first available of Twitch / Stage / 7TV).
     public static func regularPrimaryTabs(visibleTabs: [AppTab]) -> [AppTab] {

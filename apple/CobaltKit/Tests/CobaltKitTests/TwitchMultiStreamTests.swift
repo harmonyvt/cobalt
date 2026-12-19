@@ -204,6 +204,90 @@ private final class SpyMultiAudioTarget: TwitchMultiAudioTarget {
 
     // MARK: - Equal-Power N-Slot Audio Mixer
 
+    @Test @MainActor func soloRestoresTheMixAfterChangingFocusAndAuditioningChannels() {
+        let mixer = TwitchMultiAudioMixer()
+        mixer.reset(slotCount: 4)
+        mixer.favorSpotlight()
+        mixer.toggleAudio(for: .c)
+        let original = mixer.mode
+        mixer.toggleSolo(.d)
+        #expect(mixer.audibleSlots == [.d])
+        mixer.setSpotlight(.b)
+        mixer.toggleSolo(.a)
+        #expect(mixer.audibleSlots == [.a])
+        mixer.toggleSolo(.a)
+        #expect(mixer.mode == original)
+        mixer.toggleAudio(for: .c)
+        #expect(mixer.weight(for: .c) == 0.25)
+        mixer.toggleSolo(.d)
+        mixer.followSpotlight()
+        mixer.toggleSolo(.a)
+        mixer.setSpotlight(.c)
+        mixer.toggleSolo(.a)
+        #expect(mixer.mode == .followSpotlight)
+        #expect(mixer.audibleSlots == [.c])
+    }
+
+    @Test @MainActor func aSilentMixStaysSilentAndFloatingVideoKeepsAllVisibleSlotsRunning() {
+        let mixer = TwitchMultiAudioMixer()
+        for count in 2...4 {
+            mixer.reset(slotCount: count)
+            mixer.toggleAudio(for: .a)
+            mixer.configure(slotCount: count)
+            #expect(mixer.audibleSlots.isEmpty)
+            mixer.handleBackgrounded(isPiPActive: false)
+            #expect(mixer.suspendedSlots == Set(mixer.activeSlots))
+            mixer.handleBackgrounded(isPiPActive: true, pipSlots: Set(mixer.activeSlots))
+            #expect(mixer.suspendedSlots.isEmpty)
+            #expect(mixer.audibleSlots.isEmpty)
+        }
+    }
+
+    @Test @MainActor func favorFocusRampsOnceAndPinsAStableRelativeMix() {
+        for count in 2...4 {
+            let mixer = TwitchMultiAudioMixer()
+            let spy = SpyMultiAudioTarget()
+            mixer.reset(slotCount: count, spotlight: .b)
+            mixer.target = spy
+            mixer.favorSpotlight()
+            #expect(spy.ramps.count == 1)
+            #expect(mixer.isPinned)
+            #expect(mixer.audibleSlots.count == count)
+            let gains = mixer.gains
+            for slot in mixer.activeSlots {
+                #expect(mixer.weight(for: slot) == (slot == .b ? 0.75 : 0.25))
+                if slot != .b {
+                    #expect(abs(gains.gain(for: .b) - 3 * gains.gain(for: slot)) < 0.001)
+                }
+            }
+            mixer.setSpotlight(.a)
+            #expect(mixer.gains == gains)
+            mixer.followSpotlight()
+            #expect(mixer.audibleSlots == [.a])
+        }
+    }
+
+    @Test @MainActor func channelMuteRestoresQuietLevelAndDoesNotLeakAcrossSessions() {
+        let mixer = TwitchMultiAudioMixer()
+        mixer.reset(slotCount: 4)
+        mixer.setVolume(for: .c, to: 0.22)
+        mixer.toggleAudio(for: .c)
+        #expect(mixer.weight(for: .c) == 0)
+        mixer.toggleAudio(for: .c)
+        #expect(mixer.weight(for: .c) == 0.22)
+        #expect(mixer.weight(for: .a) == 1)
+        mixer.toggleAudio(for: .c)
+        mixer.configure(slotCount: 2)
+        mixer.configure(slotCount: 4)
+        mixer.toggleAudio(for: .c)
+        #expect(mixer.weight(for: .c) == 1)
+        mixer.favorSpotlight()
+        mixer.toggleAudio(for: .b)
+        mixer.reset(slotCount: 2)
+        mixer.toggleAudio(for: .b)
+        #expect(mixer.weight(for: .b) == 1)
+    }
+
     @Test @MainActor func multiAudioMixerMaintainsConstantEqualPowerInvariant() {
         let spy = SpyMultiAudioTarget()
         let mixer = TwitchMultiAudioMixer()

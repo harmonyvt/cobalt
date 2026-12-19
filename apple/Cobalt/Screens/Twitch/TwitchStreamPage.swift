@@ -70,7 +70,16 @@ struct TwitchStreamPage: View {
     @State private var pendingComposerEmote: TwitchEmoteInsertToken?
     @State private var emotePickerOpen = false
     @State private var chatOnlyHeaderLastInteraction: ContinuousClock.Instant? = .now
+    #if os(macOS)
+    @SceneStorage("twitch.mac.hideChat") private var macChatHidden = false
+    private var hidesMacChat: Bool { macChatHidden && shape == .wide && !isChatOnly }
+    private var isFullscreen: Bool {
+        get { shape != .bar && pane.videoOnly && pane.item == paneItem }
+        nonmutating set { pane.setVideoOnly(newValue, for: paneItem) }
+    }
+    #else
     @State private var isFullscreen = false
+    #endif
     @State private var containerSize: CGSize = .zero
 
     private var store: TwitchStore { model.twitch }
@@ -80,6 +89,9 @@ struct TwitchStreamPage: View {
     private var login: String { channels.first ?? "" }
     private var secondaryLogin: String? { channels.count >= 2 ? channels[1] : nil }
     private var primaryDisplayName: String { store.displayName(for: login) }
+    private var streamDisplayNames: [String: String] {
+        Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
+    }
     private var secondaryDisplayName: String { secondaryLogin.map { store.displayName(for: $0) } ?? "" }
     private var isDualStream: Bool { channels.count >= 2 }
     private var isMultiStream: Bool { channels.count >= 3 }
@@ -103,8 +115,8 @@ struct TwitchStreamPage: View {
         return holdsChannel && store.stream != nil
     }
 
-    /// True in single-focus iOS/Duo mode when this page owns its full-bleed Clear Liquid Glass watch stage + system toolbar.
-    private var ownsGlassHUD: Bool { !pane.sitsBesideTab && shape != .bar }
+    /// A docked Mac player has an inline header. Full-window playback owns the native toolbar.
+    private var ownsGlassHUD: Bool { shape != .bar && (!Platform.isMac || pane.fillsMacWindow) }
 
     /// True on iOS when the native `UINavigationBar` runs horizontally across the top with enough width for
     /// inline dual-stream focus chips (iPhone Duo inner portrait `669 pt`, iPad) rather than on the trailing
@@ -164,17 +176,6 @@ struct TwitchStreamPage: View {
         )
     }
 
-    /// True on iOS when the system toolbar (horizontal `UINavigationBar` in portrait, iPhone Duo's trailing
-    /// Vertical Controls rail in landscape, or the tabletop bottom Liquid Glass deck) already presents
-    /// Play/Pause, Clip, Record, PiP, Add Stream, Drafts, and More, so we avoid rendering duplicate video overlays.
-    private var toolbarOwnsWatchControls: Bool {
-        #if os(iOS)
-        return ownsGlassHUD
-        #else
-        return false
-        #endif
-    }
-
     /// Pure-SwiftUI keyboard detection comparing keyboard-ignored `paneHostSize` against the live container height.
     private var keyboardOpen: Bool {
         #if os(iOS)
@@ -186,7 +187,7 @@ struct TwitchStreamPage: View {
 
     /// True whenever the software keyboard or inline emote picker is open, reducing vertical room for chat.
     private var typingTrayOpen: Bool {
-        keyboardOpen || emotePickerOpen
+        keyboardOpen || (!Platform.isMac && emotePickerOpen)
     }
 
     private var activeFoldAxis: Axis? {
@@ -264,6 +265,11 @@ struct TwitchStreamPage: View {
             }
             syncVisibilityAndBarMode()
         }
+        #if os(macOS)
+        .onChange(of: hidesMacChat) { _, _ in
+            syncVisibilityAndBarMode()
+        }
+        #endif
         .onChange(of: isFullscreen) { _, _ in
             syncVisibilityAndBarMode()
         }
@@ -404,7 +410,10 @@ struct TwitchStreamPage: View {
     }
 
     private var isChatVisible: Bool {
-        TwitchWatchLayout.shouldShowChat(
+        #if os(macOS)
+        if hidesMacChat { return false }
+        #endif
+        return TwitchWatchLayout.shouldShowChat(
             isBar: shape == .bar,
             isPaneHidden: pane.state == .hidden,
             isFullscreen: isFullscreen,
@@ -533,6 +542,9 @@ struct TwitchStreamPage: View {
 
     /// Synchronizes `TwitchStore` and `PaneKeepAlive` for 1...4 streams without dropping surviving live channels.
     private func syncWatchSession() {
+        #if os(macOS)
+        host.playbackPane = pane
+        #endif
         if isChatOnly {
             host.stop()
         }
@@ -552,6 +564,143 @@ struct TwitchStreamPage: View {
         }
     }
 
+    #if os(macOS)
+    // MARK: Mac Watch
+
+    @ToolbarContentBuilder
+    private var watchToolbar: some ToolbarContent {
+        if isChatOnly {
+            ToolbarItem(placement: .primaryAction) {
+                Button(Copy.Twitch.watchVideo, systemImage: Symbol.Twitch.watchVideo, action: exitChatOnly)
+                    .labelStyle(.titleAndIcon)
+                    .accessibilityIdentifier("twitch.toolbar.watchVideo")
+            }
+            .duoVisibilityPriority(.high)
+        }
+        if canAddMoreStreams {
+            ToolbarItem(placement: .primaryAction) {
+                Button(Copy.Mac.addStream, systemImage: "plus") { streamPickerMode = .add }
+                    .labelStyle(.titleAndIcon)
+                    .help(Copy.Mac.addStream)
+                    .accessibilityIdentifier("twitch.toolbar.addSecondStream")
+            }
+            .duoVisibilityPriority(.high)
+        }
+        if isDualStream && !isChatOnly {
+            ToolbarItem(placement: .primaryAction) {
+                MacTwitchLayoutMenu(count: channels.count)
+            }
+        }
+        if !isChatOnly {
+            ToolbarItem(placement: .primaryAction) {
+                MacTwitchChatToggle(hidden: $macChatHidden)
+            }
+            .duoVisibilityPriority(.high)
+            ToolbarItem(placement: .primaryAction) {
+                DuoToolbarButton(title: Copy.Twitch.videoOnly, systemImage: Symbol.Twitch.fullscreenEnter) {
+                    enterFullscreen()
+                }
+                .accessibilityIdentifier("twitch.toolbar.fullscreen")
+            }
+            .duoVisibilityPriority(.high)
+        }
+        DuoOverflowToolbarMenu(Copy.Media.more) {
+            if isChatOnly {
+                chatOnlyOverflowMenuContent
+            } else {
+                watchOverflowMenuContent(includeDrafts: true)
+            }
+        }
+    }
+
+    private var macPiPButton: some View {
+        MacTwitchPiPButton(active: host.isPiPActive, available: host.canTogglePiP) { host.togglePiP() }
+    }
+
+    private var macTransport: some View {
+        HStack(spacing: 12) {
+            Button(showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play,
+                   systemImage: showsPauseGlyph ? "pause.fill" : "play.fill") {
+                host.setPaused(showsPauseGlyph)
+            }
+            .help(showsPauseGlyph ? Copy.Twitch.pause : Copy.Twitch.play)
+            .accessibilityIdentifier("twitch.toolbar.playpause")
+            Button(host.isMuted ? Copy.Twitch.unmute : Copy.Twitch.mute,
+                   systemImage: host.isMuted ? Symbol.Twitch.muted : Symbol.Twitch.unmuted) {
+                host.toggleMute()
+            }
+            .help(host.isMuted ? Copy.Twitch.unmute : Copy.Twitch.mute)
+            .accessibilityIdentifier("twitch.mac.mute")
+            if isDualStream {
+                TwitchAudioMixerButton(displayNames: streamDisplayNames, compact: !ownsGlassHUD)
+                    .fixedSize()
+            } else {
+                TwitchModeMenu(host: host)
+                if ownsGlassHUD {
+                    ViewThatFits(in: .horizontal) {
+                        TwitchDelayBadge(host: host)
+                            .fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                }
+            }
+            Spacer(minLength: 2)
+            if !isDualStream && host.canCaptureLocally && ownsGlassHUD {
+                Button(Copy.Twitch.clipLast(clipStore.selectedClipDuration), systemImage: Symbol.Twitch.clip,
+                       action: saveLocalClip)
+                    .disabled(host.clipCapture.bufferedSeconds < 1 || host.clipCapture.isSaving)
+                    .help(Copy.Twitch.clipLast(clipStore.selectedClipDuration))
+                    .accessibilityIdentifier("twitch.toolbar.localClip")
+                Button(host.clipCapture.isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat,
+                       systemImage: host.clipCapture.isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record,
+                       action: toggleLocalRecording)
+                    .foregroundStyle(host.clipCapture.isRecording ? Color.red : Color.primary)
+                    .disabled(host.clipCapture.isSaving)
+                    .help(host.clipCapture.isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat)
+                    .accessibilityIdentifier("twitch.toolbar.record")
+            }
+            macPiPButton
+            if ownsGlassHUD {
+                Button(Copy.Twitch.dock, systemImage: Symbol.Twitch.dockPlayer) {
+                    pane.showPlayback(docked: true)
+                }
+                .labelStyle(.titleAndIcon)
+                .help(Copy.Twitch.dockPlayer + " (⇧⌘F)")
+                .accessibilityIdentifier("pane.span")
+            } else {
+                if canAddMoreStreams {
+                    Button(Copy.Mac.addStream, systemImage: "plus") { streamPickerMode = .add }
+                        .help(Copy.Mac.addStream)
+                }
+                if isDualStream { MacTwitchLayoutMenu(count: channels.count) }
+                Button(Copy.Twitch.videoOnly, systemImage: Symbol.Twitch.fullscreenEnter, action: enterFullscreen)
+                    .help(Copy.Twitch.videoOnly)
+                Menu(Copy.Media.more, systemImage: "ellipsis.circle") {
+                    if !isDualStream && host.canCaptureLocally {
+                        Button(Copy.Twitch.clipLast(clipStore.selectedClipDuration), systemImage: Symbol.Twitch.clip,
+                               action: saveLocalClip)
+                        Button(host.clipCapture.isRecording ? Copy.Twitch.stopRecording : Copy.Twitch.recordPlusChat,
+                               systemImage: host.clipCapture.isRecording ? Symbol.Twitch.recordStop : Symbol.Twitch.record,
+                               action: toggleLocalRecording)
+                    }
+                    watchOverflowMenuContent(includeDrafts: true)
+                }
+                .help(Copy.Media.more)
+            }
+        }
+        .buttonStyle(.borderless)
+        .labelStyle(.iconOnly)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .font(.body.weight(.medium))
+        .padding(.horizontal, 16)
+        .frame(height: ownsGlassHUD ? 48 : 40)
+        .background(.bar)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("twitch.mac.transport")
+    }
+
+    #else
     // MARK: - Rule 15 System Toolbar (iPhone Duo Vertical Rail + Tabletop Top Bar)
 
     @ToolbarContentBuilder
@@ -828,6 +977,8 @@ struct TwitchStreamPage: View {
             watchOverflowMenuContent(includeDrafts: false)
         }
     }
+
+    #endif
 
     @ViewBuilder
     private var chatOnlyOverflowMenuContent: some View {
@@ -1476,10 +1627,14 @@ struct TwitchStreamPage: View {
                     fullWidthComposerDock
                 }
             } else {
+                #if os(macOS)
+                flatWatchLayout
+                #else
                 VStack(spacing: 0) {
                     flatWatchLayout
                     fullWidthComposerDock
                 }
+                #endif
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1739,6 +1894,7 @@ struct TwitchStreamPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
         .background {
             Button("") { exitFullscreen() }
                 .keyboardShortcut(.escape, modifiers: [])
@@ -1746,6 +1902,7 @@ struct TwitchStreamPage: View {
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
         }
+        #endif
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: showsFullscreenButtons)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("twitch.fullscreen.stage")
@@ -1769,7 +1926,21 @@ struct TwitchStreamPage: View {
                 .accessibilityIdentifier("twitch.fullscreen.exit")
 
                 if isDualStream, secondaryLogin != nil {
-                    fullscreenDualFocusCapsule
+                    ViewThatFits(in: .horizontal) {
+                        if !isMultiStream { fullscreenDualFocusCapsule }
+                        // Keep a focus action available beside Mixer even on the narrow front display.
+                        Button(Copy.Twitch.swapFocus, systemImage: isMultiStream ? Symbol.Twitch.cycleFocus : Symbol.Twitch.swapFocus) {
+                            host.cycleSpotlight(forward: true)
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .frame(minWidth: Metrics.hit, minHeight: Metrics.hit)
+                        .accessibilityIdentifier("twitch.fullscreen.cycle")
+                    }
+                    TwitchAudioMixerButton(displayNames: streamDisplayNames)
+                        .fixedSize()
+                        .background(.thinMaterial, in: Capsule())
                 } else {
                     HStack(spacing: 6) {
                         if isLive {
@@ -2100,12 +2271,14 @@ struct TwitchStreamPage: View {
             if case .sideBySide = baseLayout { return true }
             return false
         }()
+        #if os(iOS)
         let chatWidth = !pane.sitsBesideTab
             ? TwitchWatchLayout.singleFocusChatWidth(for: containerSize.width)
             : TwitchWatchLayout.chatWidth(for: containerSize.width)
+        #endif
         let condensed = isSideBySide
-            ? (isDualStream || toolbarOwnsWatchControls || (typingTrayOpen && containerSize.height < 360))
-            : (isDualStream || toolbarOwnsWatchControls || TwitchWatchLayout.compactOverlayStreamBar(
+            ? (isDualStream || ownsGlassHUD || (typingTrayOpen && containerSize.height < 360))
+            : (isDualStream || ownsGlassHUD || TwitchWatchLayout.compactOverlayStreamBar(
                 isStacked: true,
                 isTabletop: false,
                 keyboardOpen: typingTrayOpen
@@ -2121,22 +2294,49 @@ struct TwitchStreamPage: View {
         layout {
             VStack(spacing: 0) {
                 videoStage(compactControls: condensed, maxHeight: maxH)
+                #if os(macOS)
+                macTransport
+                if isSideBySide {
+                    MacTwitchStreamStrip(channels: channels, store: store) { streamPickerMode = .add }
+                }
+                #else
                 if !condensed {
                     if isSideBySide {
                         hairline(horizontal: true)
                     }
                     streamBar
                 }
+                #endif
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: isSideBySide ? .infinity : nil)
             .clipped()
 
+            #if os(macOS)
+            MacTwitchChatColumn(sideBySide: isSideBySide, availableWidth: containerSize.width, hidden: hidesMacChat) {
+                if isSideBySide {
+                    HStack {
+                        Text(Copy.Twitch.liveChat).font(.headline)
+                        Spacer()
+                        Button(Copy.Twitch.hideChat, systemImage: "sidebar.right") { macChatHidden = true }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help(Copy.Twitch.hideChat)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    Divider()
+                }
+                chatPanel
+                fullWidthComposerDock
+            }
+            #else
             hairline(horizontal: !isSideBySide)
 
             chatPanel
                 .frame(width: isSideBySide ? chatWidth : nil)
                 .frame(minWidth: 0, maxWidth: isSideBySide ? chatWidth : .infinity, maxHeight: .infinity)
                 .clipped()
+            #endif
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -2157,7 +2357,7 @@ struct TwitchStreamPage: View {
 
     /// Media half for wide side-by-side and book-crease layouts: full-area video stage with optional docked stream bar.
     private func mediaPanel(condensed: Bool) -> some View {
-        let hideBar = condensed || toolbarOwnsWatchControls
+        let hideBar = condensed || ownsGlassHUD
         return VStack(spacing: 0) {
             videoStage(compactControls: hideBar, maxHeight: nil)
             if !hideBar {
@@ -2217,12 +2417,11 @@ struct TwitchStreamPage: View {
     @ViewBuilder
     private func videoStage(compactControls: Bool, maxHeight: CGFloat?, inFullscreen: Bool = false) -> some View {
         if isDualStream {
-            let namesMap = Dictionary(uniqueKeysWithValues: channels.map { ($0, store.displayName(for: $0)) })
             let stageHasVerticalCrease = activeFoldAxis == nil
                 && (reservedRegions.activeDivision.map { $0.height > $0.width } ?? false)
             TwitchDualStage(
                 channels: channels,
-                displayNames: namesMap,
+                displayNames: streamDisplayNames,
                 showsTopChrome: false,
                 compactChrome: compactControls,
                 hasVerticalCrease: stageHasVerticalCrease,
@@ -2240,7 +2439,7 @@ struct TwitchStreamPage: View {
             .frame(maxWidth: .infinity)
             .frame(maxHeight: maxHeight ?? .infinity)
         } else {
-            let showFloatingButtons = !inFullscreen && compactControls && !toolbarOwnsWatchControls
+            let showFloatingButtons = !Platform.isMac && !inFullscreen && compactControls && !ownsGlassHUD
             ZStack {
                 if onTV {
                     CobaltColor.bg
@@ -2251,7 +2450,7 @@ struct TwitchStreamPage: View {
                 }
 
                 if !inFullscreen {
-                    if ownsGlassHUD {
+                    if ownsGlassHUD && !Platform.isMac {
                         VStack(spacing: 0) {
                             MediaEdgeVignette(edge: .top, height: compactControls ? 54 : 70, intensity: 0.36)
                             Spacer(minLength: 0)
@@ -2633,7 +2832,7 @@ struct TwitchStreamPage: View {
     private var bar: some View {
         HStack(spacing: 10) {
             ZStack { barThumb }
-                .frame(width: 40, height: 40)
+                .frame(width: Platform.isMac && !isChatOnly ? 72 : 40, height: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2686,6 +2885,12 @@ struct TwitchStreamPage: View {
                     .accessibilityLabel(Copy.Twitch.watchVideo)
                     .accessibilityIdentifier("twitch.bar.watchVideo")
                 } else {
+                    #if os(macOS)
+                    if isDualStream {
+                        TwitchAudioMixerButton(displayNames: streamDisplayNames, compact: true)
+                    }
+                    macPiPButton
+                    #endif
                     if isDualStream {
                         Button {
                             if isMultiStream {
@@ -3001,7 +3206,7 @@ struct TwitchStreamPage: View {
     private func player(inFullscreen: Bool = false) -> some View {
         TwitchPlayer(
             channel: login,
-            showsDelay: !inFullscreen,
+            showsDelay: !inFullscreen && !Platform.isMac,
             onSurfaceTap: inFullscreen ? { toggleFullscreenButtons() } : nil,
             onFullscreen: inFullscreen ? nil : { enterFullscreen() }
         )

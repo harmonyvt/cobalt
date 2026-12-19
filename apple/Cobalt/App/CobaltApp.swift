@@ -216,7 +216,11 @@ struct CobaltApp: App {
         // wallpaper and the capabilities in its own body, which is an ordinary view graph.
         let model = model
         return Window("capystore", id: "main") { CobaltWindowRoot(model: model) }
-            .defaultSize(width: 1280, height: 780)
+            // Fill the usable desktop on first open. SwiftUI still restores a user-resized window.
+            .defaultWindowPlacement { _, context in
+                let desktop = context.defaultDisplay.visibleRect
+                return WindowPlacement(desktop.origin, size: desktop.size)
+            }
             .defaultLaunchBehavior(.presented)
             // ⌘V is not a menu command here: the system's Paste reaches the window's paste destination, and a text field
             // that has the focus (the `name it` sheet's) takes it first (`AppShell.PasteAnywhere`, CONTRACT-PARALLEL 4.1)

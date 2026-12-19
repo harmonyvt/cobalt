@@ -7,6 +7,8 @@ extension Copy {
         static let filterAll = "all"
         static func channelHandle(_ name: String) -> String { "@\(name)" }
         static let sendTargetMenu = "choose chat channel"
+        static let sendTo = "send to"
+        static let message = "message"
         static func sendingTo(_ name: String) -> String { "send to @\(name)" }
         static let bothChannels = "both chats"
         static let bothShort = "both"

@@ -4,14 +4,15 @@ import Foundation
 /// the bar do lives here, never in views:
 ///
 /// - Opening an item replaces the current one and keeps `screen` or `span`; from `hidden` or `bar` it opens at `screen`.
+///   A Mac watch session starts at `span` and keeps an explicit dock choice when switching channels.
 ///   Opening the item already shown keeps its shelf card; any other item starts at the first card.
 /// - Closing never stops anything: a running item goes to `bar`, anything else to `hidden`. The item is kept while
 ///   hidden, so a drag held on the leading edge can bring it back (`reveal`).
-/// - `span` only from `screen`, `unspan` only from `span`. Tapping the bar opens it at `screen`.
+/// - `span` only from `screen`, `unspan` only from `span`. The bar reopens in the item's initial layout.
 /// - A bar whose item stops running goes away (`setRunning(false, for:)`); an item a page reports gone is never running
 ///   and leaves the pane altogether (`itemGone`).
 /// - A running item is never lost to `open`: it moves to the `background` slot, which is drawn as the bar, and its page
-///   stays mounted there (a stream keeps playing). Tapping the bar brings it back at `screen`; what was showing is
+///   stays mounted there (a stream keeps playing). Tapping the bar brings it back; what was showing is
 ///   replaced (or, if it is running too, takes the background slot). One bar per window: when two running items want
 ///   it, a stream outranks the rest (only a stream stops without its page), otherwise the newer one has it; the other
 ///   is let go of (its bar only: a job, a save or a swarm keeps running where it runs).
@@ -23,7 +24,22 @@ import Foundation
 /// - A bar restored at launch counts as running until its page says otherwise, but only for a while: a page that has
 ///   not confirmed it by then (`expireUnconfirmed`) loses the bar.
 public struct PaneMachine: Equatable, Sendable {
-    public private(set) var route: PaneRoute
+    private let prefersFullWindowPlayback: Bool
+    public private(set) var route: PaneRoute {
+        didSet {
+            if route.item != oldValue.item || !route.showsPlayback { videoOnly = false }
+        }
+    }
+    /// Transient Mac video presentation. Keep the route (including a dock choice) intact for Escape.
+    public private(set) var videoOnly = false
+    public var fillsWindowForPlayback: Bool {
+        prefersFullWindowPlayback && route.showsPlayback && (route.state == .span || videoOnly)
+    }
+
+    public mutating func setVideoOnly(_ enabled: Bool, for item: PaneItem?) {
+        guard prefersFullWindowPlayback, route.showsPlayback, route.item == item else { return }
+        videoOnly = enabled
+    }
     /// What the pane was before a peek opened over it.
     public private(set) var beforePeek: PaneRoute?
     /// The current item is still at work (its page said so, `setRunning`).
@@ -37,7 +53,8 @@ public struct PaneMachine: Equatable, Sendable {
     /// A bar restored at launch whose page has not yet said it is running.
     public private(set) var unconfirmed: PaneItem?
 
-    public init(route: PaneRoute = .hidden) {
+    public init(route: PaneRoute = .hidden, prefersFullWindowPlayback: Bool = false) {
+        self.prefersFullWindowPlayback = prefersFullWindowPlayback
         self.route = route.restorable
         self.beforePeek = nil
         self.isRunning = false
@@ -88,8 +105,11 @@ public struct PaneMachine: Equatable, Sendable {
         return true
     }
 
-    /// The owner opened `item`: replaces the current item, keeps `screen` / `span`, opens at `screen` from `hidden` or
-    /// `bar`. A running current item moves to the background slot.
+    private func initialState(for item: PaneItem) -> PaneState {
+        prefersFullWindowPlayback && item.isPlayback ? .span : .screen
+    }
+
+    /// A running current item moves to the background slot.
     public mutating func open(_ item: PaneItem) {
         open(item, userInitiated: true)
     }
@@ -117,7 +137,8 @@ public struct PaneMachine: Equatable, Sendable {
             beforePeek = nil
             beforePeekRunning = false
         }
-        let state: PaneState = route.isVisible ? route.state : .screen
+        let switchingWorkspaces = prefersFullWindowPlayback && route.showsPlayback != item.isPlayback
+        let state = route.isVisible && !switchingWorkspaces ? route.state : initialState(for: item)
         if item == route.item {
             route.state = state
             userOpened = userOpened || userInitiated
@@ -125,8 +146,10 @@ public struct PaneMachine: Equatable, Sendable {
         }
         let wasBackground = item == background
         if wasBackground { background = nil }
-        let replacingStream = item.isStream && route.item?.isStream == true
-        if item.isStream, background?.isStream == true {
+        // Mac live and VOD use mutually exclusive player hosts. Mounting the old one in
+        // the now-playing bar would make it reclaim playback from the one just opened.
+        let replacingStream = replacesPlayback(item, previous: route.item)
+        if replacesPlayback(item, previous: background) {
             background = nil
         }
         if !replacingStream {
@@ -136,6 +159,11 @@ public struct PaneMachine: Equatable, Sendable {
         isRunning = wasBackground || (replacingStream && isRunning)
         userOpened = userInitiated
         return true
+    }
+
+    private func replacesPlayback(_ item: PaneItem, previous: PaneItem?) -> Bool {
+        if prefersFullWindowPlayback { return item.isPlayback && previous?.isPlayback == true }
+        return item.isStream && previous?.isStream == true
     }
 
     /// Hides the pane: a running item goes to the bar, anything else to hidden. A peek closes back to what it opened
@@ -176,29 +204,46 @@ public struct PaneMachine: Equatable, Sendable {
 
     /// ⌘⇧F: span from `screen`, unspan from `span`.
     public mutating func toggleSpan() {
+        if videoOnly {
+            videoOnly = false
+            return
+        }
         if route.state == .span { unspan() } else { span() }
     }
 
-    /// The bar was tapped: its item opens at `screen`. The background item swaps in: what was showing is replaced, or,
+    /// The Mac Watch picker and the player's Dock button target the same session, whether
+    /// open or playing in the bar. Do the swap and the layout change in one transition.
+    public mutating func showPlayback(docked: Bool) {
+        guard prefersFullWindowPlayback else { return }
+        if !route.showsPlayback {
+            guard barItem?.isPlayback == true else { return }
+            tapBar()
+        }
+        guard route.showsPlayback else { return }
+        videoOnly = false
+        route.state = docked ? .screen : .span
+    }
+
+    /// The bar was tapped: its item opens in its initial layout. The background item swaps in: what was showing is replaced, or,
     /// running, takes the background slot.
     public mutating func tapBar() {
         if isPeeking { endPeek() }
-        if route.state == .bar, route.item != nil {
-            route.state = .screen
+        if route.state == .bar, let item = route.item {
+            route.state = initialState(for: item)
             return
         }
         guard let item = background else { return }
         background = nil
         moveAside()
-        route = PaneRoute(item: item, state: .screen, shelf: 0)
+        route = PaneRoute(item: item, state: initialState(for: item), shelf: 0)
         isRunning = true
         userOpened = true
     }
 
-    /// Brings a hidden pane's last item (or the bar's) back at `screen`: a drag held on the leading edge.
+    /// Brings a hidden pane's last item (or the bar's) back: a drag held on the leading edge.
     public mutating func reveal() {
-        guard route.item != nil, route.state == .hidden || route.state == .bar else { return }
-        route.state = .screen
+        guard let item = route.item, route.state == .hidden || route.state == .bar else { return }
+        route.state = initialState(for: item)
     }
 
     /// A page reports whether `item` is still at work. It counts wherever the pane holds the item (current, under a
@@ -261,11 +306,17 @@ public struct PaneMachine: Equatable, Sendable {
 
     /// Restores a saved route (relaunch): the peek and an empty item never come back. A bar counts as running until its
     /// page says otherwise, or until `expireUnconfirmed` (the pane calls it a few seconds after restoring).
-    public mutating func restore(_ saved: PaneRoute) {
+    public mutating func restore(_ saved: PaneRoute, legacyMacLayout: Bool = false) {
+        videoOnly = false
         beforePeek = nil
         beforePeekRunning = false
         background = nil
         route = saved.restorable
+        // A previous app version always used the narrow column. Only newer sessions
+        // can have an intentional Dock choice. Leave minimized and unrelated items alone.
+        if legacyMacLayout && prefersFullWindowPlayback && route.showsPlayback {
+            route.state = .span
+        }
         isRunning = route.state == .bar
         unconfirmed = isRunning ? route.item : nil
         userOpened = route.item != nil

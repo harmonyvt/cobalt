@@ -45,6 +45,30 @@ extension Copy {
         // MARK: watching
 
         static let back = "channels"
+        static let dockPlayer = "Watch while browsing"
+        static let videoOnly = "Video only"
+        static let mixer = "Mixer"
+        static let mixerTitle = "Audio mixer"
+        static let mixerFollow = "Follow focus"
+        static let mixerFavor = "Favor focus"
+        static let mixerEqual = "Mix all"
+        static let mixerMute = "Mute all"
+        static let mixerUnmute = "Unmute all"
+        static let mixerSilent = "All channels muted"
+        static let mixerManual = "Manual balance"
+        static let mixerFollowing = "Audio follows focus"
+        static func mixerSolo(_ name: String) -> String { "Solo \(name)" }
+        static func mixerEndSolo(_ name: String) -> String { "End solo for \(name)" }
+        static func mixerLevel(_ name: String) -> String { "\(name) mix level" }
+        static let showChat = "Show chat"
+        static let hideChat = "Hide chat"
+        static let liveChat = "Live chat"
+        static let browse = "Browse"
+        static let watch = "Watch"
+        static let dock = "Dock"
+        static let refreshChannels = "Refresh channels"
+        static let chatWidth = "chat width"
+        static let resizeChat = "drag to resize chat or double-click to reset"
         static let clip = "clip last 30 s"
         static let clipping = "making the clip…"
         static let clipSaved = "clip saving to your library"

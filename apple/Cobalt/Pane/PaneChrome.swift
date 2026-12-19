@@ -50,7 +50,7 @@ struct PaneChrome: View {
 
     /// On iOS, standard pane pages use the native `NavigationStack` toolbar with `CobaltBackToolbarItem`
     /// so the Spotify-style circular Liquid Glass `<` back button lands directly below the Duo status circle
-    /// (and top-leading on compact iPhone). macOS keeps its inline column header with span + close.
+    /// (and top-leading on compact iPhone). Mac playback uses the window toolbar when expanded.
     private var usesNativeToolbarHeader: Bool {
         #if os(iOS)
         return !hidesChromeHeader
@@ -167,7 +167,7 @@ struct PaneChrome: View {
                 .mediaGlassCapsule(interactive: false)
                 .accessibilityHidden(true)                      // the container's label already says where this is
         } else {
-            Text(Copy.Pane.context(item))
+            Text(Platform.isMac && item.isPlayback ? pane.title ?? Copy.Pane.context(item) : Copy.Pane.context(item))
                 .font(Font.cobalt(13, .semibold, relativeTo: .subheadline))
                 .foregroundStyle(CobaltColor.caption)
                 .lineLimit(1)
@@ -260,7 +260,7 @@ struct PaneChrome: View {
 
 /// The running item as a bar over the tab (above the tab bar; the bottom of the detail area on the Mac): the current item
 /// closed while running, a running item another open moved aside, or one under a peek (`Pane.barItem`). Its page stays
-/// mounted here, so a stream keeps playing. Tapping it opens the item at `screen`.
+/// mounted here, so a stream keeps playing. Tapping it reopens the item in its initial layout.
 struct PaneBar: View {
     let model: AppModel
     @Environment(Pane.self) private var pane
@@ -299,7 +299,32 @@ struct PaneBarAccessory: ViewModifier {
             content.safeAreaInset(edge: .bottom) { capsule }
         }
         #else
-        content.safeAreaInset(edge: .bottom) { capsule }
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if pane.barItem?.isPlayback == true {
+                HStack(spacing: 10) {
+                    PaneBar(model: model)
+                    Button(Copy.Twitch.dock, systemImage: Symbol.Twitch.dockPlayer) {
+                        pane.showPlayback(docked: true)
+                    }
+                    .help(Copy.Twitch.dockPlayer)
+                    .accessibilityIdentifier("twitch.bar.dock")
+                    Button(Copy.Twitch.watch, systemImage: Symbol.Twitch.watchVideo) {
+                        pane.showPlayback(docked: false)
+                    }
+                    .accessibilityIdentifier("twitch.bar.watch")
+                }
+                .padding(.trailing, 14)
+                .padding(.vertical, 4)
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+            } else {
+                capsule
+                    .frame(height: pane.fillsMacWindow ? 0 : nil)
+                    .clipped()
+                    .accessibilityHidden(pane.fillsMacWindow)
+                    .allowsHitTesting(!pane.fillsMacWindow)
+            }
+        }
         #endif
     }
 
@@ -315,6 +340,31 @@ struct PaneBarAccessory: ViewModifier {
         }
     }
 }
+
+#if os(macOS)
+/// Switching to Browse does the same thing as Escape. Playback continues in the bottom bar.
+struct MacPlaybackPicker: View {
+    @Environment(Pane.self) private var pane
+
+    var body: some View {
+        Picker(Copy.Mac.playbackLayout, selection: Binding(
+            get: { pane.fillsMacWindow },
+            set: { watch in
+                if watch { pane.showPlayback(docked: false) }
+                else { pane.requestClose() }
+            }
+        )) {
+            Label(Copy.Twitch.browse, systemImage: "square.grid.2x2").tag(false)
+            Label(Copy.Twitch.watch, systemImage: Symbol.Twitch.tab).tag(true)
+        }
+        .labelStyle(.titleAndIcon)
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+        .accessibilityIdentifier("twitch.mac.mode")
+    }
+}
+#endif
 
 /// The pane's surface: flat `CobaltColor.bg` on iOS, native frosted material on macOS so the column harmonizes with
 /// the translucent window and sidebar while still cleanly occluding the tab underneath when spanned.

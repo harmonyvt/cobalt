@@ -6,6 +6,22 @@ import CoreGraphics
 /// live chat — arranged into two predictable geometries (stacked or side-by-side) rather than
 /// morphing into separate screens per posture.
 public enum TwitchWatchLayout: Equatable, Sendable {
+    /// Keep a floating player within the usable desktop, including displays with a
+    /// negative origin. Resizing preserves the bottom-right corner when possible.
+    public static func macFloatingFrame(
+        _ proposed: CGRect, in screen: CGRect, aspect: CGSize, minimumWidth: CGFloat
+    ) -> CGRect {
+        guard !screen.isEmpty, aspect.width > 0, aspect.height > 0 else { return .zero }
+        let ratio = aspect.width / aspect.height
+        let width = min(max(minimumWidth, proposed.width), screen.width, screen.height * ratio)
+        let height = width / ratio
+        return CGRect(
+            x: min(max(screen.minX, proposed.maxX - width), screen.maxX - width),
+            y: min(max(screen.minY, proposed.minY), screen.maxY - height),
+            width: width, height: height
+        )
+    }
+
     /// Video + stream bar stacked over live chat (iPhone portrait, folded Duo, Duo wide `screen`, iPad/Mac column).
     case stacked(videoMaxHeight: CGFloat?)
     /// Video + stream bar beside live chat (Duo tall `screen`, landscape iPhone sheet, iPad/Mac spanned).
@@ -74,6 +90,16 @@ public enum TwitchWatchLayout: Equatable, Sendable {
         let proposed = (totalWidth * singleFocusChatFraction).rounded()
         let upperBound = min(chatMaxWidth, max(chatMinWidth, (totalWidth * 0.44).rounded()))
         return min(max(proposed, chatMinWidth), upperBound)
+    }
+
+    /// The Mac reserves most of the window for video. Zero means automatic sizing. Clamp a saved
+    /// width to the current window without losing the user's setting when the window shrinks.
+    public static func macChatWidth(for totalWidth: CGFloat, preferred: CGFloat = 0) -> CGFloat {
+        guard totalWidth > 0 else { return 360 }
+        let automatic = min(420, (totalWidth * 0.30).rounded())
+        let proposed = preferred > 0 ? preferred.rounded() : automatic
+        let limit = min(560, (totalWidth * 0.46).rounded())
+        return min(limit, max(320, proposed))
     }
 
     /// Maximum height for the 16:9 player in stacked mode: full 16:9 width on tall panes and wide-portrait

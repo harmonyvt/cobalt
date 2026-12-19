@@ -17,6 +17,7 @@ extension Symbol {
         static let copy = "doc.on.doc"
         static let close = "xmark"
         static let back = "chevron.left"
+        static let dockPlayer = "rectangle.split.2x1"
         static let down = "arrow.down"
         static let slow = "timer"
         static let warn = "exclamationmark.triangle"

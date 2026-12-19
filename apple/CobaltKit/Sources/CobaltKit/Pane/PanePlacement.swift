@@ -29,6 +29,12 @@ public enum PanePlacement: Equatable, Sendable {
     public static let padColumn: CGFloat = 440
     /// The Mac column's width (pt), after the sidebar.
     public static let macColumn: CGFloat = 400
+    /// Keep playback in the same inline host through sidebar animations and live resizes.
+    /// When docked, grow the player on larger displays while leaving room to browse.
+    public static func macPlayback(in width: CGFloat) -> PanePlacement {
+        let preferred = min(540, max(macColumn, (width * 0.44).rounded()))
+        return .column(width: min(preferred, max(0, width)))
+    }
     /// A phone this wide (or wider) and `phoneWideMinHeight` high is two screens side by side (until iOS reports the
     /// Duo's hinge).
     public static let phoneWideMin: CGFloat = 700

@@ -67,7 +67,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class Pane {
-    private(set) var machine = PaneMachine()
+    private(set) var machine = PaneMachine(prefersFullWindowPlayback: Platform.isMac)
     /// Where the pane goes in this window (set by `PaneHost` from the window's size).
     private(set) var placement: PanePlacement = .compact
     /// The size `PaneHost` lays out in (the whole window on iPhone and iPad, the detail area on the Mac).
@@ -98,6 +98,8 @@ final class Pane {
     // MARK: reading
 
     var route: PaneRoute { machine.route }
+    var videoOnly: Bool { machine.videoOnly }
+    var fillsMacWindow: Bool { machine.fillsWindowForPlayback }
     var item: PaneItem? { machine.item }
     var state: PaneState { machine.state }
     var shelf: Int { machine.shelf }
@@ -120,7 +122,7 @@ final class Pane {
     /// full-canvas experience (iOS / iPhone Duo / iPad).
     var sitsBesideTab: Bool {
         #if os(macOS)
-        return placement != .compact
+        return !fillsMacWindow && placement != .compact
         #else
         return false
         #endif
@@ -178,6 +180,10 @@ final class Pane {
     /// The owner asked to close (the xmark, Escape, VoiceOver's escape, swiping the sheet down): a pushed editor with
     /// unsaved changes holds it and is asked instead.
     func requestClose() {
+        if videoOnly {
+            setVideoOnly(false, for: item)
+            return
+        }
         if let hold = closeHolds.values.first {
             hold.ask?()
             return
@@ -188,12 +194,20 @@ final class Pane {
     func span() { change { $0.span() } }
     func unspan() { change { $0.unspan() } }
     func toggleSpan() { change { $0.toggleSpan() } }
+    func setVideoOnly(_ enabled: Bool, for item: PaneItem?) {
+        change { $0.setVideoOnly(enabled, for: item) }
+    }
+    func showPlayback(docked: Bool) {
+        let previous = machine.item
+        change { $0.showPlayback(docked: docked) }
+        if previous != machine.item { replaced() }
+    }
     func tapBar() {
         let previous = machine.item
         change { $0.tapBar() }
         if previous != machine.item { replaced() }
     }
-    /// A drag held on the leading edge of a hidden pane: its last item comes back at `screen`.
+    /// A drag held on the leading edge brings back the last hidden item.
     func reveal() { change { $0.reveal() } }
 
     /// A page reports whether `item` is still at work (wherever the pane holds it).
@@ -264,7 +278,7 @@ final class Pane {
         guard placement != self.placement else { return }
         let was = self.placement
         self.placement = placement
-        if machine.item != nil, machine.state != .hidden {
+        if placement.name != was.name, machine.item != nil, machine.state != .hidden {
             Breadcrumbs.add("pane.placement", ["from": .string(was.name), "to": .string(placement.name)])
         }
     }
@@ -276,11 +290,11 @@ final class Pane {
 
     /// Restores the scene's saved route, once per scene. A restored bar must be confirmed by its page within
     /// `confirmWindow`. An item opened before the restore (a deep link at launch) wins over the saved route.
-    func restoreOnce(_ data: Data?) {
+    func restoreOnce(_ data: Data?, legacyMacLayout: Bool = false) {
         guard !restored else { return }
         restored = true
         guard machine.item == nil, let route = PaneRoute.decoded(data), route != machine.route else { return }
-        change { $0.restore(route) }
+        change { $0.restore(route, legacyMacLayout: legacyMacLayout) }
         guard machine.unconfirmed != nil else { return }
         expiry?.cancel()
         expiry = Task { [weak self] in

@@ -57,6 +57,12 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
     }
 
     @ObservationIgnored let player = AVPlayer()
+    #if os(macOS)
+    // AVKit's PiP controller is tied to a specific layer. Reparent it when the user
+    // switches Watch, Dock and Browse so the system window stays on the same source.
+    @ObservationIgnored let macLayer = AVPlayerLayer()
+    @ObservationIgnored weak var restorationPane: Pane?
+    #endif
     @ObservationIgnored private weak var attachedLayer: AVPlayerLayer?
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var timeObserver: Any?
@@ -125,6 +131,9 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
         guard resolved != nil else { return }
         guard recording == nil || !variant.isAudioOnly else { return }
         guard selectedVariantID != variant.id else { return }
+        #if os(macOS)
+        if variant.isAudioOnly && isPiPActive { pipController?.stopPictureInPicture() }
+        #endif
         let resumeAt = currentTime
         let shouldPlay = isPlaying
         selectedVariantID = variant.id
@@ -574,6 +583,26 @@ final class TwitchVODPlayerHost: NSObject, LifecycleAware, Purgeable {
 }
 
 extension TwitchVODPlayerHost: AVPictureInPictureControllerDelegate {
+    #if os(macOS)
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor [weak self] in
+            guard let self, let id = self.vodID, let pane = self.restorationPane,
+                  pane.holds(.twitchVOD(id)) else {
+                finish(false)
+                return
+            }
+            MacWindows.reveal()
+            pane.open(.twitchVOD(id))
+            pane.showPlayback(docked: false)
+            finish(true)
+        }
+    }
+    #endif
+
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
             self?.isPiPActive = true
@@ -614,16 +643,24 @@ struct TwitchVODVideoView: NSViewRepresentable {
     let host: TwitchVODPlayerHost
 
     final class PlayerContainerView: NSView {
-        let playerLayer = AVPlayerLayer()
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
+        let playerLayer: AVPlayerLayer
+        init(playerLayer: AVPlayerLayer) {
+            self.playerLayer = playerLayer
+            super.init(frame: .zero)
             wantsLayer = true
             layer?.backgroundColor = NSColor.black.cgColor
-            layer?.addSublayer(playerLayer)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, playerLayer.superlayer !== layer else { return }
+            playerLayer.removeFromSuperlayer()
+            layer?.addSublayer(playerLayer)
+            needsLayout = true
+        }
         override func layout() {
             super.layout()
+            guard playerLayer.superlayer === layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             playerLayer.frame = bounds
@@ -632,7 +669,7 @@ struct TwitchVODVideoView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> PlayerContainerView {
-        let v = PlayerContainerView()
+        let v = PlayerContainerView(playerLayer: host.macLayer)
         host.attach(layer: v.playerLayer)
         return v
     }
