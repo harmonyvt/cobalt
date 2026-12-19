@@ -231,12 +231,14 @@ struct HeroControls: View {
     let onSound: () -> Void
     /// Opens the full-screen player or viewer; nil hides the button (and the double tap).
     var onFullScreen: (() -> Void)?
+    var docked = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.hapticsEnabled) private var haptics
     /// The detail's subtitles (a video post's own video tab only): the CC button and the subtitles on the picture.
     @Environment(\.subtitles) private var subtitles
+    @State private var captionOwner = UUID()
 
     private var shown: Bool { mode == .webp || voiceOver || transport.barShown }
 
@@ -247,6 +249,27 @@ struct HeroControls: View {
     }
 
     var body: some View {
+        Group {
+            if docked {
+                VStack(spacing: 0) {
+                    if let captions, captions.on || captions.forcedOn, let transcript = captions.transcript {
+                        SubtitleLineText(transcript: transcript, time: transport.time, onPicture: true)
+                            .mediaMask()
+                    }
+                    bar
+                }
+            } else {
+                overlayControls
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .haptic(.impact(weight: .light), trigger: transport.endHits, enabled: haptics) { $0 > 0 }
+        .onHover { if $0, mode == .video { transport.reveal() } }
+        .onAppear { if mode == .video { subtitles?.adopt(transport, owner: captionOwner) } }
+        .onDisappear { subtitles?.release(transport, owner: captionOwner) }
+    }
+
+    private var overlayControls: some View {
         ZStack {
             Color.clear
                 .contentShape(Rectangle())
@@ -277,11 +300,6 @@ struct HeroControls: View {
                 }
             }
         }
-        .environment(\.colorScheme, .dark)
-        .haptic(.impact(weight: .light), trigger: transport.endHits, enabled: haptics) { $0 > 0 }
-        .onHover { if $0, mode == .video { transport.reveal() } }
-        .onAppear { if mode == .video { subtitles?.adopt(transport) } }
-        .onDisappear { subtitles?.release(transport) }
     }
 
     // MARK: pieces

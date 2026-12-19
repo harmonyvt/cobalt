@@ -25,6 +25,8 @@ final class SubtitleSession {
     private(set) var forcedOn = false
     /// The playing hero's transport (its bar adopts it while it is on screen).
     private(set) var transport: HeroTransport?
+    // The two sets of controls can briefly overlap when folding with the same player.
+    @ObservationIgnored private var transportOwners: Set<UUID?> = []
     /// Where to start once a hero is playing (a search's "said at").
     @ObservationIgnored private var startAt: Double?
 
@@ -62,16 +64,22 @@ final class SubtitleSession {
 
     // MARK: the hero
 
-    func adopt(_ t: HeroTransport) {
-        transport = t
+    func adopt(_ t: HeroTransport, owner: UUID? = nil) {
+        if transport !== t {
+            transportOwners.removeAll()
+            transport = t
+        }
+        transportOwners.insert(owner)
         if let s = startAt, t.hasPlayer {
             startAt = nil
             t.jump(to: s)
         }
     }
 
-    func release(_ t: HeroTransport) {
-        if transport === t { transport = nil }
+    func release(_ t: HeroTransport, owner: UUID? = nil) {
+        guard transport === t else { return }
+        transportOwners.remove(owner)
+        if transportOwners.isEmpty { transport = nil }
     }
 
     // MARK: the owner

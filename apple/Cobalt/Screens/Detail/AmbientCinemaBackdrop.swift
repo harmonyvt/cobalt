@@ -164,7 +164,7 @@ actor AmbientPaletteCache {
 // MARK: - Real-Time Video-Reactive Ambient Sampler
 
 /// Attaches a lightweight `AVPlayerItemVideoOutput` to the active `AVPlayer` and samples live playing (and scrubbed)
-/// video frames off the main thread (~6–7 fps) with exponential temporal smoothing and track-orientation correction.
+/// video frames off the main thread (~3 fps) with exponential temporal smoothing and track-orientation correction.
 ///
 /// Automatically pauses/tears down sampling when:
 /// - Ambient glow is toggled off (`enabled == false`)
@@ -175,6 +175,8 @@ actor AmbientPaletteCache {
 final class AmbientVideoSampler {
     /// Most recent temporally smoothed palette from the live video frame, or `nil` when inactive.
     private(set) var livePalette: AmbientPalette?
+    /// Unmodified display colors from the same readback, for the diorama's area light.
+    private(set) var frameColors: AmbientPalette?
 
     @ObservationIgnored private weak var player: AVPlayer?
     @ObservationIgnored private var activeOwner: UUID?
@@ -199,10 +201,7 @@ final class AmbientVideoSampler {
         detachOutput()
         player = newPlayer
         activeOwner = newPlayer != nil ? ownerID : nil
-        lastSampledSeconds = nil
-        if newPlayer == nil {
-            livePalette = nil
-        }
+        resetForMediaChange()
         syncLoop()
     }
 
@@ -212,8 +211,7 @@ final class AmbientVideoSampler {
         detachOutput()
         player = nil
         activeOwner = nil
-        lastSampledSeconds = nil
-        livePalette = nil
+        resetForMediaChange()
         syncLoop()
     }
 
@@ -223,13 +221,13 @@ final class AmbientVideoSampler {
         detachOutput()
         player = nil
         activeOwner = nil
-        lastSampledSeconds = nil
-        livePalette = nil
+        resetForMediaChange()
         syncLoop()
     }
 
     /// Clears any stale live palette when switching posts, rendition tabs, or gallery slides.
     func resetForMediaChange() {
+        frameColors = nil
         livePalette = nil
         lastSampledSeconds = nil
     }
@@ -240,8 +238,7 @@ final class AmbientVideoSampler {
         active = shouldRun
         if !shouldRun {
             stopLoopAndOutput()
-            livePalette = nil
-            lastSampledSeconds = nil
+            resetForMediaChange()
         } else {
             syncLoop()
         }
@@ -253,8 +250,7 @@ final class AmbientVideoSampler {
         stopLoopAndOutput()
         player = nil
         activeOwner = nil
-        lastSampledSeconds = nil
-        livePalette = nil
+        resetForMediaChange()
     }
 
     // MARK: - Sampling Loop
@@ -330,7 +326,16 @@ final class AmbientVideoSampler {
     }
 
     private func sampleCurrentFrameIfNeeded(from player: AVPlayer) async {
-        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+        guard let item = player.currentItem, item.status == .readyToPlay else {
+            if videoOutput != nil {
+                detachOutput()
+                resetForMediaChange()
+            }
+            return
+        }
+        if attachedItem !== item {
+            resetForMediaChange()
+        }
         let output = ensureOutput(for: item)
         let isPlaying = player.timeControlStatus == .playing
 
@@ -363,10 +368,15 @@ final class AmbientVideoSampler {
             return
         }
 
-        let currentOrientation = orientation
-        let box = PixelBufferBox(buffer: pixelBuffer)
-        let sampled = await Self.sampleOffMainThread(box, orientation: currentOrientation)
-        guard !Task.isCancelled, active, self.player === player, self.attachedItem === item else { return }
+        let colors = await Self.colors(of: pixelBuffer, orientation: orientation)
+        guard !Task.isCancelled, active, self.player === player, player.currentItem === item,
+              videoOutput === output else { return }
+        frameColors = colors
+        guard let colors else {
+            livePalette = nil
+            return
+        }
+        let sampled = AmbientColorSampler.cinemaGlow(from: colors)
 
         let seconds = targetTime.seconds
         if seconds.isFinite {
@@ -380,12 +390,10 @@ final class AmbientVideoSampler {
         }
     }
 
-    nonisolated private static func sampleOffMainThread(
-        _ box: PixelBufferBox,
-        orientation: AmbientOrientation
-    ) async -> AmbientPalette {
-        await Task.detached(priority: .utility) {
-            AmbientColorSampler.sample(pixelBuffer: box.buffer, orientation: orientation)
+    static func colors(of pixelBuffer: CVPixelBuffer, orientation: AmbientOrientation = .up) async -> AmbientPalette? {
+        let box = PixelBufferBox(buffer: pixelBuffer)
+        return await Task.detached(priority: .utility) {
+            AmbientColorSampler.frameColors(pixelBuffer: box.buffer, orientation: orientation)
         }.value
     }
 }

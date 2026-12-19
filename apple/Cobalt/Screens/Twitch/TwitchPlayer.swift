@@ -1336,6 +1336,15 @@ final class TwitchPlayerHost: LifecycleAware, Purgeable, TwitchDualAudioTarget, 
         return view
     }
 
+    #if os(iOS)
+    /// Borrow only an existing, visible native frame. Leave the recorder's compressed sample tap alone.
+    func displayedFrame(for login: String) -> CVPixelBuffer? {
+        guard channel == login, activeMode == .lowLatency, streamCount == 1,
+              let madeNative, madeNative.window != nil else { return nil }
+        return madeNative.displayLayer.sampleBufferRenderer.displayedPixelBuffer()
+    }
+    #endif
+
     /// The primary native sample-buffer video view (Slot A), built on first need and again after `releaseResources`.
     var nativeView: TwitchNativeVideoView {
         if let madeNative { return madeNative }

@@ -54,6 +54,8 @@
 		<string>_capystore-mcp._tcp</string>
 		<string>_capystore-tv._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>capystore uses the front camera to adjust the tabletop TV perspective as you move. images and face data stay on this device and are never saved.</string>
 	<key>NSCrossWebsiteTrackingUsageDescription</key>
 	<string>lets you stay signed in to twitch in the stream player, so your subscriptions work there.</string>
 	<key>NSFaceIDUsageDescription</key>

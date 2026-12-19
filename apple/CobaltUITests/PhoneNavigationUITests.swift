@@ -100,6 +100,54 @@ final class PhoneNavigationUITests: XCTestCase {
         app.terminate()
     }
 
+    func testTabletopTVPreviewWithoutCamera() throws {
+        try XCTSkipIf(isPad, "open the lab from the phone settings gear")
+        let app = launch(tab: "save", arguments: [
+            "-experiments.tabletopTV", "YES", "-experiments.tabletopTV.tracking", "NO",
+            "-experiments.tabletopTV.diorama", "YES", "-experiments.tabletopTV.lighting", "YES"
+        ])
+        openSettings(app)
+        let lab = find(app, "settings.group.experiments")
+        XCTAssertTrue(lab.waitForExistence(timeout: wait))
+        if !lab.isHittable { app.swipeUp() }
+        lab.tap()
+        let preview = find(app, "lab.tv.preview")
+        XCTAssertTrue(preview.waitForExistence(timeout: wait))
+        preview.tap()
+        let stage = find(app, "lab.tv.stage")
+        XCTAssertTrue(stage.waitForExistence(timeout: wait))
+        XCTAssertTrue(app.buttons["start face tracking"].exists)
+        let signal = find(app, "lab.tv.signal")
+        XCTAssertTrue(signal.waitForExistence(timeout: wait))
+        for picture in ["sunset", "ocean", "black", "bars"] {
+            let button = signal.buttons[picture]
+            button.tap()
+            XCTAssertTrue(button.isSelected)
+        }
+        let zoom = find(app, "lab.tv.zoom")
+        XCTAssertTrue(zoom.waitForExistence(timeout: wait))
+        for preset in ["room", "close", "seat"] {
+            zoom.tap()
+            let button = find(app, "lab.tv.zoom.\(preset)")
+            XCTAssertTrue(button.waitForExistence(timeout: wait))
+            button.tap()
+        }
+        let styles = find(app, "lab.tv.style")
+        let classic = styles.buttons["classic"]
+        let modern = styles.buttons["modern"]
+        let original = classic.isSelected ? classic : modern
+        classic.tap()
+        XCTAssertTrue(classic.isSelected)
+        stage.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.35))
+            .press(forDuration: 0.1, thenDragTo: stage.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.35)))
+        app.buttons["recenter"].tap()
+        modern.tap()
+        XCTAssertTrue(modern.isSelected)
+        original.tap()
+        app.buttons["exit TV"].tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: wait))
+    }
+
     func testPhoneActivityPillAndHealthInspector() throws {
         try XCTSkipIf(isPad, "the pill is checked on the iPhone")
         let app = launch(tab: "save", scenario: "coldStart")
@@ -150,10 +198,11 @@ final class PhoneNavigationUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: wait), .completed, "done did not close settings")
     }
 
-    private func launch(tab: String, scenario: String = "happy") -> XCUIApplication {
+    private func launch(tab: String, scenario: String = "happy", arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-previewScenario", scenario, "-previewTab", tab, "-paneReset", "YES"]
+        app.launchArguments += arguments
         app.launch()
         return app
     }

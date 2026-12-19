@@ -181,6 +181,18 @@ import Testing
         #expect(midRight.r > midRight.b, "Right half should be warm amber, got \(midRight)")
     }
 
+    @Test func rotatedVideoFeedsTheRoomAndBackdropFromTheSameZones() throws {
+        let buffer = try makeBGRAPixelBuffer(width: 32, height: 24) { x, _ in
+            x < 16 ? (0, 0, 0, 255) : (255, 128, 0, 255)
+        }
+        let zones = try #require(AmbientColorSampler.frameColors(pixelBuffer: buffer, orientation: .right))
+        let uniforms = DioramaLight(colors: zones).uniforms(for: .modern)
+        #expect(uniforms[1] == .zero)
+        #expect(uniforms[7].x == 1 && uniforms[7].y > 0 && uniforms[7].z == 0)
+        #expect(AmbientColorSampler.cinemaGlow(from: zones) ==
+                AmbientColorSampler.sample(pixelBuffer: buffer, orientation: .right))
+    }
+
     @Test func preferredTransformMapsToQuarterTurnOrientations() {
         #expect(AmbientOrientation(preferredTransform: .identity) == .up)
         #expect(AmbientOrientation(preferredTransform: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 1080, ty: 0)) == .right)

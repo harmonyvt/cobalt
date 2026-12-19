@@ -1,8 +1,7 @@
 import CobaltKit
 import SwiftUI
 
-/// Settings (apple 04-PHASE4 4.1): a short hub of four groups, each a page pushed from it (`SettingsGroup`): account &
-/// server, downloads & storage, media & webp, live & integrations. Every section of the old flat list is on one of them.
+/// Settings (apple 04-PHASE4 4.1) pushes one page for each `SettingsGroup`.
 ///
 /// Where it lives decides what is around it, so it works in each of these without help:
 /// - pushed into a navigation stack (the iPad's settings tab, the iPhone's "more" list): the hub is the stack's content;
@@ -15,7 +14,7 @@ struct SettingsScreen: View {
 
     @State private var account = AccountSettingsState()
     #if DEBUG
-    /// `-previewSettingsGroup account|downloads|media|live` (simulator evidence): opens on that group's page.
+    /// `-previewSettingsGroup <SettingsGroup.rawValue>` opens directly on a group's page.
     @State private var openGroup: SettingsGroup? = UserDefaults.standard.string(forKey: "previewSettingsGroup").flatMap(SettingsGroup.init(rawValue:))
     #endif
     @Environment(\.lifecycle) private var lifecycle
