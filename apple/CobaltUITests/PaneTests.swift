@@ -99,7 +99,7 @@ final class PaneTests: XCTestCase {
         search.typeText("ninja")
         find(app, "twitch.search.chatOnly").tap()
 
-        let stage = find(app, "twitch.chatOnly.stage")
+        let chat = find(app, "twitch.chatOnly.chat")
         let header = find(app, "twitch.chatOnly.header")
         XCTAssertTrue(header.waitForExistence(timeout: wait))
         XCTAssertTrue(header.waitForNonExistence(timeout: 8))
@@ -110,7 +110,8 @@ final class PaneTests: XCTestCase {
         XCTAssertTrue(dismissPicker.waitForExistence(timeout: 3))
         XCTAssertFalse(header.exists)
 
-        stage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
+        XCTAssertTrue(chat.waitForExistence(timeout: 3))
+        chat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
             .withOffset(CGVector(dx: 0, dy: 22)).tap()
         XCTAssertTrue(header.waitForExistence(timeout: 3))
         XCTAssertTrue(header.waitForNonExistence(timeout: 8))

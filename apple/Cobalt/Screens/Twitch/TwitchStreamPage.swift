@@ -1513,8 +1513,10 @@ struct TwitchStreamPage: View {
                 .contentShape(Rectangle())
                 // A simultaneous tap lets chat scroll and keeps its filter buttons and emotes tappable.
                 .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                    if tap.location.y <= Metrics.hit { chatOnlyHeaderLastInteraction = .now }
+                    if tap.location.y <= max(Metrics.hit, 56) { chatOnlyHeaderLastInteraction = .now }
                 }, isEnabled: !showsHeader)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("twitch.chatOnly.chat")
             fullWidthComposerDock
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
