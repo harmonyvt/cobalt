@@ -33,6 +33,11 @@ struct AmbientCinemaPostStudio: View {
     @Environment(\.lifecycle) private var lifecycle
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage(TVExperiment.enabled) private var tvEnabled = false
+    @Environment(\.heroKept) private var panePlayer
+    // Pushed details have no pane. Keep their playhead across the cabinet swap too.
+    @State private var detailPlayer = HeroKept()
+    private var tvPlayer: HeroKept { panePlayer ?? detailPlayer }
     #endif
 
     @State private var ambientEnabled = true
@@ -364,6 +369,23 @@ struct AmbientCinemaPostStudio: View {
                 )
                 .environment(\.audioUseLeveledPlayback, playingLeveledAudio)
             }
+            #if os(iOS)
+            .tabletopTV(eligible: activeRenditionIsVideo && !tvPlayer.presentingFullScreen && !compactSheetOpen) {
+                if let activeRendition {
+                    RenditionHero(rendition: activeRendition, item: item)
+                        .environment(\.audioUseLeveledPlayback, playingLeveledAudio)
+                        .environment(\.isTVScreen, true)
+                }
+            } remote: {
+                if tvPlayer.video.hasFrames {
+                    HeroControls(transport: tvPlayer.transport, muted: tvPlayer.muted, onSound: {
+                        tvPlayer.muted.toggle()
+                        tvPlayer.video.setMuted(tvPlayer.muted)
+                    }, onFullScreen: nil, docked: true)
+                }
+            }
+            .environment(\.heroKept, tvEnabled ? tvPlayer : panePlayer)
+            #endif
             .environment(\.ambientVideoSampler, videoSampler)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
@@ -422,6 +444,11 @@ struct AmbientCinemaPostStudio: View {
         .onDisappear {
             holdingOriginalAudio = false
             videoSampler.tearDown()
+            #if os(iOS)
+            if panePlayer == nil, !detailPlayer.presentingFullScreen, detailPlayer.video.phase != .idle {
+                detailPlayer.stop()
+            }
+            #endif
         }
         .onChange(of: shouldSampleLiveVideo) { _, active in
             videoSampler.setActive(active)

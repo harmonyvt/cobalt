@@ -475,6 +475,14 @@ struct TwitchVODPage: View {
         .background {
             Self.theaterCanvas.ignoresSafeArea()
         }
+        #if os(iOS)
+        .tabletopTV(eligible: !showRangeDrawer && !hasVideoError && !host.isAudioOnly && !host.isPiPActive && host.recording == nil) {
+            videoStage(showTransportOverlay: false, roundedCorners: false)
+        } remote: {
+            transportBar(overVideo: true, includeSpeedInTransport: true, showFullscreen: false)
+        }
+        .environment(\.roomLightSource, host.vodID == vodID ? .vod(vodID) : .steady)
+        #endif
         .onGeometryChange(for: VODContainerMetrics.self) { proxy in
             VODContainerMetrics(size: proxy.size, trailingSafeArea: proxy.safeAreaInsets.trailing)
         } action: { next in
@@ -1072,7 +1080,7 @@ struct TwitchVODPage: View {
         }
     }
 
-    private func transportBar(overVideo: Bool, includeSpeedInTransport: Bool = false) -> some View {
+    private func transportBar(overVideo: Bool, includeSpeedInTransport: Bool = false, showFullscreen: Bool = true) -> some View {
         MediaGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
                 // Grouped playback capsule: Play/Pause, -10s, +10s
@@ -1115,11 +1123,13 @@ struct TwitchVODPage: View {
                     ) {
                         host.toggleMute()
                     }
-                    transportIconButton(
-                        systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter,
-                        label: isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter
-                    ) {
-                        toggleFullscreen()
+                    if showFullscreen {
+                        transportIconButton(
+                            systemImage: isFullscreen ? Symbol.Twitch.fullscreenExit : Symbol.Twitch.fullscreenEnter,
+                            label: isFullscreen ? Copy.Twitch.fullscreenExit : Copy.Twitch.fullscreenEnter
+                        ) {
+                            toggleFullscreen()
+                        }
                     }
                 }
                 .padding(.horizontal, 3)

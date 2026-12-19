@@ -99,6 +99,7 @@ targets:
         # The twitch tab's player (APP-API-CONTRACT 70): Twitch's embed keeps its sign-in in a twitch.tv cookie inside the
         # web app's page. This key adds "Allow Cross-Website Tracking" to the app's page in Settings, which lets that
         # cookie through if WebKit blocks it (the app's web views only ever show Twitch's player).
+        NSCameraUsageDescription: capystore uses the front camera to adjust the tabletop TV perspective as you move. images and face data stay on this device and are never saved.
         NSCrossWebsiteTrackingUsageDescription: lets you stay signed in to twitch in the stream player, so your subscriptions work there.
         NSFaceIDUsageDescription: capystore asks for face id before showing hidden posts.
         NSLocalNetworkUsageDescription: capystore uses your local wi-fi to find your apple tv for instant multi-stream handoff and to expose an optional local mcp server.

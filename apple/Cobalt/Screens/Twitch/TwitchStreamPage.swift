@@ -71,6 +71,7 @@ struct TwitchStreamPage: View {
     @State private var emotePickerOpen = false
     @State private var chatOnlyHeaderLastInteraction: ContinuousClock.Instant? = .now
     @State private var isFullscreen = false
+    @State private var watchingTabletopTV = false
     @State private var containerSize: CGSize = .zero
 
     private var store: TwitchStore { model.twitch }
@@ -407,7 +408,7 @@ struct TwitchStreamPage: View {
         TwitchWatchLayout.shouldShowChat(
             isBar: shape == .bar,
             isPaneHidden: pane.state == .hidden,
-            isFullscreen: isFullscreen,
+            isFullscreen: isFullscreen || watchingTabletopTV,
             isChatOnly: isChatOnly
         )
     }
@@ -1483,6 +1484,19 @@ struct TwitchStreamPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .tabletopTV(eligible: !isChatOnly && !isDualStream && !onTV && !host.isAudioOnly
+                     && !host.isPiPOwningViews && !host.isAirPlayingVideo && !host.hasPlaybackError && !host.isOffline) {
+            TwitchPlayer(channel: login, showsDelay: false)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .onAppear { watchingTabletopTV = true }
+                .onDisappear { watchingTabletopTV = false }
+        } remote: {
+            fullscreenBottomControlDeck
+        }
+        .environment(\.roomLightSource, host.activeMode == .lowLatency && host.channel == login ? .live(login) : .steady)
+        .onChange(of: watchingTabletopTV) { syncVisibilityAndBarMode() }
+        #endif
         .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: keyboardOpen)
         .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: typingTrayOpen)

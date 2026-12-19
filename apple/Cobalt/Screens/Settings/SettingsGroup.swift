@@ -1,18 +1,22 @@
 import CobaltKit
 import SwiftUI
 
-/// The four pages the settings hub opens (apple 04-PHASE4 4.1). Every section the flat list had lives on exactly one of
+/// The pages the settings hub opens (apple 04-PHASE4 4.1). Every section the flat list had lives on exactly one of
 /// them; none was removed and none changed what it does.
 ///
 ///     account & server       server · account (sign in, devices, keys)
 ///     downloads & storage    saving · share sheet · on this device (storage, finder) · photos · library sync
 ///     media & webp           making (webp quality) · post frame on save · private links · hidden
 ///     live & integrations    live activity · claude and chatgpt (mcp) · menu bar · from other apps · diagnostics · feel
+///     experiment lab (iOS)   tabletop TV · face tracking
 ///
 /// Twitch and 7tv have no settings of their own: they connect from their screens (the Live tab), so there is nothing to
 /// move for them here.
 enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
     case account, downloads, media, ai, live
+    #if os(iOS)
+    case experiments
+    #endif
 
     var id: String { rawValue }
 
@@ -23,6 +27,9 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .media: Copy.SettingsHub.media
         case .ai: Copy.SettingsHub.ai
         case .live: Copy.SettingsHub.live
+        #if os(iOS)
+        case .experiments: "experiment lab"
+        #endif
         }
     }
 
@@ -33,6 +40,9 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .media: Copy.SettingsHub.mediaDetail
         case .ai: Copy.SettingsHub.aiDetail
         case .live: Copy.SettingsHub.liveDetail
+        #if os(iOS)
+        case .experiments: "tabletop TV and face tracking"
+        #endif
         }
     }
 
@@ -43,6 +53,9 @@ enum SettingsGroup: String, CaseIterable, Identifiable, Hashable {
         case .media: "photo.on.rectangle"
         case .ai: "sparkles"
         case .live: "dot.radiowaves.left.and.right"
+        #if os(iOS)
+        case .experiments: "flask"
+        #endif
         }
     }
 }
@@ -98,6 +111,10 @@ struct SettingsGroupPage: View {
                 #endif
                 TelemetrySettingsSection(model: model)
                 SettingsFeelSection(model: model)
+            #if os(iOS)
+            case .experiments:
+                ExperimentLab()
+            #endif
             }
         }
         .formStyle(.grouped)

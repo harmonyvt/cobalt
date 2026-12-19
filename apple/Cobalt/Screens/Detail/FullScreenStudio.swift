@@ -255,6 +255,14 @@ struct FullScreenStudioVideo: View {
                 }
             }
         }
+        #if os(iOS)
+        .tabletopTV(eligible: !viewingWebp && !inspectorOpen) {
+            PlayerSurface(player: player, gravity: .resizeAspect)
+        } remote: {
+            HeroControls(transport: transport, muted: muted, onSound: toggleMute, onFullScreen: nil, docked: true)
+        }
+        .environment(\.ambientVideoSampler, videoSampler)
+        #endif
         .background(Color.black.ignoresSafeArea())
         .sheet(isPresented: compactInspectorBinding) {
             compactInspectorSheet

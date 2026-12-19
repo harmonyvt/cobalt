@@ -226,6 +226,7 @@ final class HeroKept: PaneKeptObject {
     let video = HeroVideo()
     let transport = HeroTransport()
     var muted = true
+    var presentingFullScreen = false
 
     /// Hero views on screen now (a rebuilt page may show the new one before the old one is gone).
     @ObservationIgnored private var attached = 0
@@ -239,7 +240,7 @@ final class HeroKept: PaneKeptObject {
 
     func detach() {
         attached = max(0, attached - 1)
-        guard attached == 0 else { return }
+        guard attached == 0, !presentingFullScreen else { return }
         letGo?.cancel()
         letGo = Task { [weak self] in
             try? await Task.sleep(for: Self.grace)
@@ -266,6 +267,9 @@ private struct HeroKeptKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// The TV provides its own frame and a transport below the fold.
+    @Entry var isTVScreen = false
+
     /// The pane's kept player for the post this hero is in (nil outside a pane page: the hero makes its own).
     var heroKept: HeroKept? {
         get { self[HeroKeptKey.self] }
@@ -309,6 +313,7 @@ struct HeroVideoBox: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.lifecycle) private var lifecycle
     @Environment(\.ambientVideoSampler) private var ambientVideoSampler
+    @Environment(\.isTVScreen) private var isTVScreen
 
     private var video: HeroVideo { kept?.video ?? ownVideo }
     private var transport: HeroTransport { kept?.transport ?? ownTransport }
@@ -329,9 +334,9 @@ struct HeroVideoBox: View {
     // Session replay (APP-API-CONTRACT 58): media is always masked.
     var body: some View { mediaBody.mediaMask() }
 
-    @ViewBuilder private var mediaBody: some View {
+    private var picture: some View {
         ZStack {
-            Rectangle().fill(FrameGradient.fill(1))
+            if isTVScreen { Color.black } else { Rectangle().fill(FrameGradient.fill(1)) }
             if !video.hasFrames, bridge == nil {
                 posterLayer.allowsHitTesting(false)
             }
@@ -349,18 +354,28 @@ struct HeroVideoBox: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: video.hasFrames)
-        .overlay(alignment: .bottomLeading) {
-            if streamed, !hasBar { cloudBadge }
-        }
-        .overlay {
-            if hasBar {
-                HeroControls(transport: transport, muted: muted, onSound: toggleSound, onFullScreen: { openFullScreen() })
+    }
+
+    private var mediaBody: some View {
+        Group {
+            if isTVScreen {
+                picture
+            } else {
+                picture
+                    .overlay(alignment: .bottomLeading) {
+                        if streamed, !hasBar { cloudBadge }
+                    }
+                    .overlay {
+                        if hasBar {
+                            HeroControls(transport: transport, muted: muted, onSound: toggleSound, onFullScreen: { openFullScreen() })
+                        }
+                    }
+                    .heroFrame(aspect: shape, maxHeight: maxHeight, label: label, expand: hasBar || video.phase == .failed ? nil : { openFullScreen() })
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: shape)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { if !hasBar { openFullScreen() } }
             }
         }
-        .heroFrame(aspect: shape, maxHeight: maxHeight, label: label, expand: hasBar || video.phase == .failed ? nil : { openFullScreen() })
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: shape)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if !hasBar { openFullScreen() } }
         .task(id: url) { await start() }
         .onChange(of: video.phase) { _, phase in
             if phase == .ready || phase == .failed { Breadcrumbs.add("video.\(phase)") }
@@ -521,6 +536,7 @@ struct HeroVideoBox: View {
             video.setMuted(true)
         }
         if let player = video.player { PlayerPool.shared.pause(player) }
+        kept?.presentingFullScreen = true
         var transaction = Transaction()
         transaction.disablesAnimations = reduceMotion
         withTransaction(transaction) { fullScreen = .video(url: url, name: name, start: start) }
@@ -529,6 +545,7 @@ struct HeroVideoBox: View {
     /// Back from the full-screen player: the same clip, muted, from where it got to.
     private func closedFullScreen(at time: CMTime?) {
         Breadcrumbs.add("video.fullscreen.closed")
+        kept?.presentingFullScreen = false
         guard let player = video.player else { return }
         player.isMuted = true
         let resumes = wasPlaying

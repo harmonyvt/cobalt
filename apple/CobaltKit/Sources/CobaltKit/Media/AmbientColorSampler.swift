@@ -160,6 +160,11 @@ public enum AmbientColorSampler {
 
     /// Samples a `CGImage` into a 3×3 spatial `AmbientPalette`.
     nonisolated public static func sample(cgImage: CGImage) -> AmbientPalette {
+        guard let colors = frameColors(cgImage: cgImage) else { return .darkNeutral }
+        return cinemaGlow(from: colors)
+    }
+
+    nonisolated private static func frameColors(cgImage: CGImage) -> AmbientPalette? {
         let dim = sampleGridSize
         let bytesPerRow = dim * 4
         var rgba = [UInt8](repeating: 0, count: bytesPerRow * dim)
@@ -181,8 +186,8 @@ public enum AmbientColorSampler {
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
             return true
         }
-        guard drawn else { return .darkNeutral }
-        return sample(rgbaBytes: rgba, width: dim, height: dim, bytesPerRow: bytesPerRow)
+        guard drawn else { return nil }
+        return frameColors(rgbaBytes: rgba, width: dim, height: dim)
     }
 
     /// Samples a live `CVPixelBuffer` video frame into a 3×3 spatial `AmbientPalette`, applying `orientation`
@@ -191,26 +196,36 @@ public enum AmbientColorSampler {
         pixelBuffer: CVPixelBuffer,
         orientation: AmbientOrientation = .up
     ) -> AmbientPalette {
+        guard let colors = frameColors(pixelBuffer: pixelBuffer, orientation: orientation) else { return .darkNeutral }
+        return cinemaGlow(from: colors)
+    }
+
+    /// Display-oriented sRGB zones before the cinema backdrop lifts shadows and compresses highlights.
+    /// A black picture emits no light. A missing or unreadable frame returns nil.
+    nonisolated public static func frameColors(
+        pixelBuffer: CVPixelBuffer,
+        orientation: AmbientOrientation = .up
+    ) -> AmbientPalette? {
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let raw: AmbientPalette
+        let raw: AmbientPalette?
         if format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_32RGBA {
             raw = sampleInterleavedPixelBuffer(pixelBuffer, isBGRA: format == kCVPixelFormatType_32BGRA)
         } else {
             // Fallback for planar YUV formats if requested without BGRA pixel attributes.
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
             let extent = ciImage.extent
-            guard extent.width > 0, extent.height > 0 else { return .darkNeutral }
+            guard extent.width > 0, extent.height > 0 else { return nil }
             let dim = CGFloat(sampleGridSize)
             let scaled = ciImage.transformed(by: CGAffineTransform(
                 scaleX: dim / extent.width,
                 y: dim / extent.height
             ))
             guard let cg = fallbackCIContext.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: dim, height: dim)) else {
-                return .darkNeutral
+                return nil
             }
-            raw = sample(cgImage: cg)
+            raw = frameColors(cgImage: cg)
         }
-        return raw.rotated(by: orientation)
+        return raw?.rotated(by: orientation)
     }
 
     /// Pure pixel-buffer sampler taking premultiplied or opaque 8-bit RGBA bytes (`R, G, B, A`).
@@ -232,10 +247,27 @@ public enum AmbientColorSampler {
         height: Int,
         bytesPerRow: Int
     ) -> AmbientPalette {
+        guard let colors = frameColors(rgbaBytes: rgbaBytes, width: width, height: height, bytesPerRow: bytesPerRow)
+        else { return .darkNeutral }
+        return cinemaGlow(from: colors)
+    }
+
+    nonisolated static func frameColors(rgbaBytes: [UInt8], width: Int, height: Int) -> AmbientPalette? {
+        rgbaBytes.withUnsafeBufferPointer {
+            frameColors(rgbaBytes: $0, width: width, height: height, bytesPerRow: width * 4)
+        }
+    }
+
+    nonisolated private static func frameColors(
+        rgbaBytes: UnsafeBufferPointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> AmbientPalette? {
         guard width > 0, height > 0, bytesPerRow >= width * 4,
               rgbaBytes.count >= (height - 1) * bytesPerRow + width * 4
         else {
-            return .darkNeutral
+            return nil
         }
 
         let grid = AmbientPalette.gridDimension
@@ -289,8 +321,12 @@ public enum AmbientColorSampler {
             }
         }
 
-        guard totalWeight > 0.0001 else { return .darkNeutral }
+        guard totalWeight > 0.0001 else { return nil }
+        return AmbientPalette(points: rawZones)
+    }
 
+    nonisolated public static func cinemaGlow(from colors: AmbientPalette) -> AmbientPalette {
+        let rawZones = colors.points
         // Compute overall mean for gentle spatial cohesion so the 3×3 mesh glides smoothly without harsh blocks.
         let meanR = rawZones.reduce(0.0) { $0 + $1.r } / Double(rawZones.count)
         let meanG = rawZones.reduce(0.0) { $0 + $1.g } / Double(rawZones.count)
@@ -310,18 +346,18 @@ public enum AmbientColorSampler {
     nonisolated private static func sampleInterleavedPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
         isBGRA: Bool
-    ) -> AmbientPalette {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    ) -> AmbientPalette? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            return .darkNeutral
+            return nil
         }
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         guard width > 0, height > 0, bytesPerRow >= width * 4 else {
-            return .darkNeutral
+            return nil
         }
 
         let dim = sampleGridSize
@@ -350,7 +386,7 @@ public enum AmbientColorSampler {
             }
         }
 
-        return sample(rgbaBytes: rgba, width: dim, height: dim, bytesPerRow: dim * 4)
+        return frameColors(rgbaBytes: rgba, width: dim, height: dim)
     }
 
     /// Maps a sampled sRGB zone to an atmospheric cinema glow color:
